@@ -40,6 +40,7 @@ from ..registry import register_component
 from ..utils import _parameter_check_values
 
 
+GATED_DELTA_OPERATION = "gated_delta.v1"
 _SCHEMA = "gated_delta.qkv_decay_beta_gated_rms_projection.v1"
 
 
@@ -186,6 +187,7 @@ def _build(config: GPTConfig, *, head_dim: int, value_head_dim: int,
 
 @register_component(
     "attention", "gated_delta", backend="torch", dependencies=("torch",),
+    operation=GATED_DELTA_OPERATION,
     modes=("training", "prefill"), devices=("cpu", "cuda"),
     contracts=_matching_contracts(
         "tierweave.attention.gated_delta_reference", modes=("training", "prefill"),
@@ -217,6 +219,7 @@ def gated_delta_attention(config: GPTConfig, *, head_dim: int | None = None,
 
 @register_component(
     "attention", "fla_gated_delta", backend="fla", dependencies=("torch", "flash-linear-attention", "triton"),
+    operation=GATED_DELTA_OPERATION,
     modes=("training", "prefill"), devices=("cuda",), dtypes=("float16", "bfloat16"), parameter_schema=_SCHEMA,
     parameter_layout_kind="direct", parameter_layout_recipe="attention.gated_delta.direct.v1",
     contracts=_matching_contracts(

@@ -20,6 +20,7 @@ from typing import Any
 
 from tierweave.core.module_effects import declare_composed_forward_rng
 from tierweave.modeling.gpt import ComponentFactory, GPTComponents, GPTConfig, build_gpt
+from tierweave.modeling.gpt.components import gelu_mlp
 
 
 @dataclass(frozen=True)
@@ -87,17 +88,26 @@ def decoder_pipeline_layout(topology, num_layers, virtual_chunks=1):
     return PipelineLayout(topology, virtual_chunks, rows)
 
 
-def _local_moe(config, *, num_experts, top_k):
-    """Unsharded reference with the same global expert keys and gates as native EP."""
+def build_local_moe(config: GPTConfig, *, num_experts: int, top_k: int,
+                    expert_factory: ComponentFactory = gelu_mlp) -> Any:
+    """Build local selected-softmax routing with a fresh dense module per expert."""
+    if not isinstance(config, GPTConfig) or not callable(expert_factory):
+        raise TypeError("Expected a GPTConfig and an expert factory")
+    if type(num_experts) is not int or num_experts < 1:
+        raise ValueError("num_experts must be a positive integer")
+    if type(top_k) is not int or not 1 <= top_k <= num_experts:
+        raise ValueError("top_k must be between one and num_experts")
+
     import torch
     from torch import nn
-    from tierweave.modeling.gpt.components import gelu_mlp
 
     class LocalExperts(nn.Module):
         def __init__(self):
             super().__init__()
             self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
-            self.experts = nn.ModuleDict({str(i): gelu_mlp(config) for i in range(num_experts)})
+            self.experts = nn.ModuleDict({str(i): expert_factory(config) for i in range(num_experts)})
+            if len({id(expert) for expert in self.experts.values()}) != num_experts:
+                raise ValueError("Each expert factory call must return a fresh module")
 
         def forward(self, hidden):
             rows = hidden.reshape(-1, config.hidden_size)
@@ -131,7 +141,7 @@ def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "s
     from functools import partial
 
     if mlp is None:
-        mlp = (partial(_local_moe, num_experts=config.num_experts, top_k=config.top_k)
+        mlp = (partial(build_local_moe, num_experts=config.num_experts, top_k=config.top_k)
                if config.num_experts else "gelu")
 
     def compose(builder):
@@ -199,4 +209,4 @@ def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "s
     return model
 
 
-__all__ = ("NanoGPTConfig", "build_model", "decoder_pipeline_layout")
+__all__ = ("NanoGPTConfig", "build_local_moe", "build_model", "decoder_pipeline_layout")

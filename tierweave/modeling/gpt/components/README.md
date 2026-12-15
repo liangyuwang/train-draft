@@ -36,6 +36,7 @@ layout before comparing outputs and gradients.
 [RMSNorm](norm/README.md#compare-rmsnorm-implementations) ·
 [Attention training](attention/README.md#compare-attention-training-implementations) ·
 [Embedding, dense FFN and LM head](../../../../docs/benchmarking.md#compare-embedding-dense-ffn-and-lm-head) ·
+[Local MoE and Gated DeltaNet](../../../../docs/benchmarking.md#compare-local-moe-and-gated-deltanet) ·
 [Transformer block](../../../../docs/benchmarking.md#compare-a-transformer-block)
 
 A factory's `register_component` record is the capability source. Query

@@ -62,6 +62,10 @@ from .....core.parameter_layout import ParameterPack, declare_parameter_layout, 
 from .....core.precision import AdapterComputePrecision
 
 
+GELU_MOE_OPERATION = "gelu_moe.v1"
+SWIGLU_MOE_OPERATION = "swiglu_moe.v1"
+
+
 def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, top_k: int,
                    *, quantized: bool = False) -> Any:
     """Declare ordinary expert parameters; a bound implementation owns fusion."""
@@ -530,6 +534,7 @@ def _build_expert_parallel_moe(
 
 @register_component(
     "mlp", "scattermoe", modes=("training", "prefill", "decode"), backend="scattermoe",
+    operation=GELU_MOE_OPERATION,
     dependencies=("torch", "scattermoe>=0.3,<0.4"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "float32"),
     contracts=_matching_contracts(
@@ -653,6 +658,7 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
 
 @register_component(
     "mlp", "sonicmoe", modes=("training", "prefill", "decode"), backend="sonicmoe",
+    operation=SWIGLU_MOE_OPERATION,
     dependencies=("torch", "sonic-moe>=0.1.2,<0.2"), devices=("cuda",),
     dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts(

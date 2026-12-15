@@ -4,10 +4,16 @@ import importlib.util
 import math
 import unittest
 
-from examples.model.nanogpt import NanoGPTConfig, build_model
+from examples.model.nanogpt import NanoGPTConfig, build_local_moe, build_model
 
 
 class NanoGPTConfigurationTests(unittest.TestCase):
+    def test_local_expert_configuration_is_checked_before_construction(self):
+        config = NanoGPTConfig().to_gpt_config()
+        for count, top_k in ((True, 1), (0, 1), (2, 3), (2, False)):
+            with self.subTest(count=count, top_k=top_k), self.assertRaises(ValueError):
+                build_local_moe(config, num_experts=count, top_k=top_k)
+
     def test_dimensions_and_flags_are_validated(self):
         config = NanoGPTConfig(vocab_size=19, block_size=8, n_layer=2, n_head=2, n_embd=8)
         self.assertEqual(config.to_gpt_config().intermediate_size, 32)
@@ -33,6 +39,17 @@ class NanoGPTModelTests(unittest.TestCase):
         self.torch = torch
         torch.manual_seed(101)
         self.config = NanoGPTConfig(vocab_size=19, block_size=8, n_layer=2, n_head=2, n_embd=8)
+
+    def test_local_experts_use_the_model_routing_and_independent_weights(self):
+        config = replace(self.config, num_experts=3, top_k=2)
+        mlp = build_model(config).blocks[0].mlp
+        local = build_local_moe(config.to_gpt_config(), num_experts=3, top_k=2)
+        local.load_state_dict(mlp.state_dict())
+        inputs = self.torch.randn(2, 3, config.n_embd)
+        self.torch.testing.assert_close(local(inputs), mlp(inputs), rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "fresh module"):
+            build_local_moe(config.to_gpt_config(), num_experts=2, top_k=1,
+                            expert_factory=lambda _: mlp.experts["0"])
 
     def reference(self, config, parameters, tokens):
         """Plain equations use separate Q/K/V slices and an explicit causal mask."""

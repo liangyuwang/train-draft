@@ -14,18 +14,21 @@ python scripts/benchmark.py run --name shared_prefix --format text
 | Experiment | Measured work | What stays fixed |
 | --- | --- | --- |
 | `nanogpt_training` | Compare eager and SDPA attention through one forward pass, mean next-token cross entropy and backward | [Smoke configuration](../model/nanogpt/configs/smoke.json), initial state, tied token and output weights, [synthetic microbatch](../training/data.py) and [loss](../training/session.py) |
+| `prefill` | Append the full prompt at once or in chunks, including the final short chunk | SDPA, empty sequences, prompt tokens and page size |
+| `decode` | Compare eager and registered cached attention backends over fixed one-token appends | Prompt history restored before each sample, continuation tokens and page size |
+| `kv_cache` | Compare two KV page sizes through prefill and decode | SDPA and identical logical work. Each pool has the minimum whole pages required. |
 | `shared_prefix` | Compare a batch of independent prefills with one prefill plus explicit KV forks, followed by fixed decode steps | Same model family, [generation engine](../inference/generate.py), prompt, continuations and page budget. The context length equals prompt length plus decode steps. |
 
 The [nanoGPT workload](workloads/nanogpt.py) uses random initialization and
 synthetic tokens. No checkpoint or tokenizer is required. It checks logits,
-loss and every unique parameter gradient for training. The [prefix workload](workloads/inference.py)
-also checks full-context eager logits and physical KV page counts. These
+loss and every unique parameter gradient for training. The [inference stages](workloads/inference_stages.py)
+and [prefix workload](workloads/inference.py) check full-context eager logits and physical KV page counts. These
 measurements exclude the optimizer update and the HTTP serving layer.
 
 ## Edit one experiment
 
-[defaults.json](defaults.json) contains 14 experiments. Omit `--name`
-to run all 15 comparisons. Use `--override` to change fields of one experiment
+[defaults.json](defaults.json) contains 22 experiments. Omit `--name`
+to run all 23 comparisons on CPU. Use `--override` to change fields of one experiment
 without editing the file. An override replaces a sweep's value list in full.
 
 ```sh
@@ -35,6 +38,10 @@ python scripts/benchmark.py run --name shared_prefix --override '{"parameters":{
 python scripts/benchmark.py run --name dense_ffn_swiglu --override '{"parameters":{"intermediate_size":192,"bias":false}}' --format text
 python scripts/benchmark.py run --name lm_head_training --override '{"parameters":{"mode":"decode","sequence_length":1,"vocab_size":257}}' --format text
 python scripts/benchmark.py run --name transformer_block_training --override '{"parameters":{"activation":"swiglu"}}' --format text
+python scripts/benchmark.py run --name moe_swiglu --override '{"parameters":{"num_experts":8,"top_k":2}}' --format text
+python scripts/benchmark.py run --name gated_delta_training --override '{"parameters":{"mode":"prefill","sequence_length":16}}' --format text
+python scripts/benchmark.py run --name decode --override '{"parameters":{"prompt_length":31,"steps":4}}' --format text
+python scripts/benchmark.py run --name kv_cache --override '{"parameters":{"reference_page_size":8,"candidate_page_size":16}}' --format text
 ```
 
 Previously, individual experiments lived under the production package.
@@ -55,18 +62,26 @@ Use the same hardware and software stack when interpreting speedups.
 | Experiments | What they isolate |
 | --- | --- |
 | `rms_norm_training`, `causal_attention_training` | Individual operations from the model, including backpropagation against independent formulas |
+| `gated_delta_training` | Full-sequence Gated DeltaNet from a fresh zero state, including projections, gates and recurrent updates |
 | `embedding_training` | Token and learned position lookup, including both table gradients |
 | `dense_ffn_gelu`, `dense_ffn_swiglu` | Local projections and activation, comparing implementations of each FFN separately |
+| `moe_gelu`, `moe_swiglu` | All-expert evaluation versus sparse dispatch using the same top-k router, expert weights and activation |
 | `lm_head_training` | Untied, bias-free projection to the full vocabulary before loss or sampling |
 | `transformer_block_training` | Eager versus SDPA in one complete pre-norm block with a fixed FFN and both residual paths |
 | `gradient_storage` | FP32 and BF16 gradient accumulation and rounding |
+| `adamw_update` | One CPU AdamW group update from nonzero moments, compared with unfused PyTorch |
+| `activation_recomputation` | A complete GPT AdamW step with retained activations versus recomputation |
 | `weight_prefetch`, `gradient_transfer`, `optimizer_window` | Scheduling in a small untied GPT with an AdamW update. Prefetch compares depths 2 and 4 separately with depth 1. |
 | `linear_weights` | Weight offload in a single linear layer with an AdamW update |
 
 The embedding, dense FFN and head experiments time a functional PyTorch
 baseline and discover registered implementations of the same operation.
 Set `mode` to `training` for forward and backward, or to `prefill` or
-`decode` for forward only. Decode requires `sequence_length` of 1.
+`decode` for forward only. The same modes apply to local MoE. Decode requires
+`sequence_length` of 1. Gated DeltaNet accepts `training` and `prefill`.
+These local operations use no KV history. For cached execution, select the
+separate `decode` experiment. Optional CUDA implementations appear in reports
+with their admission results. The standalone `adamw_update` requires CPU.
 The [workload guides](../../docs/benchmarking.md#workload-guides) cover each
 timing boundary. CPU offload measurements cannot predict device transfer times.
 

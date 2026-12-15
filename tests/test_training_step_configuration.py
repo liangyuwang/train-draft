@@ -52,6 +52,37 @@ class TrainingStepConfigurationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
 class GPTStepConfigurationTests(unittest.TestCase):
+    def test_activation_policy_changes_readers_and_preserves_complete_updates(self):
+        for offload in (False, True):
+            with self.subTest(offload=offload):
+                case = training_step_case(
+                    workload="gpt", width=8, batch_size=2, microbatches=2,
+                    reference={"offload.weight": offload, "block.activation_policy": "retain"},
+                    candidate={"offload.weight": offload, "block.activation_policy": "recompute"})
+                self.assertEqual(case.conditions["configuration"]["effective_changes"], ["block.activation_policy"])
+                self.assertEqual(case.conditions["activation_policy"],
+                                 {"baseline": "retain", "configuration": "recompute"})
+                report = run_benchmark(case, [case.variable], warmup=0, repeats=2, verify_timed=True)
+                left, right = report.results
+                self.assertEqual((left.status, right.status), ("reference", "passed"))
+                count = 2 * len(right.metadata["blocks"])
+                self.assertEqual([r.metadata["backward_weight_loads"] for r in report.results], [0, count])
+                self.assertEqual([r.metadata["retained_weight_stages"] for r in report.results], [int(offload), 0])
+                self.assertEqual([r.metadata["weight_stages"] for r in report.results],
+                                 [0, 2 * count if offload else 0])
+
+    def test_identical_results_cannot_hide_an_ignored_activation_policy(self):
+        from tierweave.training.adapters import gpt_invocations
+
+        case = training_step_case(workload="gpt", width=8, batch_size=1, microbatches=1,
+                                  candidate={"block.activation_policy": "retain"})
+        with patch("examples.benchmarking.workloads.training_step.gpt_invocations",
+                   side_effect=lambda model, **options: gpt_invocations(model, activation_policy="recompute")):
+            report = run_benchmark(case, [case.variable], warmup=0, repeats=1, verify_timed=True)
+        self.assertEqual(report.results[1].status, "mismatch")
+        self.assertIn("backward_weight_loads", report.results[1].reason)
+        self.assertIsNone(report.to_dict()["results"][1]["median_speedup"])
+
     def test_layer_count_changes_the_model_and_real_workload(self):
         case = training_step_case(workload="gpt", num_layers=3, width=8, batch_size=1, microbatches=1)
         self.assertEqual(case.conditions["model"]["num_layers"], 3)

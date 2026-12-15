@@ -9,9 +9,13 @@ from tierweave.benchmarking import BenchmarkRegistry
 from .workloads.attention import attention_training_candidates, attention_training_case
 from .workloads.dense_ffn import dense_ffn_candidates, dense_ffn_case
 from .workloads.embedding import embedding_candidates, embedding_case
+from .workloads.gated_delta import gated_delta_candidates, gated_delta_case
 from .workloads.gradient_accumulation import gradient_accumulation_case
+from .workloads.inference_stages import decode_candidates, decode_case, kv_cache_case, prefill_case
 from .workloads.lm_head import lm_head_candidates, lm_head_case
+from .workloads.moe import moe_candidates, moe_case
 from .workloads.nanogpt import nanogpt_training_case, prefix_model
+from .workloads.optimizer import adamw_case
 from .workloads.rms_norm import rms_norm_candidates, rms_norm_case
 from .workloads.training_step import training_step_case
 from .workloads.transformer_block import transformer_block_case
@@ -69,6 +73,8 @@ def build_registry() -> BenchmarkRegistry:
     named("norm.rms", rms_norm_case, (*_SHAPE, "dtype", "mode"), discover=rms_norm_candidates)
     named("attention.causal.training", attention_training_case, (*_SHAPE, "dtype", "num_heads"),
           discover=attention_training_candidates)
+    named("attention.gated_delta", gated_delta_case, (*_SHAPE, "dtype", "num_heads", "mode", "bias"),
+          discover=gated_delta_candidates)
     named("embedding.learned", embedding_case, (*_SHAPE, "dtype", "mode", "vocab_size", "index_dtype"),
           discover=embedding_candidates)
     named("head.linear", lm_head_case, (*_SHAPE, "dtype", "mode", "vocab_size"), discover=lm_head_candidates)
@@ -76,11 +82,22 @@ def build_registry() -> BenchmarkRegistry:
         named(f"ffn.dense.{activation}", partial(dense_ffn_case, activation=activation),
               (*_SHAPE, "dtype", "mode", "intermediate_size", "bias"),
               discover=partial(dense_ffn_candidates, activation))
+        named(f"ffn.moe.{activation}", partial(moe_case, activation=activation),
+              (*_SHAPE, "dtype", "mode", "intermediate_size", "bias", "num_experts", "top_k"),
+              discover=partial(moe_candidates, activation))
     named("transformer_block.training", transformer_block_case,
           (*_SHAPE, "dtype", "num_heads", "intermediate_size", "activation", "bias"),
           discover=attention_training_candidates)
     named("training.gradient_accumulation", gradient_accumulation_case, ("elements", "contributions"),
           candidate="bfloat16")
+    named("optimizer.adamw", adamw_case, ("matrices", "rows", "columns"), candidate="tierweave_adamw")
+    named("inference.prefill", prefill_case, ("batch_size", "prompt_length", "chunk_size", "page_size"),
+          candidate="chunked")
+    named("inference.decode", decode_case, ("batch_size", "prompt_length", "steps", "page_size"),
+          discover=decode_candidates)
+    named("inference.kv_cache", kv_cache_case,
+          ("batch_size", "prompt_length", "steps", "reference_page_size", "candidate_page_size"),
+          candidate="candidate")
     named("inference.prefix_reuse", prefix_model, ("branches", "prompt_length", "steps", "page_size"),
           candidate="fork", baseline="independent")
 

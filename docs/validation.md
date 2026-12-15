@@ -1,5 +1,49 @@
 # Validation boundaries
 
+## Local routing, recurrence, training and inference
+
+On 2026-12-15, the [default suite](../examples/benchmarking/defaults.json)
+passed all 23 comparison points across 22 experiments on macOS 26.5.1 arm64,
+Python 3.11.10 and PyTorch 2.5.1 with one CPU thread. The CLI used seed
+2026, one warmup and two verified samples. Disabling site packages or
+requesting unavailable CUDA retained all 23 reports with exit status 1.
+Full CPU/Gloo discovery passed 2,788 of 2,839 tests, with the same 51
+skips as the preceding component and block run. Focused regression passed
+326 of 330 tests. With site packages disabled, 72 passed and 92 skipped.
+
+The eight additional experiments also passed 24 CPU comparisons with
+overrides at seeds 0, 2026 and 2^63−1. These covered single-token top-1
+GELU routing, eight SwiGLU experts, full-sequence Gated DeltaNet prefill,
+seven 19-by-17 AdamW matrices, a three-layer GPT step, uneven prefill
+chunks, a longer decode history and KV page sizes 8 and 16.
+
+- [Local MoE](benchmarking.md#compare-local-moe-and-gated-deltanet) passed
+  240 training comparisons across GELU and SwiGLU, both bias choices,
+  FP32, FP64, BF16 and FP16, five seeds and three routing configurations.
+  After sharing the local router, 32 dense and routed nanoGPT configurations
+  matched `23d4e15` exactly for initial weights, logits, parameter gradients
+  and CPU RNG state.
+  Gated DeltaNet passed 480 training comparisons across six shapes, both
+  bias choices, four dtypes and ten seeds. Both used the existing local
+  component tolerances.
+- The [inference stages](benchmarking.md#measure-prefill-decode-and-kv-paging)
+  passed 18 default and modified CPU comparisons across three seeds.
+  Maximum absolute error against full-context eager was below 3e-7.
+  For two sequences of 18 tokens, page sizes 4 and 8 used 10 and 6 pages
+  respectively, with allocated KV pools of 40,960 and 49,152 bytes.
+  An attention candidate missing the KV interface was excluded and the
+  following SDPA candidate completed normally.
+- The [AdamW group](benchmarking.md#compare-a-cpu-adamw-update) passed
+  24 combinations of shape, seed and verification mode. A single nonfinite
+  master or moment disqualified the timed sample in both verification modes.
+  The [activation policy tests](../tests/test_training_step_configuration.py)
+  checked retained and recomputed GPT updates with resident and streamed
+  weights. A deliberately ignored policy disqualified the comparison.
+
+The CPU MoE candidate composes local dense experts. This run did not measure
+expert-parallel communication, CUDA, FLA, ScatterMoE, SonicMoE, allocator
+peaks or production speedups.
+
 ## Local component and block comparisons
 
 On 2026-12-15, the [default suite](../examples/benchmarking/defaults.json)

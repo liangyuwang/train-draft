@@ -77,20 +77,28 @@ def _plan_evidence(engine, metadata):
 
 def _required(settings, keys, calls):
     counts = {key: {"version": 2, "master_version": 2, "optimizer_step": 2} for key in keys}
+    recompute = settings["block.activation_policy"] == "recompute"
     return {"version": 2, "update_counts": counts, "plan_reused": True,
-            "weight_stages": 2 * calls if settings["offload.weight"] else 0,
+            "backward_weight_loads": calls if recompute else 0,
+            "weight_stages": 2 * calls if settings["offload.weight"] and recompute else 0,
+            "retained_weight_stages": int(settings["offload.weight"] and not recompute),
             "cpu_gradient_batches": calls if settings["offload.grad"] else 0,
             "windows": {key: settings[key] for key in WINDOWS}}
 
 
 def _execution_evidence(engine, result, block_count):
     stages = tuple(f"/{phase}{i}/stage" for i in range(block_count) for phase in ("f", "b"))
+    # Retained backwards reuse the forward lease. Recomputed blocks acquire a
+    # new reader even when all weights are resident and no transfer occurs.
+    loads = tuple(f"/b{i}/load" for i in range(block_count))
     tasks = [span.task_id for span in result.execution.spans]
     counts = {key: {"version": entry.version, "master_version": entry.master_version,
                     "optimizer_step": entry.optimizer_step}
               for key, entry in engine.store.entries.items()}
     return {"version": result.version, "update_counts": counts, "plan_reused": engine.executor.reused,
+            "backward_weight_loads": sum(task.endswith(loads) for task in tasks),
             "weight_stages": sum(task.endswith(stages) for task in tasks),
+            "retained_weight_stages": sum(task.endswith("retained_weights/stage") for task in tasks),
             "cpu_gradient_batches": sum(task.endswith("/gradient_accumulate") for task in tasks),
             "windows": {k: getattr(engine.config, k.removeprefix("engine.")) for k in WINDOWS}}
 
@@ -171,6 +179,7 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
         raise ValueError("seed must be an integer in [0, 2**63)")
     validate_device(device)
     variable, configuration, sides = compare_settings(workload, option, reference, candidate)
+    policies = {name: settings["block.activation_policy"] for name, settings in sides.items()}
     precision = "precision.grad_storage_dtype" in configuration["effective_changes"]
     windows_only = set(configuration["effective_changes"]).issubset(WINDOWS)
     rtol = (0.0 if precision else 1e-5) if rtol is None else rtol
@@ -204,7 +213,7 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
     def prepare_step(torch, target, settings):
         model, prime, measured = build(torch, model_config, microbatches, batch_size, seed)
         initial = {key: tensor.detach().clone() for key, tensor in model.named_parameters()}
-        calls = gpt_invocations(model, activation_policy="recompute")
+        calls = gpt_invocations(model, activation_policy=settings["block.activation_policy"])
         applied, plan = _layout(initial, calls, config, settings)
         required = _required(settings, initial, microbatches * len(calls))
         dtype = getattr(torch, settings["precision.grad_storage_dtype"])
@@ -320,7 +329,8 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
         name="training.step", reference="baseline", variable=variable,
         conditions={"configuration": configuration, "workload": workload, "microbatches": microbatches,
                     "batch_size": batch_size, "width": width, "seed": seed, "device": device, "rtol": rtol, "atol": atol,
-                    "model": model_description, "activation_policy": "recompute", "loss": loss_name,
+                    "model": model_description, "loss": loss_name,
+                    "activation_policy": policies if len(set(policies.values())) > 1 else policies["baseline"],
                     "optimizer": {"kind": config.kind, "lr": config.lr, "weight_decay": config.weight_decay,
                                   "beta1": config.beta1, "beta2": config.beta2, "eps": config.eps},
                     "cpu_workers": 2, "trace": True},

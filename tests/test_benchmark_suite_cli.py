@@ -97,6 +97,10 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
              "linear", "output", [2, 1, 17]),
             ("dense_ffn_swiglu", {"intermediate_size": 19, "bias": False},
              "swiglu", "gate.weight_gradient", [19, 12]),
+            ("moe_swiglu", {"num_experts": 3, "top_k": 1, "intermediate_size": 7},
+             "routed", "experts.2.gate.weight_gradient", [7, 12]),
+            ("gated_delta_training", {"num_heads": 3, "bias": False},
+             "gated_delta", "o_norm.weight_gradient", [4]),
             ("transformer_block_training", {"activation": "swiglu", "num_heads": 3, "intermediate_size": 13},
              "sdpa", "mlp.gate.weight_gradient", [13, 12]),
         )

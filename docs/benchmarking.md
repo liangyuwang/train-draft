@@ -36,13 +36,14 @@ return a failing exit status when the requested device or runtime is unavailable
 | Attention training through [`attention_training_case`](../examples/benchmarking/workloads/attention.py) | Registry operation. Heads, bias, dtype. Fixed causal full sequences, zero dropout, canonical QKV/projection layout. | [Test](../tests/test_attention_benchmark.py). Same inputs, weights and cotangents. Output and every gradient. | **Case** measuring eager versus admitted implementations. CPU [Record](validation.md#local-attention-training-benchmark). | Logical tensor payloads recorded. Allocator peak unmeasured. | Cached/packed/distributed workloads and native GPU candidates need their own applicable evidence. |
 | [Learned embedding](../examples/benchmarking/workloads/embedding.py) and [LM head](../examples/benchmarking/workloads/lm_head.py) | Vocabulary size, mode, shape and dtype. Embeddings also select index dtype. | [Embedding](../tests/test_embedding_benchmark.py) and [head](../tests/test_lm_head_benchmark.py) tests cover repeated indices, table gradients and full-width logits. | Two [local cases](#compare-embedding-dense-ffn-and-lm-head) against functional PyTorch. | Operand and result bytes. | Tied weight updates, prepared projections and allocator peaks. |
 | [Dense FFN](../examples/benchmarking/workloads/dense_ffn.py) | Fixed activation, gating, width and bias within each comparison. | [Test](../tests/test_dense_ffn_benchmark.py) checks every enabled projection and rejects incorrect gate gradients. | Separate GELU and SwiGLU cases. | Operand and result bytes. | Native Liger, sharded and quantized comparisons. |
-| MoE and Gated DeltaNet through [component factories](../tierweave/modeling/gpt/components/README.md) | Routing and recurrence changes can change the mathematical operation. | [MoE](../tests/test_moe_backends.py) and [recurrence](../tests/test_gated_delta.py) tests. Native coverage varies. | Tests and selected records. No owner comparison case for these families. | Declared workspace/layouts. No common observed peak. | Same-operation reference cases. Separate quantized implementation fidelity from higher-precision error. |
+| [Local MoE](../examples/benchmarking/workloads/moe.py) | Fixed expert count, top-k, activation, bias and routing rule. | [Test](../tests/test_moe_benchmark.py) checks outputs, input, router and all expert gradients including unused experts. | [GELU and SwiGLU cases](#compare-local-moe-and-gated-deltanet) include routing and standalone packing. | Logical tensor bytes. | Native ScatterMoE and SonicMoE timing, distributed routing, quantized experts and allocator peaks. |
+| [Gated DeltaNet](../examples/benchmarking/workloads/gated_delta.py) | Full sequence, fixed head geometry and zero initial state. | [Test](../tests/test_gated_delta_benchmark.py) checks outputs and gradients against an independent recurrence. | [Local training or prefill](#compare-local-moe-and-gated-deltanet). | Logical tensor bytes. | Native FLA, cached state and allocator peaks. |
 | Packed computation parameters through [`ParameterLayoutContract`](parameter_layouts.md) | Physical packing/permutation preserves declared logical coordinates, not arbitrary shape equivalence. | [Test](../tests/test_component_parameter_layout.py). Output/gradient layouts. [distributed Test](../tests/test_parameter_layout_distributed.py). | No isolated packing-versus-direct Case. | Planned arenas/views are Estimates. | Completed packing, compute and transfer costs with logical gradient alignment. |
 | [Transformer block](../examples/benchmarking/workloads/transformer_block.py) | Change the local causal attention implementation while holding normalization and FFN fixed. | [Block test](../tests/test_transformer_block_benchmark.py) checks both residuals, output and all gradients. | [Complete block case](#compare-a-transformer-block) with a [CPU record](validation.md#local-component-and-block-comparisons). | Operand and result bytes. | Cached execution and distributed blocks. |
-| Block execution through [`FunctionalBlock`](../tierweave/training/adapters/functional.py) | `activation_policy`, compile options and [native recipes](native_graphs.md). Replay must preserve versions, RNG and effects. | [Compile Test](../tests/test_block_compile.py), [graph Test](../tests/test_training_cuda_graph.py). Outputs/gradients, fresh state and cleanup. | [Overhead Script](../scripts/profile_python_overhead.py) includes retain/recompute steps. | Retained-memory/slot Estimates. Allocator peak not generally measured. | Isolate replay and retained-state costs on real admitted backends. |
+| Block execution through [`FunctionalBlock`](../tierweave/training/adapters/functional.py) | `activation_policy`, compile options and [native recipes](native_graphs.md). | [Step tests](../tests/test_training_step_configuration.py) check backward readers, staging and updates. [Compile](../tests/test_block_compile.py) and [graph](../tests/test_training_cuda_graph.py) tests cover separate execution paths. | [Completed GPT step](#compare-completed-training-steps) varies retain/recompute. | Staging lease peaks. | Retained activations and allocator peaks, isolated replay costs and GPU measurements. |
 | Model through [`build_gpt`, `GPTBuilder`](../tierweave/modeling/gpt/README.md) | Components, depth/width, head and execution boundaries. Architecture changes are not interchangeable implementations. | [Composition Test](../tests/test_gpt_composition.py), [GPT Test](../tests/test_gpt.py). The [step Case](../tierweave/training/engine/README.md#compare-completed-training-steps) checks next-token loss and gradients against an unsplit GPT. | Two-layer GPT [CPU Record](validation.md#local-gpt-scheduling-windows). Dense workloads also exist in training/decode Scripts. | Step Case records tensor and arena bytes and staging lease peaks. Total model peak remains unmeasured. | Extend matched-state comparisons to additional model compositions. |
 | [nanoGPT training](#compare-attention-in-nanogpt) | Eager versus SDPA in the same two-layer model and synthetic batch. | Checks FP32 logits, mean next-token loss and all distinct parameter gradients. | [Case](../examples/benchmarking/workloads/nanogpt.py) covers a forward and backward pass. | No allocator peak measurement. | No optimizer update, distributed execution or convergence claim. |
-| Optimizer math and matrix batching through [`OptimizerConfig`](optimizers.md), `optimizer_matrix_batch_bytes` | AdamW/Muon recipes. Same-device FP32 Muon batching keeps independent units, but batched GEMM can round differently. | [Batch Test](../tests/test_optimizer_matrix_batch.py), [head-unit Test](../tests/test_headwise_optimizer_training.py). | [Step Script](../scripts/benchmark_training_optimizer.py). Warmed completed steps, dispatch verification and optional saved state. | Explicit workspace budget/graph counts. No allocator-peak measurement in this Script. | Generic optimizer Case with state/direction checks. Unequal state digests require tolerance-based tensor comparisons. |
+| Optimizer math and matrix batching through [`OptimizerConfig`](optimizers.md), `optimizer_matrix_batch_bytes` | Fixed AdamW settings and starting moments. Muon batching can change rounding. | [AdamW](../tests/test_optimizer_benchmark.py), [batch](../tests/test_optimizer_matrix_batch.py) and [head-unit](../tests/test_headwise_optimizer_training.py) tests. | [CPU AdamW case](#compare-a-cpu-adamw-update) isolates one group. [Step script](../scripts/benchmark_training_optimizer.py) measures completed steps. | Group size, script workspace budget and graph counts. | Muon state and direction checks, device updates and allocator peaks. |
 | Distributed optimizer through [`OptimizerUnitLayout`, task plans](optimizers.md#tp-task-execution) | TP microgroup bytes, matrix batch bytes, ownership. Per-head versus whole-matrix Muon changes the algorithm. | [Task Test](../tests/test_optimizer_task_graph.py), [distributed Test](../tests/test_optimizer_runtime_distributed.py). Align complete logical units. | [TP Script](../scripts/benchmark_tp_optimizer.py). Maximum completed step time across ranks. Optional final tensors. | Planned group/host-slot bytes. Actual network traffic and device peak unmeasured. | Real multi-GPU scaling. Compare group/batch changes at fixed mathematical units. |
 | Optimizer compilation/artifacts through [`optimizer_compile_options`](optimizers.md#optional-optimizer-computation-compilation) | Compiler choices, dynamic scalars and replica artifact agreement. No change to acceptance/publication ownership. | [Math Test](../tests/test_optimizer_compiled_math.py), [artifact Test](../tests/test_optimizer_artifact_preparation.py). | Optimizer Scripts record warmed compiler graph counts. Setup/artifact costs are separate. | Candidate workspace declarations. Native compiler pools unmeasured. | Native artifact distribution cost and repeated-state numerical/peak-memory comparisons. |
 | Training precision through [`apply_block_config`, `PrecisionPolicy`](precision.md) | [Declared effects](public_interfaces.md#per-block-precision-controls) for weight, gradient and Muon dtypes. | [Policy Test](../tests/test_block_precision_config.py), [precision Test](../tests/test_optimizer_precision.py) and [gradient Test](../tests/test_gradient_accumulation_benchmark.py). Independent checks of each storage recipe and FP32 drift. | [Gradient Case](../examples/benchmarking/workloads/gradient_accumulation.py) isolates accumulation. The step below includes an AdamW update. | Observed persistent gradient payload. Allocator peak unmeasured. | Weight and Muon precision in full updates, distributed reductions and convergence. |
@@ -55,7 +56,7 @@ return a failing exit status when the requested device or runtime is unavailable
 
 | Surface and entry | Controls and actual effect declarations | Correctness and alignment | Time evidence | Resource evidence | Remaining gap |
 | --- | --- | --- | --- | --- | --- |
-| Prefill/decode through [`run_decode_trace`](../examples/benchmarking/workloads/inference.py), `InferenceEngine` | Fixed tokens, history, precision and cache geometry. Compare identical model versions and input order. | `compare_decode_logits`. [engine Test](../tests/test_inference_engine.py), [TP Test](../tests/test_inference_tp.py), [EP Test](../tests/test_inference_ep.py). | Reusable trace helper times completed CPU logits. Decode Script supplies fixtures. | [Resource reports](../tests/test_inference_resources.py) are Estimates with explicit unknown costs. | General eager/backend latency and throughput Case, including distributed replicas. |
+| [Prefill, decode and KV paging](../examples/benchmarking/workloads/inference_stages.py) | Fixed FP32 model and token order. Vary chunking, cached attention or page size separately. | [Stage tests](../tests/test_inference_stages_benchmark.py) check all measured logits against uncached eager, committed lengths, pages and cleanup. | [Three cases](#measure-prefill-decode-and-kv-paging) time through CPU logits. [Trace helper](../examples/benchmarking/workloads/inference.py) also exposes per-step times. | Observed live pages and allocated KV pool bytes. | Native GPU timing, allocator peaks and distributed replicas. |
 | Full/token scoring through [`score_full`, `ScoreSelection`](../tierweave/inference/README.md#scoring-token-positions) | Positions, temperature, token IDs/top-k. Full-vocabulary normalization. `num_pages=0` removes persistent KV. | [Engine Test](../tests/test_inference_engine.py). Selected outputs versus full logits, zero-page and live-cache isolation. | Tests/OPD Records. No cached-versus-uncached scoring Case. | Zero KV allocation is structural. Forward/selected-output workspace peak unmeasured. | Completed scoring time and output/workspace bytes at matched selected positions. |
 | Prefix sharing through [`prefix_reuse_case`](../examples/benchmarking/workloads/inference.py) | Branch count, prompt/decode lengths and page size. Explicit fork within one weight version. | [Prefix reuse](../tests/test_prefix_reuse_benchmark.py) and [FlashInfer CPU doubles](../tests/test_inference_flashinfer_graph.py) check logits, shared pages, partial-page copies and cleanup. | **Case** measuring independent prefill versus fork. CPU [Record](validation.md#explicit-prefix-reuse-benchmark). | Observed live-page counts, fixed KV-pool bytes and [logical reference budgets](../tests/test_inference_memory_declarations.py). | Native GPU timings/allocator peaks. Serving cache-hit search and KV offload are unimplemented. |
 | Native decode graphs through [`gpt_adapter(..., decode_graph_batch_sizes=...)`](native_graphs.md) | Explicit admitted native recipe, batch/history capacity and replay policy. Actual replay must be observed. | [Benchmark Test](../tests/test_decode_graph_benchmark.py), [native graph Tests](../tests/test_inference_flashinfer_graph.py). CPU doubles are not native evidence. | [Decode Script](../scripts/benchmark_decode_graph.py). Eager/graph decode plus serving. Unavailable CUDA/FlashInfer is `not_run`. | Script records CUDA allocated peak. Known graph payloads differ from unknown native pools. | Real supported GPU accuracy/speedup and capacity sweeps. Setup/capture excluded from steady timings. |
@@ -121,6 +122,23 @@ backward. Compare logits, loss and every unique parameter gradient. The
 token embedding and output head share one gradient. For optimizer state,
 weight publication or scheduling controls, use the completed-step case below.
 
+### Compare a CPU AdamW update
+
+`adamw_update` compares one local [TierWeave AdamW group](../examples/benchmarking/workloads/optimizer.py)
+with `torch.optim.AdamW` using `foreach=False` and `fused=False`. Choose positive
+integers for `matrices`, `rows` and `columns`. Each matrix has its own FP32
+master weight, gradient and two moments. A seeded first update supplies
+nonzero history. Each trial restores and checks that state before timing.
+
+Time the synchronous second update through the master, moment and counter
+writes. Setup, restoration, gradient generation, weight publication and
+verification are outside timing. The independent formula uses FP64 and
+rounds to FP32 after each step. Reports compare both paths with that formula
+and with each other at relative tolerance 1e-6. Absolute tolerances are
+1e-7 for the master, 2e-8 for the first moment and 1e-12 for the second.
+Each timed update must leave finite masters and moments, even when the
+caller requests a separate numerical observation with `verify_timed=False`.
+
 ### Compare completed training steps
 
 Choose `weight_prefetch` in the [example defaults](../examples/benchmarking/defaults.json).
@@ -166,6 +184,7 @@ before model allocation. A combined change measures its joint effect.
 | `engine.prefetch_depth` | Bound in-flight weight operations. Resident weights can still have release dependencies. |
 | `engine.optimizer_window` | Bound concurrent update and publication slots. One bucket can change capacity without changing dependencies. |
 | `engine.grad_transfer_window` | Bound pending gradient transfers. Changing this requires CPU gradient accumulation on at least one side. |
+| `block.activation_policy` | Example option passed to every invocation. Choose `retain` or `recompute` (default). |
 
 The default `linear` workload uses a square FP32 layer with bias. Its first
 step produces gradients of 1/128 for the weights and 1/16 for the bias, exactly
@@ -176,8 +195,14 @@ batches of length eight. Choose a width divisible by four and a positive
 `num_layers` (default 2). GPT initialization requires the default PyTorch
 dtype to be `torch.float32`.
 
-Both use one rank, FP32 compute weights, CPU AdamW master weights and moments,
-and recomputation. The case builds invocation and layout declarations, applies
+Both use one rank, FP32 compute weights and CPU AdamW master weights and moments.
+`activation_recomputation` holds placement and scheduling fixed while changing
+the GPT invocation policy from `retain` to `recompute`. Retained backwards
+reuse the forward weight readers. Recomputed blocks acquire one new reader
+per invocation and microbatch. The case checks those counts in the completed
+trace. With weight offload, retaining stages a single step cache while
+recomputation stages weights separately for forward and backward.
+The case builds invocation and layout declarations, applies
 block policies, then uses [bucket planning](../tierweave/training/planning/README.md) and
 `ParameterStore.from_plan`. Each sample starts with a drained restore and a
 fresh engine. The first update primes the plan. The measured second
@@ -347,6 +372,38 @@ prequantized and adapter-prepared implementations need separate setup and
 completion boundaries. Each result records logical tensor sizes in bytes.
 These counts exclude temporary allocations and allocator overhead.
 
+### Compare local MoE and Gated DeltaNet
+
+`moe_gelu` and `moe_swiglu` measure the same [routing rule](../examples/benchmarking/workloads/moe.py)
+with different expert families. Set `num_experts` to a positive integer and
+choose `top_k` from 1 through that count. Each token takes the top-k logits
+and applies softmax only to that selection. There is no auxiliary loss or
+token dropping. A single selected expert gives zero router gradient.
+
+The measured `all_experts` baseline computes every expert and gathers the
+selected outputs. Its intermediate storage scales with tokens times experts
+times hidden width. The `routed` candidate uses [nanoGPT's local MoE](../examples/model/nanogpt/README.md#architecture)
+to dispatch selected rows to the registered dense modules. The independent CPU formula uses a dense gate
+matrix. Training checks every named gradient, including zeros for unused
+experts. Registry candidates include ScatterMoE for GELU and SonicMoE for
+SwiGLU. Their standalone calls include packing of the same logical expert
+parameters. This comparison uses no process group or expert-parallel traffic.
+
+`gated_delta_training` starts [Gated DeltaNet](../examples/benchmarking/workloads/gated_delta.py)
+from zero state on every call. Choose a positive `num_heads` dividing
+`hidden_size`. The comparison includes Q/K normalization, decay, the gated
+delta update, per-head RMS normalization and output projection. The CPU
+formula updates transposed state matrices. Use `training` for all gradients
+or `prefill` for full-sequence forward only. Cached recurrence is outside
+this case. The optional FLA candidate requires compatible CUDA hardware,
+head width and FP16 or BF16.
+
+Both families use the local shape, bias, precision and tolerance settings
+described here. Each registered implementation must satisfy the selected
+operation, parameter schema, layout and precision contract. The
+[CPU record](validation.md#local-routing-recurrence-training-and-inference)
+lists the exercised configurations.
+
 ### Compare a Transformer block
 
 `transformer_block_training` measures a full local GPT block from hidden
@@ -370,6 +427,32 @@ matching mathematical operations. A mismatch keeps timings and withholds
 speedup. See the [CPU observations](validation.md#local-component-and-block-comparisons).
 
 ### Comparing inference implementations
+
+#### Measure prefill, decode and KV paging
+
+The [three experiments](../examples/benchmarking/workloads/inference_stages.py)
+use the nanoGPT smoke model with a context limit of `prompt_length + steps`.
+Each trial starts with fresh sequences and uses the same batched tokens.
+Timings run through completed FP32 logits on CPU. Creating and releasing
+sequences, assembling the collected logits and checking results are outside
+timing. Each measured position is checked against a separate uncached eager
+forward with relative and absolute tolerances of 1e-5.
+
+| Experiment | Timed calls | Comparison |
+| --- | --- | --- |
+| `prefill` | All prompt appends from empty history | One SDPA call versus chunks of `chunk_size` tokens, including any shorter tail. Require `0 < chunk_size < prompt_length`. |
+| `decode` | A fixed number of one-token decode calls | Eager versus registered attention with direct KV access. Each backend prefills the same prompt before timing. |
+| `kv_cache` | Full SDPA prefill followed by all decode calls | Vary `reference_page_size` and `candidate_page_size` with identical tokens and batch order. Choose distinct positive sizes. |
+
+Batch size, prompt length and page size are positive integers. Decode and
+paging require positive `steps`. Each engine allocates enough whole pages for
+each sequence independently. The report records initial and final lengths,
+live pages and allocated KV pool bytes. Page rounding can change pool bytes
+at fixed logical work. These counts exclude other allocations and workspaces.
+A registered attention implementation without an explicit KV cache interface
+is marked `not_applicable` before timing. Other candidates still run.
+
+#### Run custom inference traces
 
 Import the [inference workload helpers](../examples/benchmarking/workloads/inference.py)
 from `examples.benchmarking.workloads.inference`. Prepare the

@@ -23,6 +23,15 @@ The unsharded model and distributed EP use the same global expert names and
 selected-top-k softmax. The [GPT-2-sized MoE configuration](configs/gpt2-moe.json)
 keeps the 12-layer, 12-head, 768-wide decoder and routes each token to two of
 four experts in every layer.
+
+`build_local_moe(config, num_experts=..., top_k=...)` also builds that routed
+layer on its own from a `GPTConfig`. Choose a positive expert count and
+`1 <= top_k <= num_experts`. The default expert factory builds a GELU MLP.
+An optional `expert_factory` receives the same config and must return a fresh
+module preserving the hidden width for each expert, including empty token
+batches. The [MoE benchmarks](../../../docs/benchmarking.md#compare-local-moe-and-gated-deltanet)
+use this routing implementation for both GELU and SwiGLU.
+
 Embedding, attention and residual dropout use the configured dropout probability;
 projection biases are optional. The token table and vocabulary projection share
 one parameter by default, including one accumulated gradient and optimizer state.

@@ -16,6 +16,16 @@ from tierweave.benchmarking.torch_support import device_metadata, target_device,
 _SMOKE = Path(__file__).resolve().parents[2] / "model/nanogpt/configs/smoke.json"
 
 
+def _initialized_model(config, attention):
+    """Load identical eager weights even if a factory consumes extra random draws."""
+    model = build_model(config, attention="eager")
+    if attention != "eager":
+        weights = model.state_dict()
+        model = build_model(config, attention=attention)
+        model.load_state_dict(weights)
+    return model
+
+
 def nanogpt_training_case(*, batch_size: int, device: str = "cpu", seed: int = 2026) -> BenchmarkCase:
     """Measure one synthetic microbatch through the tied head, loss and backward."""
     validate_device(device)
@@ -40,16 +50,9 @@ def nanogpt_training_case(*, batch_size: int, device: str = "cpu", seed: int = 2
         if torch.get_default_dtype() != torch.float32:
             raise ValueError("The nanoGPT smoke model requires FP32 initialization")
         with torch.inference_mode(False), torch.enable_grad(), torch.autocast(target.type, enabled=False):
-            # Start both backends from the eager state even if their factories
-            # consume different numbers of random draws during construction.
             with torch.random.fork_rng(devices=[]), torch.device("cpu"):
                 torch.default_generator.manual_seed(seed)
-                model = build_model(config, attention="eager")
-                if name != "eager":
-                    weights = model.state_dict()
-                    model = build_model(config, attention=name)
-                    model.load_state_dict(weights)
-                    del weights
+                model = _initialized_model(config, name)
                 with closing(SyntheticTokens(config.vocab_size, config.block_size)) as dataset:
                     tokens, targets = dataset.batch("train", batch_size, torch.Generator().manual_seed(seed))
             model.to(target).train()

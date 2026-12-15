@@ -125,7 +125,8 @@ print(json.dumps([listing, "torch" in sys.modules]))
             "nanogpt_training", "shared_prefix", "gradient_storage", "rms_norm_training",
             "causal_attention_training", "weight_prefetch", "gradient_transfer", "optimizer_window",
             "linear_weights", "embedding_training", "lm_head_training", "dense_ffn_gelu", "dense_ffn_swiglu",
-            "transformer_block_training",
+            "transformer_block_training", "moe_gelu", "moe_swiglu", "gated_delta_training",
+            "adamw_update", "activation_recomputation", "prefill", "decode", "kv_cache",
         })
 
     def test_sweep_expands_from_a_fresh_baseline_in_declaration_order(self):
@@ -144,12 +145,19 @@ print(json.dumps([listing, "torch" in sys.modules]))
         from examples.benchmarking.workloads.attention import attention_training_candidates
         from examples.benchmarking.workloads.dense_ffn import dense_ffn_candidates
         from examples.benchmarking.workloads.embedding import embedding_candidates
+        from examples.benchmarking.workloads.gated_delta import gated_delta_candidates
+        from examples.benchmarking.workloads.inference_stages import decode_candidates
         from examples.benchmarking.workloads.lm_head import lm_head_candidates
+        from examples.benchmarking.workloads.moe import moe_candidates
         from examples.benchmarking.workloads.rms_norm import rms_norm_candidates
 
         for name, candidates, baseline in (("rms_norm_training", rms_norm_candidates, "rms_norm"),
                                            ("dense_ffn_gelu", dense_ffn_candidates, "functional"),
                                            ("dense_ffn_swiglu", lambda: dense_ffn_candidates("swiglu"), "functional"),
+                                           ("moe_gelu", moe_candidates, "all_experts"),
+                                           ("moe_swiglu", lambda: moe_candidates("swiglu"), "all_experts"),
+                                           ("gated_delta_training", gated_delta_candidates, "functional"),
+                                           ("decode", decode_candidates, "eager"),
                                            ("embedding_training", embedding_candidates, "functional"),
                                            ("lm_head_training", lm_head_candidates, "functional"),
                                            ("transformer_block_training", attention_training_candidates, "eager"),
@@ -172,6 +180,10 @@ print(json.dumps([listing, "torch" in sys.modules]))
             ("lm_head_training", {"vocab_size": False}, "learned"),
             ("dense_ffn_gelu", {"bias": 1}, "swiglu"),
             ("dense_ffn_swiglu", {"mode": "decode"}, "gelu"),
+            ("moe_gelu", {"top_k": 5}, "sonicmoe"),
+            ("moe_swiglu", {"num_experts": True}, "scattermoe"),
+            ("gated_delta_training", {"mode": "decode"}, "sdpa"),
+            ("decode", {"steps": 0}, "gated_delta"),
             ("transformer_block_training", {"activation": "moe"}, "swiglu"),
         ):
             entry = entries[name]
@@ -183,13 +195,31 @@ print(json.dumps([listing, "torch" in sys.modules]))
     def test_non_component_comparisons_require_explicit_candidates(self):
         entries = {e["name"]: e for e in json.loads(DEFAULTS.read_text(encoding="utf-8"))["benchmarks"]}
         for name, candidate in (("shared_prefix", "fork"), ("gradient_storage", "bfloat16"),
-                                ("nanogpt_training", "sdpa")):
+                                ("nanogpt_training", "sdpa"), ("adamw_update", "tierweave_adamw"),
+                                ("prefill", "chunked"), ("kv_cache", "candidate")):
             entry = entries[name]
             point, = self.load(entry)
             self.assertEqual(point.definition.candidates, (candidate,))
             for values in ("registered", ["unknown"]):
                 with self.subTest(name=name, candidates=values), self.assertRaises(ValueError):
                     self.load(dict(entry, candidates=values))
+
+    def test_invalid_inference_pairs_and_training_settings_fail_before_filtering(self):
+        entries = {e["name"]: e for e in json.loads(DEFAULTS.read_text(encoding="utf-8"))["benchmarks"]}
+        for name, override in (("prefill", {"chunk_size": 4, "prompt_length": 4}),
+                               ("kv_cache", {"candidate_page_size": 7, "reference_page_size": 7}),
+                               ("adamw_update", {"rows": 0})):
+            entry = entries[name]
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                self.load(NAMED, dict(entry, parameters={**entry["parameters"], **override}), name="norm")
+        point, = self.load(entries["activation_recomputation"])
+        left, right = point.settings()
+        self.assertEqual(left.pop("block.activation_policy"), "retain")
+        self.assertEqual(right.pop("block.activation_policy"), "recompute")
+        self.assertEqual(left, right)
+        with self.assertRaisesRegex(ValueError, "activation_recomputation"):
+            self.load(NAMED, dict(entries["activation_recomputation"],
+                                  variable={"block.activation_policy": ["retain", "invalid"]}), name="norm")
 
     def test_validate_all_points_and_definitions_before_filtering(self):
         for item in (

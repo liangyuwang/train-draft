@@ -39,6 +39,21 @@
       "candidates": "registered"
     },
     {
+      "name": "gated_delta_training",
+      "workload": "attention.gated_delta",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "num_heads": 4,
+        "bias": true,
+        "mode": "training",
+        "dtype": "float32"
+      },
+      "baseline": "functional",
+      "candidates": "registered"
+    },
+    {
       "name": "embedding_training",
       "workload": "embedding.learned",
       "parameters": {
@@ -84,6 +99,40 @@
       "candidates": "registered"
     },
     {
+      "name": "moe_gelu",
+      "workload": "ffn.moe.gelu",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_experts": 4,
+        "top_k": 2,
+        "bias": true,
+        "mode": "training",
+        "dtype": "float32"
+      },
+      "baseline": "all_experts",
+      "candidates": "registered"
+    },
+    {
+      "name": "moe_swiglu",
+      "workload": "ffn.moe.swiglu",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_experts": 4,
+        "top_k": 2,
+        "bias": true,
+        "mode": "training",
+        "dtype": "float32"
+      },
+      "baseline": "all_experts",
+      "candidates": "registered"
+    },
+    {
       "name": "lm_head_training",
       "workload": "head.linear",
       "parameters": {
@@ -124,6 +173,46 @@
       "candidates": [
         "bfloat16"
       ]
+    },
+    {
+      "name": "adamw_update",
+      "workload": "optimizer.adamw",
+      "parameters": {
+        "matrices": 4,
+        "rows": 32,
+        "columns": 64
+      },
+      "baseline": "torch_adamw",
+      "candidates": [
+        "tierweave_adamw"
+      ]
+    },
+    {
+      "name": "activation_recomputation",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {
+        "hidden_size": 16,
+        "num_layers": 2,
+        "batch_size": 8,
+        "microbatches": 4
+      },
+      "fixed": {
+        "offload.weight": false,
+        "offload.grad": false,
+        "precision.grad_storage_dtype": "float32",
+        "engine.prefetch_depth": 2,
+        "engine.optimizer_window": 2,
+        "engine.grad_transfer_window": 2
+      },
+      "variable": {
+        "block.activation_policy": [
+          "retain",
+          "recompute"
+        ]
+      },
+      "baseline": {
+        "block.activation_policy": "retain"
+      }
     },
     {
       "name": "weight_prefetch",
@@ -228,6 +317,47 @@
       "baseline": {
         "offload.weight": false
       }
+    },
+    {
+      "name": "prefill",
+      "workload": "inference.prefill",
+      "parameters": {
+        "batch_size": 2,
+        "prompt_length": 17,
+        "chunk_size": 6,
+        "page_size": 8
+      },
+      "baseline": "full",
+      "candidates": [
+        "chunked"
+      ]
+    },
+    {
+      "name": "decode",
+      "workload": "inference.decode",
+      "parameters": {
+        "batch_size": 2,
+        "prompt_length": 15,
+        "steps": 3,
+        "page_size": 8
+      },
+      "baseline": "eager",
+      "candidates": "registered"
+    },
+    {
+      "name": "kv_cache",
+      "workload": "inference.kv_cache",
+      "parameters": {
+        "batch_size": 2,
+        "prompt_length": 15,
+        "steps": 3,
+        "reference_page_size": 4,
+        "candidate_page_size": 8
+      },
+      "baseline": "reference",
+      "candidates": [
+        "candidate"
+      ]
     },
     {
       "name": "shared_prefix",

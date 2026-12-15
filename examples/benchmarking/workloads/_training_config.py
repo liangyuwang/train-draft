@@ -1,7 +1,7 @@
 """Validate the supported subset of training controls before allocating a workload."""
 from __future__ import annotations
 
-from tierweave.configuration import ConfigRegistry
+from tierweave.configuration import ConfigRegistry, EffectSpec, OptionSpec
 from tierweave.training import get_offload_registry, get_precision_registry, get_training_registry
 
 
@@ -11,11 +11,18 @@ _SHORTCUTS = {
     "precision.grad_storage_dtype": ("float32", "bfloat16"),
 }
 WINDOWS = ("engine.prefetch_depth", "engine.optimizer_window", "engine.grad_transfer_window")
-_SUPPORTED = {*_SHORTCUTS, *WINDOWS}
+# gpt_invocations takes this argument directly. It is not an EngineConfig field.
+_ACTIVATION = OptionSpec(
+    "block.activation_policy", str, "recompute", choices=("retain", "recompute"),
+    description="Select the same activation policy for every invocation in the measured step.",
+    effects=(EffectSpec("memory", "changes", "Retaining the graph keeps forward tensors and weight readers alive."),
+             EffectSpec("performance", "changes", "Recomputation replays the forward during backward.")),
+)
+_SUPPORTED = {*_SHORTCUTS, *WINDOWS, _ACTIVATION.name}
 # Use the original schemas, including all defaults needed by their constraints.
 _OWNERS = (get_training_registry(), get_offload_registry(), get_precision_registry())
 _OPTIONS = ConfigRegistry(
-    tuple(option for owner in _OWNERS for option in owner.options.values()),
+    tuple(option for owner in _OWNERS for option in owner.options.values()) + (_ACTIVATION,),
     tuple(constraint for owner in _OWNERS for constraint in owner.constraints),
     name="tierweave.training.step_comparison",
 ).freeze()

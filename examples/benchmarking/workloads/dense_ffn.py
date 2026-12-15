@@ -60,6 +60,18 @@ def dense_formula(hidden, weights, activation: str):
     return project(activated, "down")
 
 
+def dense_functional(torch, hidden, weights, activation: str):
+    """Evaluate one dense FFN or MoE expert with functional PyTorch projections."""
+    F = torch.nn.functional
+    up = F.linear(hidden, weights["up.weight"], weights.get("up.bias"))
+    if activation == "swiglu":
+        gate = F.linear(hidden, weights["gate.weight"], weights.get("gate.bias"))
+        activated = F.silu(gate) * up
+    else:
+        activated = F.gelu(up)
+    return F.linear(activated, weights["down.weight"], weights.get("down.bias"))
+
+
 def dense_ffn_case(*, shape: tuple[int, int, int] = (2, 8, 64), activation: str = "gelu",
                    intermediate_size: int | None = None, bias: bool = True, dtype: str = "float32",
                    mode: str = "training", device: str = "cpu", seed: int = 2026,
@@ -76,14 +88,7 @@ def dense_ffn_case(*, shape: tuple[int, int, int] = (2, 8, 64), activation: str 
         return (config.intermediate_size if key.startswith("down.") else width) ** -0.5
 
     def functional(torch, hidden, weights):
-        F = torch.nn.functional
-        up = F.linear(hidden, weights["up.weight"], weights.get("up.bias"))
-        if gated:
-            gate = F.linear(hidden, weights["gate.weight"], weights.get("gate.bias"))
-            activated = F.silu(gate) * up
-        else:
-            activated = F.gelu(up)
-        return F.linear(activated, weights["down.weight"], weights.get("down.bias"))
+        return dense_functional(torch, hidden, weights, activation)
 
     return local_module_case(
         kind="mlp", operation=operation, reference="functional", functional=functional,

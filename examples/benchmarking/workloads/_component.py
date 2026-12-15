@@ -20,6 +20,9 @@ from tierweave.modeling.gpt import (
 )
 
 
+_StateShapes = Mapping[str, tuple[int, ...]]
+
+
 def operation_candidates(kind: str, operation: str) -> tuple[str, ...]:
     return tuple(info.name for info in list_components(kind) if info.operation == operation)
 
@@ -64,24 +67,33 @@ def _metadata(info: ComponentInfo, contract: ComponentContract, torch: Any, targ
 def local_module_case(
     *, kind: str, operation: str, reference: str, config: GPTConfig, shape: tuple[int, int, int],
     dtype: str, device: str, mode: str, seed: int, rtol: float | None, atol: float | None,
-    parameter_schema: str, state_shapes: Mapping[str, tuple[int, ...]], timing_scope: str,
+    parameter_schema: str, state_shapes: _StateShapes | Callable[[], _StateShapes], timing_scope: str,
     formula: Callable[[Any, Mapping[str, Any]], Any],
     conditions: Mapping[str, Any], parameter_layout_recipe: str | None = None,
+    parameter_layout_kind: str = "direct",
     weight_scale: float | Callable[[str], float] = 1.0,
     index_dtype: str | None = None, output_shape: tuple[int, ...] | None = None,
     functional: Callable[[Any, Any, Mapping[str, Any]], Any] | None = None,
+    local_modules: Mapping[str, Callable[[GPTConfig], Any]] | None = None,
     build_module: Callable[[GPTBuilder], tuple[Any, Any]] | None = None,
     case_name: str | None = None, variable: str = "implementation",
 ) -> BenchmarkCase:
     """Use canonical state_dict keys for identical operands and named parameter gradients.
 
     A functional baseline runs on the target independently of the CPU formula.
+    Workload-local compositions share the same state checks as registered modules.
     A composite builder returns the measured module and the varied component.
     """
     if mode not in COMPONENT_MODES or (mode == "decode" and shape[1] != 1):
         raise ValueError("mode must be training, prefill or decode; decode requires query length one")
-    if functional is not None and reference in operation_candidates(kind, operation):
-        raise ValueError(f"Functional baseline {reference!r} conflicts with a registered implementation")
+    local_modules = dict(local_modules or {})
+    local_names = set(local_modules)
+    if functional is not None:
+        if reference in local_names:
+            raise ValueError(f"Duplicate functional baseline {reference!r}")
+        local_names.add(reference)
+    if local_names.intersection(operation_candidates(kind, operation)):
+        raise ValueError("Local implementation conflicts with a registered implementation")
     if dtype not in ("float16", "bfloat16", "float32", "float64"):
         raise ValueError("dtype must be float16, bfloat16, float32 or float64")
     validate_device(device)
@@ -93,11 +105,17 @@ def local_module_case(
     if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in (rtol, atol)):
         raise ValueError("rtol and atol must be finite and nonnegative")
     training = mode == "training"
-    expected_shapes = {"output": output_shape or shape}
-    if training:
-        if index_dtype is None:
-            expected_shapes["input_gradient"] = shape
-        expected_shapes.update((f"{key}_gradient", size) for key, size in state_shapes.items())
+
+    @cache
+    def geometry():
+        # Listing a manifest must not enumerate every expert and gradient.
+        parameters = state_shapes() if callable(state_shapes) else state_shapes
+        results = {"output": output_shape or shape}
+        if training:
+            if index_dtype is None:
+                results["input_gradient"] = shape
+            results.update((f"{key}_gradient", size) for key, size in parameters.items())
+        return parameters, results
 
     def gradient_inputs(inputs, parameters):
         return (inputs, *parameters) if index_dtype is None else tuple(parameters)
@@ -106,6 +124,7 @@ def local_module_case(
     def operands():
         import torch
 
+        parameters, expected_shapes = geometry()
         generator = torch.Generator(device="cpu").manual_seed(seed)
 
         def draw(size, scale=1.0):
@@ -116,7 +135,7 @@ def local_module_case(
                   torch.randint(config.vocab_size, shape[:2], generator=generator, device="cpu",
                                 dtype=getattr(torch, index_dtype)))
         weights = {key: draw(size, weight_scale(key) if callable(weight_scale) else weight_scale)
-                   for key, size in state_shapes.items()}
+                   for key, size in parameters.items()}
         return inputs, weights, draw(expected_shapes["output"]) if training else None
 
     @cache
@@ -140,14 +159,15 @@ def local_module_case(
         if info.operation != operation or info.parameter_schema != parameter_schema:
             raise BenchmarkNotApplicable(f"Requires operation {operation} with parameter schema {parameter_schema}")
         if parameter_layout_recipe is not None and (
-                info.parameter_layout_kind != "direct" or info.parameter_layout_recipe != parameter_layout_recipe):
-            raise BenchmarkNotApplicable(f"Requires direct parameter layout {parameter_layout_recipe}")
+                info.parameter_layout_kind != parameter_layout_kind
+                or info.parameter_layout_recipe != parameter_layout_recipe):
+            raise BenchmarkNotApplicable(
+                f"Requires {parameter_layout_kind} parameter layout {parameter_layout_recipe}")
         if device_type not in info.devices:
             raise BenchmarkNotApplicable(f"{name} has no declared {device_type} implementation")
         return info, _local_contract(info, mode, dtype, index_dtype=index_dtype)
 
     def build(name, torch, target, contract):
-        builder = GPTBuilder(config, GPTComponents(**{kind: name}), build_transformer_block)
         # Factories may randomly initialize their parameters before loading canonical weights.
         devices = [target.index] if device_type == "cuda" else []
         with torch.random.fork_rng(devices=devices), torch.device("cpu"):
@@ -155,20 +175,26 @@ def local_module_case(
             if device_type == "cuda":
                 torch.cuda.manual_seed(seed)
             try:
-                if build_module is None:
-                    module = component = builder.component(kind)
+                if name in local_modules:
+                    module = local_modules[name](config)
                 else:
-                    module, component = build_module(builder)
+                    builder = GPTBuilder(config, GPTComponents(**{kind: name}), build_transformer_block)
+                    if build_module is None:
+                        module = component = builder.component(kind)
+                    else:
+                        module, component = build_module(builder)
             except ImportError as error:
                 raise BenchmarkUnavailable(str(error)) from error
-        if parameter_layout_recipe is not None and get_parameter_layout_contract(component) is None:
-            raise BenchmarkNotApplicable(f"Module does not declare {parameter_layout_recipe} for this configuration")
-        bind_component_contract(component, contract.name, mode=mode)
+        if contract is not None:
+            if parameter_layout_recipe is not None and get_parameter_layout_contract(component) is None:
+                raise BenchmarkNotApplicable(
+                    f"Module does not declare {parameter_layout_recipe} for this configuration")
+            bind_component_contract(component, contract.name, mode=mode)
         return module.to(device=target, dtype=getattr(torch, dtype)).train(training)
 
     @contextmanager
     def prepare(name):
-        selected = None if functional is not None and name == reference else registration(name)
+        selected = None if name in local_names else registration(name)
         try:
             import torch
         except ImportError as error:
@@ -178,25 +204,25 @@ def local_module_case(
             if device_type == "cuda" and dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
                 raise BenchmarkUnavailable(f"{target} does not support bfloat16")
             fixture, weights, gradient = operands()
+            _, expected_shapes = geometry()
             inputs = fixture.to(target, copy=True).requires_grad_(training and index_dtype is None)
             cotangent = gradient.to(target, copy=True) if training else None
-            if selected is None:
+            metadata = (_metadata(*selected, torch, target) if selected is not None
+                        else {**device_metadata(torch, target), "backend": "torch"})
+            if functional is not None and name == reference:
                 parameters = {key: value.to(target, copy=True).requires_grad_(training)
                               for key, value in weights.items()}
                 parameter_bytes = sum(p.nbytes for p in parameters.values())
-                metadata = {**device_metadata(torch, target), "backend": "torch"}
 
                 def forward(value):
                     return functional(torch, value, parameters)
             else:
-                info, contract = selected
-                forward = build(name, torch, target, contract)
+                forward = build(name, torch, target, selected[1] if selected is not None else None)
                 with torch.no_grad():
                     forward.load_state_dict({key: value.clone() for key, value in weights.items()})
                 # A forward-only implementation can store frozen weights as buffers.
                 parameters = {key: forward.get_parameter(key) for key in weights} if training else {}
                 parameter_bytes = sum(p.nbytes for p in forward.parameters())
-                metadata = _metadata(info, contract, torch, target)
             targets = gradient_inputs(inputs, parameters.values()) if training else ()
             metadata["tensor_bytes"] = {
                 "input": inputs.nbytes, "parameters": parameter_bytes,
@@ -234,6 +260,7 @@ def local_module_case(
                                         snapshot=snapshot, metadata=metadata)
 
     def compare(reference_output, actual, *, prefix=""):
+        _, expected_shapes = geometry()
         return tuple(compare_tensors(prefix + field, left, right, rtol=rtol, atol=atol)
                      for field, left, right in zip(expected_shapes, reference_output, actual, strict=True))
 
