@@ -6,9 +6,11 @@ state and scheduling (`training`). The functional training adapter lives in
 `training.adapters`; `modeling` contains model construction and computation.
 Training placement lives in `training.planning`. The shared comparison runner,
 measurement database and graph simulator live in `tierweave.benchmarking`.
-The [benchmark suite](../benchmarks/README.md) builds workloads from the
-settings in each operation's `benchmark.json`. The top-level package exports only basic graph
-types. Shared package imports do not load training or PyTorch. See
+Callers supply their own workload registry and experiment settings. The
+[benchmark examples](../examples/benchmarking/README.md) use this public
+interface and the existing component and configuration registries.
+The top-level package exports only basic graph types. Shared package imports
+do not load training or PyTorch. See
 [package structure](package_structure.md) for dependency rules and API ownership.
 Repeated execution follows the [development guide](development/README.md#repeated-execution):
 prepare structural metadata at its owning layer, use bounded guards during

@@ -21,6 +21,8 @@ from .runner import (
 )
 from .schema import BenchmarkDefinition, parse_manifest
 from .report import format_report
+from .registry import BenchmarkPoint, BenchmarkRegistry
+from .suite import BenchmarkSuiteReport, run_manifest
 from .simulation import (
     SimulatedSpan,
     Simulation,
@@ -31,6 +33,10 @@ __all__ = [
     "AccuracyCheck",
     "BenchmarkCase",
     "BenchmarkDefinition",
+    "BenchmarkPoint",
+    "BenchmarkRegistry",
+    "BenchmarkSuiteReport",
+    "run_manifest",
     "parse_manifest",
     "format_report",
     "BenchmarkNotApplicable",

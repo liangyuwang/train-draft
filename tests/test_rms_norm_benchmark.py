@@ -4,7 +4,7 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
-from benchmarks.workloads.rms_norm import rms_norm_candidates, rms_norm_case
+from examples.benchmarking.workloads.rms_norm import rms_norm_candidates, rms_norm_case
 from tierweave.benchmarking import run_benchmark
 from tierweave.modeling.gpt import GPTBuilder
 from tierweave.modeling.gpt.components import registry

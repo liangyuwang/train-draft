@@ -1,5 +1,6 @@
 """Command-level checks for discovery and development benchmark sweeps."""
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 import importlib.util
 import io
 import json
@@ -12,14 +13,13 @@ from tierweave.benchmarking import AccuracyCheck, BenchmarkReport, BenchmarkResu
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TRAINING = "tierweave/training/engine/benchmark.json"
-NORM = "tierweave/modeling/gpt/components/norm/benchmark.json"
+DEFAULTS = "examples/benchmarking/defaults.json"
 
 
 class BenchmarkSuiteCommandTests(unittest.TestCase):
     def invoke(self, *args, expected=0):
         output, errors = io.StringIO(), io.StringIO()
-        with patch("benchmarks.suite.source_metadata", return_value={"revision": "test"}), \
+        with patch("scripts.benchmark.source_metadata", return_value={"revision": "test"}), \
                 redirect_stdout(output), redirect_stderr(errors):
             status = main(list(args))
         self.assertEqual(status, expected, errors.getvalue() or output.getvalue()[:500])
@@ -27,23 +27,23 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
 
     def test_list_exposes_every_sweep_point_in_text_and_json(self):
         rows = json.loads(self.invoke("list", "--format", "json"))
-        labels = [row["label"] for row in rows if row["manifest"] == TRAINING and row["name"] == "weight_prefetch"]
+        labels = [row["label"] for row in rows if row["manifest"] == DEFAULTS and row["name"] == "weight_prefetch"]
         self.assertEqual(labels, [f"weight_prefetch  engine.prefetch_depth 1 -> {depth}" for depth in (2, 4)])
         listing = self.invoke("list")
         for label in labels:
-            self.assertIn(f"{TRAINING}  {label}", listing)
+            self.assertIn(f"{DEFAULTS}  {label}", listing)
 
     def test_run_rejects_tolerance_and_policy_overrides_before_evaluation(self):
-        with patch("benchmarks.suite.evaluate") as evaluate:
+        with patch("tierweave.benchmarking.run_manifest") as evaluate:
             for key, value in (("--rtol", "1"), ("--atol", "1"), ("--policy", "unknown")):
                 with self.subTest(key=key), self.assertRaises(SystemExit) as rejected:
-                    self.invoke("run", str(ROOT / TRAINING), key, value)
+                    self.invoke("run", str(ROOT / DEFAULTS), key, value)
                 self.assertEqual(rejected.exception.code, 2)
             evaluate.assert_not_called()
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_real_cpu_sweep_runs_both_gpt_prefetch_depths_against_one(self):
-        body = json.loads(self.invoke("run", str(ROOT / TRAINING), "--name", "weight_prefetch",
+        body = json.loads(self.invoke("run", str(ROOT / DEFAULTS), "--name", "weight_prefetch",
                                       "--device", "cpu", "--warmup", "0", "--repeats", "1"))
         self.assertEqual(body["policy"], "development")
         self.assertTrue(body["passed"])
@@ -59,6 +59,30 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
             self.assertEqual((reference["status"], candidate["status"]), ("reference", "passed"))
             self.assertEqual([len(item["seconds"]) for item in report["results"]], [1, 1])
             self.assertTrue({c["name"]: c["passed"] for c in candidate["checks"]}["window_effect"])
+
+    def test_removed_official_command_and_ambiguous_override_are_rejected(self):
+        for args in (("official", "--target", "."), ("run", "--override", "{}")):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as rejected:
+                self.invoke(*args)
+            self.assertEqual(rejected.exception.code, 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_defaults_run_and_nano_gpt_training_can_be_overridden(self):
+        before = (ROOT / DEFAULTS).read_bytes()
+        result = json.loads(self.invoke("run", "--warmup", "0", "--repeats", "1"))
+        self.assertTrue(result["passed"])
+        self.assertTrue(all(row["conditions"]["verify_timed"] for row in result["reports"]))
+        self.assertEqual([row["label"] for row in result["reports"]],
+                         [point["label"] for point in json.loads(self.invoke("list", "--format", "json"))])
+        prefix, = (r for r in result["reports"] if r["label"] == "shared_prefix")
+        self.assertTrue(prefix["conditions"]["model"]["tie_weights"])
+        overridden = json.loads(self.invoke("run", "--name", "nanogpt_training", "--warmup", "0",
+                                            "--repeats", "1", "--override", '{"parameters":{"batch_size":2}}'))
+        row, = overridden["reports"]
+        self.assertEqual(row["conditions"]["parameters"]["batch_size"], 2)
+        self.assertEqual(row["conditions"]["batch_size"], 2)
+        self.assertEqual(row["conditions"]["dataset"], "SyntheticTokens")
+        self.assertEqual((ROOT / DEFAULTS).read_bytes(), before)
 
     def test_single_case_text_keeps_the_requested_speedup_verdict(self):
         report = BenchmarkReport("norm", "rms_norm", "implementation", {}, "forward", 0, 1, (
@@ -78,8 +102,10 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         for candidate, diagnostic in ((mismatch, "Failed check  output"), (missing, "Reason  missing kernel")):
             report = BenchmarkReport("norm", "rms_norm", "implementation", {"seed": 5}, "forward", 0, 1,
                                      (baseline, candidate))
-            with self.subTest(status=candidate.status), patch("benchmarks.suite.run_benchmark", return_value=report):
-                args = ("run", str(ROOT / NORM), "--seed", "5")
+            with self.subTest(status=candidate.status), patch(
+                    "tierweave.benchmarking.suite.run_benchmark",
+                    side_effect=lambda case, *a, **kw: replace(report, conditions=case.conditions)):
+                args = ("run", "--name", "rms_norm_training", "--seed", "5")
                 data = json.loads(self.invoke(*args, expected=1))
                 self.assertFalse(data["passed"])
                 self.assertIsNone(data["reports"][0]["results"][1]["median_speedup"])

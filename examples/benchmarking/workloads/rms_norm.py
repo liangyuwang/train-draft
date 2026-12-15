@@ -1,7 +1,7 @@
 """Numerical and completed-wall-time comparisons of local RMSNorm modules."""
 from __future__ import annotations
 
-from benchmarks.workloads._component import activation_shape, local_module_case, operation_candidates
+from ._component import activation_shape, local_module_case, operation_candidates
 from tierweave.benchmarking import BenchmarkCase
 from tierweave.modeling.gpt import COMPONENT_MODES, GPTConfig
 from tierweave.modeling.gpt.components.norm.rms import RMS_NORM_OPERATION

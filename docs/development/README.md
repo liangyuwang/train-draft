@@ -55,9 +55,9 @@ with implementations of the same mathematical family together; see the
 | Streams, completion, storage slots, allocation recipes, transfer mechanics | `runtime` |
 | Generic graph certification and inert execution descriptions | `compiler` |
 | Configuration schemas and declared capability metadata | `configuration` |
-| Named comparison settings for an operation | `benchmark.json` in the owning production directory |
-| Workload factories, inputs, reference calculations and operation-specific checks | [`benchmarks/`](../../benchmarks/README.md) |
-| Benchmark schema, timing, generic scoring and structured reports | [`tierweave.benchmarking`](../../tierweave/benchmarking/README.md) |
+| Editable sample experiments | [`examples/benchmarking/defaults.json`](../../examples/benchmarking/defaults.json) |
+| Workload factories, inputs, reference calculations and operation-specific checks | Caller code or [`examples/benchmarking/`](../../examples/benchmarking/README.md) |
+| Benchmark schema, workload registration, suite execution, timing, scoring and structured reports | [`tierweave.benchmarking`](../../tierweave/benchmarking/README.md) |
 | Model computation and kernel input/layout requirements | `modeling` |
 | Reusable native computation, quantization and operand-layout implementations | `modeling/backends` |
 | Tensor-free model-state geometry and computation-view protocols | `core/model_state` |
@@ -541,9 +541,10 @@ Framework source and package READMEs must not link to or direct readers to
 `examples/`. Model examples and documentation should link to the framework APIs
 and source maps they explain.
 
-When a directory has a `benchmark.json`, link its declarations from the
-directory README. For executable comparisons and reference calculations,
-link to the relevant files under [`benchmarks/`](../../benchmarks/README.md).
+Keep benchmark declarations and workload code outside production packages.
+Document maintained comparisons in the [coverage inventory](../benchmarking.md)
+and link their settings and reference calculations from the
+[benchmark examples](../../examples/benchmarking/README.md).
 
 When adding, moving, renaming or removing source files or directories, update
 their READMEs, parent indexes and affected links in the same commit. Review

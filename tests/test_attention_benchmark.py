@@ -4,7 +4,7 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
-from benchmarks.workloads.attention import (
+from examples.benchmarking.workloads.attention import (
     attention_training_candidates, attention_training_case,
 )
 from tierweave.benchmarking import run_benchmark

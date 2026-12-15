@@ -60,7 +60,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Planned collective batching and completion boundaries | [Collective coalescing](collective_coalescing.md) |
 | Configuration registry, declared capabilities and plan previews | [Public interfaces](public_interfaces.md) |
 | CPU intervals, transfer-lane timing and traces | [Runtime profiling](runtime_profiling.md) |
-| Find comparison workloads, references and case declarations | [Benchmark suite](../benchmarks/README.md) |
+| Change experiment settings or inspect reference calculations | [Benchmark examples](../examples/benchmarking/README.md) |
 | Run comparisons, score results or supply measured graph costs | [Benchmarking](../tierweave/benchmarking/README.md) |
 | Inspect benchmark coverage, evidence types and remaining gaps | [Benchmark coverage](benchmarking.md) |
 | Executed checks, numerical coverage and performance limits | [Validation record](validation.md) |

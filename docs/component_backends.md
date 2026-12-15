@@ -60,7 +60,7 @@ their configuration, parameters and input/output layout mappings agree. Differen
 floating-point arithmetic, reduction orders and casting recipes can still produce
 different results; mathematical equivalence does not promise bitwise equality.
 GELU and SwiGLU remain distinct configured operations within the dense FFN family.
-The [benchmark suite](../benchmarks/README.md) uses the registered operation to
+The [benchmark examples](../examples/benchmarking/README.md) use the registered operation to
 discover candidates and measure their alignment for a selected workload.
 [Attention training](../tierweave/modeling/gpt/components/attention/README.md#compare-attention-training-implementations) ·
 [RMSNorm](../tierweave/modeling/gpt/components/norm/README.md#compare-rmsnorm-implementations)

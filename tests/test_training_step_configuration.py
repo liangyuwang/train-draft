@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from benchmarks.workloads.training_step import training_step_case
+from examples.benchmarking.workloads.training_step import training_step_case
 from tierweave.benchmarking import run_benchmark
 from tierweave.training.engine.engine import TrainingEngine
 

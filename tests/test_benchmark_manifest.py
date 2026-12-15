@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from benchmarks.catalog import load_comparisons
+from examples.benchmarking.catalog import DEFAULTS, build_registry
 from tierweave.benchmarking import parse_manifest
 
 
@@ -101,7 +101,7 @@ class BenchmarkCatalogTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "benchmark.json"
             path.write_text(manifest(*items), encoding="utf-8")
-            return load_comparisons(path, name=name)
+            return build_registry().resolve(path, name=name)
 
     def test_discover_and_list_every_shipped_manifest_without_site_packages(self):
         # Start with a clean interpreter so earlier tests cannot mask an eager
@@ -110,10 +110,8 @@ class BenchmarkCatalogTests(unittest.TestCase):
 import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path.cwd()))
-from benchmarks.catalog import load_comparisons
-root = Path("tierweave")
-listing = {path.parent.relative_to(root).as_posix(): [c.label for c in load_comparisons(path)]
-           for path in sorted(root.rglob("benchmark.json"))}
+from examples.benchmarking.catalog import DEFAULTS, build_registry
+listing = [point.label for point in build_registry().resolve(DEFAULTS)]
 print(json.dumps([listing, "torch" in sys.modules]))
 """
         result = subprocess.run([sys.executable, "-I", "-B", "-S", "-c", program],
@@ -121,53 +119,51 @@ print(json.dumps([listing, "torch" in sys.modules]))
         self.assertEqual(result.returncode, 0, result.stderr)
         listing, torch_loaded = json.loads(result.stdout)
         self.assertFalse(torch_loaded)
-        self.assertEqual(set(listing), {
-            "training/engine", "training/state", "inference",
-            "modeling/gpt/components/attention", "modeling/gpt/components/norm",
+        self.assertFalse(list(PACKAGE.rglob("benchmark.json")))
+        self.assertEqual(len(listing), len(set(listing)))
+        self.assertEqual({label.split()[0] for label in listing}, {
+            "nanogpt_training", "shared_prefix", "gradient_storage", "rms_norm_training",
+            "causal_attention_training", "weight_prefetch", "gradient_transfer", "optimizer_window",
+            "linear_weights",
         })
-        for labels in listing.values():
-            self.assertTrue(labels)
-            self.assertEqual(len(labels), len(set(labels)))
 
     def test_sweep_expands_from_a_fresh_baseline_in_declaration_order(self):
         points = self.load(NAMED, SWEEP, name="prefetch")
         self.assertEqual(len(points), 2)
         for point, value in zip(points, (4, 1)):
-            options = point.arguments
-            self.assertEqual((point.name, options["workload"], options["width"]), ("prefetch", "gpt", 16))
-            fixed = {"offload.weight": True, "offload.grad": False, "precision.grad_storage_dtype": "float32",
-                     "engine.optimizer_window": 2, "engine.grad_transfer_window": 2}
-            self.assertEqual(options["reference"], {**fixed, DEPTH: 2})
-            self.assertEqual(options["candidate"], {**fixed, DEPTH: value})
-        self.assertIsNot(points[0].arguments["reference"], points[1].arguments["reference"])
+            left, right = point.settings()
+            self.assertEqual(point.definition.parameters, SWEEP["parameters"])
+            self.assertEqual(left, {"offload.weight": True, DEPTH: 2})
+            self.assertEqual(right, {"offload.weight": True, DEPTH: value})
+        self.assertIsNot(points[0].settings()[0], points[1].settings()[0])
         with self.assertRaisesRegex(ValueError, "Unknown benchmark"):
             self.load(SWEEP, name="unknown")
 
     def test_registered_components_come_from_the_correct_operation(self):
-        from benchmarks.workloads.attention import attention_training_candidates
-        from benchmarks.workloads.rms_norm import rms_norm_candidates
+        from examples.benchmarking.workloads.attention import attention_training_candidates
+        from examples.benchmarking.workloads.rms_norm import rms_norm_candidates
 
-        for kind, candidates, baseline in (("norm", rms_norm_candidates, "rms_norm"),
-                                           ("attention", attention_training_candidates, "eager")):
-            path = PACKAGE / "modeling" / "gpt" / "components" / kind / "benchmark.json"
-            point, = load_comparisons(path)
-            self.assertEqual(point.candidates, tuple(name for name in candidates() if name != baseline))
+        for name, candidates, baseline in (("rms_norm_training", rms_norm_candidates, "rms_norm"),
+                                           ("causal_attention_training", attention_training_candidates, "eager")):
+            point, = build_registry().resolve(DEFAULTS, name=name)
+            self.assertEqual(point.definition.candidates, tuple(n for n in candidates() if n != baseline))
         explicit, = self.load(NAMED)
-        self.assertEqual(explicit.candidates, ("torch_rms_norm",))
-        self.assertEqual(explicit.arguments["shape"], (2, 8, 16))
+        self.assertEqual(explicit.definition.candidates, ("torch_rms_norm",))
+        self.assertEqual(explicit.definition.parameters, NAMED["parameters"])
         for item in (dict(NAMED, candidates=["sdpa"]),
                      dict(NAMED, baseline="torch_rms_norm", candidates=["rms_norm"])):
             with self.subTest(item=item), self.assertRaises(ValueError):
                 self.load(item)
 
     def test_non_component_comparisons_require_explicit_candidates(self):
-        for directory, candidate in (("inference", "fork"), ("training/state", "bfloat16")):
-            path = PACKAGE / directory / "benchmark.json"
-            entry, = json.loads(path.read_text(encoding="utf-8"))["benchmarks"]
+        entries = {e["name"]: e for e in json.loads(DEFAULTS.read_text(encoding="utf-8"))["benchmarks"]}
+        for name, candidate in (("shared_prefix", "fork"), ("gradient_storage", "bfloat16"),
+                                ("nanogpt_training", "sdpa")):
+            entry = entries[name]
             point, = self.load(entry)
-            self.assertEqual(point.candidates, (candidate,))
+            self.assertEqual(point.definition.candidates, (candidate,))
             for values in ("registered", ["unknown"]):
-                with self.subTest(directory=directory, candidates=values), self.assertRaises(ValueError):
+                with self.subTest(name=name, candidates=values), self.assertRaises(ValueError):
                     self.load(dict(entry, candidates=values))
 
     def test_validate_all_points_and_definitions_before_filtering(self):

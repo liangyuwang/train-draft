@@ -108,23 +108,23 @@ the original failure and report unconfirmed cleanup.
 
 ## Benchmark comparison rules
 
-Keep the comparison settings beside the operation and the executable workload
-in the [benchmark suite](../../benchmarks/README.md). Run
-`python scripts/benchmark.py list` from the repository root to find existing
-comparisons. Runtime profiling supplies optional diagnostic measurements.
+Callers own experiment settings, workloads and reference calculations.
+The [benchmark examples](../../examples/benchmarking/README.md) demonstrate
+the public API. Run `python scripts/benchmark.py list` from the repository root
+to find the supplied experiments. Runtime profiling supplies optional diagnostics.
 
-- **Declaration.** Use only `benchmark.json` for benchmark definitions in a
-  production directory. Give each comparison a name and select a known
-  workload. For implementation comparisons, declare the baseline and
-  candidates. For a configuration sweep, vary one setting, include the
-  baseline in its values and keep the other settings fixed. Keep Python
-  imports and callables out of JSON. Production code must import neither
-  the suite nor `tierweave.benchmarking`.
-- **Execution.** Bind each workload identifier to an explicit Python factory
-  in the [suite catalog](../../benchmarks/catalog.py). Keep input construction, reference calculations, reset and
-  operation-specific checks there. The [shared package](../../tierweave/benchmarking/README.md)
-  handles schema validation, timing, generic scoring and reporting. Scripts
-  select cases and present reports.
+- **Declaration.** Keep benchmark files outside production directories.
+  Reuse component registrations, configuration constraints and declared
+  effects. Put sample settings in [defaults.json](../../examples/benchmarking/defaults.json).
+  Give each experiment a name and choose a registered workload. Declare the
+  baseline and candidates or vary one setting with its baseline included.
+  Keep Python imports, callables and scoring policy out of JSON.
+- **Execution.** Supply a workload registry to the [public framework](../../tierweave/benchmarking/README.md).
+  The [example catalog](../../examples/benchmarking/catalog.py) shows how to bind names
+  to trusted factories. Workloads prepare inputs, reset state, calculate
+  references and check results. The framework handles validation, suite
+  execution, timing and reports. Production code must not import benchmarking
+  or the examples. The framework must also work without any sample workloads.
 - **Admission.** Discover candidates through the operation's existing registry
   where available. For GPT, declare the mathematical `operation` on the
   existing `register_component` record. Use `list_components` in the workload
@@ -178,8 +178,8 @@ Maintain the [feature coverage inventory](../benchmarking.md) with the
 implementation. For each applicable workload distinguish tests of semantics
 and execution paths, completed timings, and resource measurements. Record a
 gap when only a bound, estimate or test double is available. For examples,
-see [the gradient storage case](../../benchmarks/workloads/gradient_accumulation.py)
-and [the explicit KV sharing case](../../benchmarks/workloads/inference.py).
+see [the gradient storage case](../../examples/benchmarking/workloads/gradient_accumulation.py)
+and [the explicit KV sharing case](../../examples/benchmarking/workloads/inference.py).
 
 ## Performance evidence
 

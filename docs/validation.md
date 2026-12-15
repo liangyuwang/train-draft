@@ -25,10 +25,10 @@ measure GPU throughput or checkpoint I/O.
 | Decode one token | 0.686 (0.674–0.697) | 0.686 (0.678–0.704) |
 
 Each training block timed ten independent second steps of the
-[FP32 AdamW case](../benchmarks/workloads/training_step.py) with width 32,
+[FP32 AdamW case](../examples/benchmarking/workloads/training_step.py) with width 32,
 four microbatches of eight, seed 2026 and two CPU workers. Restore and priming
 were outside timing. Loss, gradients, moments, masters and published weights
-matched byte for byte in separate snapshots. Each [decode trace](../benchmarks/workloads/inference.py)
+matched byte for byte in separate snapshots. Each [decode trace](../examples/benchmarking/workloads/inference.py)
 used one two-layer GPT (0.031456M parameters, width 32, four heads, seed 314)
 with a guarded tuple. Tokens 0–7 primed the cache, 8–11 warmed decode and
 12–27 timed completed calls including CPU logits. All 20 decode outputs
@@ -574,7 +574,7 @@ On an Apple M1 with macOS 26.0.1, Python 3.11.13 and PyTorch 2.8.0, the
 focused suite ran 258 tests with three skips and no failures. A separate
 run with site packages disabled ran 33 tests with seven skips and no failures.
 All three option schemas could be inspected without PyTorch. The four default
-[benchmark commands](../tierweave/benchmarking/README.md#run-a-comparison)
+[benchmark commands](../scripts/benchmark.py)
 completed on one CPU thread with two warmups and five timed samples per
 implementation. Liger RMSNorm was inapplicable on CPU. CUDA and NCCL were
 not exercised.
@@ -615,7 +615,7 @@ perturbed logits, duplicate KV allocation with matching logits, and sequence
 release after a failed append workload.
 
 With Python 3.11.13, PyTorch 2.8.0 and one CPU thread, the default
-[`prefix-reuse` command](../tierweave/benchmarking/README.md#run-a-comparison)
+[`prefix-reuse` command](../scripts/benchmark.py)
 ran eight branches with a 32-token prompt, three fixed decode inputs per
 branch and 16 tokens per page. Independent prefill processed 256 tokens and
 occupied 24 pages at completion. Explicit fork processed 32 prompt tokens and
@@ -745,7 +745,7 @@ gradient, and exclusions for incompatible backward contracts or layouts.
 
 ## Framework benchmarking (2026-12-13)
 
-The [RMSNorm case](../benchmarks/workloads/rms_norm.py)
+The [RMSNorm case](../examples/benchmarking/workloads/rms_norm.py)
 ran in training mode on CPU with PyTorch 2.5.1, FP32, shape `(2, 16, 128)`,
 seed 2026, two warmup calls and five completed timing samples per implementation.
 For these operands, PyTorch RMSNorm matched the reference with zero maximum

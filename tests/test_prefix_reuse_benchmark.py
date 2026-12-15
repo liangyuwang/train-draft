@@ -5,7 +5,7 @@ import math
 import unittest
 from unittest.mock import patch
 
-from benchmarks.workloads.inference import prefix_reuse_case
+from examples.benchmarking.workloads.inference import prefix_reuse_case
 from tierweave.benchmarking import run_benchmark
 
 
@@ -90,7 +90,7 @@ class PrefixReuseBenchmarkTests(unittest.TestCase):
             self.assert_drained(engine)
 
             # Legacy comparisons still use only the pair of cached strategies.
-            with patch("benchmarks.workloads.inference._eager_logits", side_effect=AssertionError("eager probe")):
+            with patch("examples.benchmarking.workloads.inference._eager_logits", side_effect=AssertionError("eager probe")):
                 legacy = run_benchmark(case, ["fork"], warmup=0, repeats=1)
             self.assertEqual([result.status for result in legacy.results], ["reference", "passed"])
         self.assert_drained(engine)

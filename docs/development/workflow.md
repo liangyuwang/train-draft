@@ -35,10 +35,11 @@ workflows import the shared model and own their data, launch options and
 execution settings. See the [example entry points](../../examples/README.md).
 Examples consume public framework APIs.
 
-Keep maintained comparison workloads and reference calculations in the
-[benchmark suite](../../benchmarks/README.md). Follow the
+Keep sample comparisons, workload bindings and reference calculations under
+[`examples/benchmarking/`](../../examples/benchmarking/README.md). Reuse model
+and data providers from the corresponding workflow. Follow the
 [benchmark comparison rules](optimization.md#benchmark-comparison-rules)
-when adding a case to an operation's `benchmark.json`.
+when adding an experiment to [defaults.json](../../examples/benchmarking/defaults.json).
 
 Do not automatically commit downloaded weights/datasets, local caches, personal
 absolute paths, temporary logs, ad hoc profiles or one-off test configurations.

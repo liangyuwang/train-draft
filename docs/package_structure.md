@@ -1,7 +1,7 @@
 # TierWeave package structure
 
 The framework uses the `tierweave` Python namespace. The repository also
-contains a separate [benchmark suite](../benchmarks/README.md). Shared execution
+provides [benchmark examples](../examples/benchmarking/README.md). Shared execution
 mechanisms are independent of training contracts, state and scheduling. The
 training adapters and profile-driven planners belong to `training`. Internal
 imports use the owning leaf module. The public `tierweave.training` exports,
@@ -89,14 +89,12 @@ tierweave/
         utils.py           Tensor/group guards, prepared projections and kernel bindings
         attention/
           softmax.py       Softmax attention: SDPA, eager, FlashAttention and CP
-          benchmark.json   Full-sequence attention training comparisons
           gated_delta.py   Gated DeltaNet reference recurrence and optional FLA kernel
         ffn/
           dense.py         GELU and SwiGLU dense feed-forward implementations
           moe.py           Native EP, ScatterMoE, SonicMoE, DeepEP/DG and FlashComm
         norm/
           rms.py           Reference, PyTorch and Liger RMSNorm
-          benchmark.json   RMSNorm comparisons
         embedding/
           learned.py       Token and absolute-position embeddings
         head/
@@ -106,9 +104,7 @@ tierweave/
     __init__.py            Stable public training exports
     contracts.py           Compatibility exports for configuration and step records
     engine/                Lifecycle, phase guards, template cache and distributed agreement
-      benchmark.json       Complete local Linear and GPT step comparisons
     state/                 Parameter storage, ownership/layout, gradients and publication
-      benchmark.json       FP32 and BF16 gradient storage comparisons
     checkpointing/         Logical/layout state contracts, PyTorch DCP adapter and coordinated resume
     planning/              Placement, bucket/arena planning and profile-based costs
     compilation/           Block/update lowering, joint communication and step graph assembly
@@ -118,7 +114,6 @@ tierweave/
     optimizers/            Optimizer contracts, registry, gradient statistics and phase math
     adapters/              Block protocols, model mapping and external-backend completion
   inference/
-    benchmark.json         Explicit prefix reuse comparisons
     contracts.py           Model-independent execution adapter and token/sequence limits
     weights.py             Canonical compute-weight loading into a fresh WeightStore
     weight_source.py       Bind shared reshard plans to rank-local inference tensors
@@ -148,16 +143,18 @@ tierweave/
       connection.py        Serving endpoints over caller-established CPU connections
   benchmarking/
     schema.py              Validate the versioned JSON format and named comparisons
+    registry.py            Bind experiment identifiers to caller-supplied workloads
+    suite.py               Run comparisons over seeds and report results
     runner.py              Comparison contracts, correctness checks and timed measurements
     report.py              Format timing and accuracy results as plain text
     torch_support.py       Case setup helpers for caller-supplied Torch devices and environment metadata
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
-benchmarks/
-  catalog.py               Validate workload parameters, expand sweeps and select factories
-  suite.py                 Run each seed and comparison and report results
-  official.py              Stage evaluator and target sources and apply the fixed policy
+examples/benchmarking/
+  defaults.json            Editable experiments, baselines, settings and sweep values
+  catalog.py               Bind sample workloads to the public registry
   workloads/
+    nanogpt.py             Training and cached generation with the nanoGPT smoke model
     _component.py          Shared local module preparation and gradient observations
     attention.py           Causal attention training comparison
     rms_norm.py            RMSNorm forward and gradient comparisons
@@ -201,14 +198,14 @@ the feature-level rules below. Standard-library imports are omitted.
 | `training` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
 | `inference` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
 
-Production packages can declare comparisons in `benchmark.json` beside the
-operation. They import neither `benchmarks` nor `tierweave.benchmarking`.
-The [suite catalog](../benchmarks/catalog.py) maps workload identifiers to explicit
-Python factories, prepares the production operation and checks results against
-its reference. JSON supplies data only. The shared
-[runner](../tierweave/benchmarking/README.md) receives cases without
-importing workload implementations. Torch helpers receive the module from
-case preparation.
+Production packages declare capabilities through their own APIs and
+registries. They contain no benchmark files and cannot import benchmarking
+or repository tools. The [benchmarking package](../tierweave/benchmarking/README.md)
+depends only on `core` within TierWeave. Callers register workload factories
+and supply data-only experiment definitions. The
+[example catalog](../examples/benchmarking/catalog.py) demonstrates that
+boundary. Each workload prepares the operation and checks results against
+its reference. Torch helpers receive the module from case preparation.
 
 Within inference, only `adapters` discover models and admit components.
 `backends.computation` may import native implementations from `modeling/backends`

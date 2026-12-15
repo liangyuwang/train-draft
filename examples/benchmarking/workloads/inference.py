@@ -17,20 +17,30 @@ from tierweave.inference import GenerationRows, InferenceServing, SamplingParams
 def _eager_logits(engine, contexts, start):
     """Score a dense GPT on CPU without cached attention, an adapter call or generation selection."""
     import torch
+    from examples.model.nanogpt import NanoGPTConfig, build_model
     from tierweave.modeling.gpt import build_gpt
 
     adapter = engine.adapter
     template = adapter.module
     with (torch.no_grad(), torch.autocast("cpu", enabled=False), torch.device("cpu"),
           torch.random.fork_rng(devices=[])):
-        layers = tuple(replace(layer, attention="eager") for layer in template.layer_components)
-        model = build_gpt(template.config, replace(template.components, attention="eager"),
-                          layer_components=layers).to(dtype=adapter.output_dtype).eval()
+        if isinstance(template.config, NanoGPTConfig):
+            model = build_model(template.config, attention="eager")
+        else:
+            layers = tuple(replace(layer, attention="eager") for layer in template.layer_components)
+            model = build_gpt(template.config, replace(template.components, attention="eager"),
+                              layer_components=layers)
+        model.to(dtype=adapter.output_dtype).eval()
         # The model template may be on meta or have different weights. Copy
         # the actual version under a reader lease before the full forward.
         lease = engine.weights.acquire_weights(adapter.parameter_keys, engine.model_version)
         try:
-            model.load_state_dict({name: lease.tensors[key] for name, key in adapter.parameter_names.items()})
+            # Copy each unique parameter once, including the tied nanoGPT embedding/head.
+            parameters = dict(model.named_parameters())
+            if parameters.keys() != adapter.parameter_names.keys():
+                raise ValueError("The reference model and the engine must have matching parameters")
+            for name, key in adapter.parameter_names.items():
+                parameters[name].copy_(lease.tensors[key])
         finally:
             engine.weights.release_weights(lease)
         return model(contexts)[:, start:].contiguous().unbind(1)

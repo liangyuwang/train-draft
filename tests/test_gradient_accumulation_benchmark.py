@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from benchmarks.workloads.gradient_accumulation import gradient_accumulation_case
+from examples.benchmarking.workloads.gradient_accumulation import gradient_accumulation_case
 from tierweave.benchmarking import run_benchmark
 from tierweave.training.state.store import ParameterStore
 

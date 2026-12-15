@@ -1,11 +1,12 @@
 # LLM examples
 
-These examples use the same nanoGPT model family for language-model training,
-cached inference, GRPO and on-policy distillation. Each workflow has its own launch command.
+The training, cached inference, GRPO, on-policy distillation and benchmarking
+examples share a nanoGPT model family. Each workflow has its own launch command.
 
 | Directory | What to run or change |
 | --- | --- |
 | [model/nanogpt/](model/nanogpt/README.md) | Define the RMSNorm decoder, choose model dimensions and interpret external nanoGPT weights |
+| [benchmarking/](benchmarking/README.md) | Compare implementations and scheduling controls using editable experiments |
 | [training/](training/README.md) | Prepare tokens, train with AdamW or Muon, evaluate and resume a run |
 | [inference/](inference/README.md) | Load a compatible checkpoint, generate text, continue a session or serve requests over HTTP |
 | [grpo/](grpo/README.md) | Sample grouped responses on rollout workers, update the policy and publish weights to the next rollout |
@@ -49,6 +50,21 @@ torchrun --standalone --nproc-per-node=8 -m examples.opd.train \
 torchrun --standalone --nproc-per-node=4 -m examples.inference.generate \
   --config examples/configs/dp2-tp2.json --checkpoint /path/to/model.pt \
   --tokenizer character --meta /path/to/meta.json --prompt a --prompt b
+```
+
+### Benchmarking
+
+Compare eager attention and SDPA in a nanoGPT forward and backward pass.
+The [workload](benchmarking/workloads/nanogpt.py) reuses the
+[smoke model](model/nanogpt/configs/smoke.json) and the [training data
+generator](training/data.py). The prefix reuse experiment builds the
+[generation engine](inference/generate.py) with the same model family.
+See [defaults.json](benchmarking/defaults.json) for editable settings.
+
+```sh
+python scripts/benchmark.py list
+python scripts/benchmark.py run --name nanogpt_training --format text
+python scripts/benchmark.py run --name shared_prefix --format text
 ```
 
 ### Training

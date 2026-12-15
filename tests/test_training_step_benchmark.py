@@ -6,7 +6,7 @@ import unittest
 import warnings
 from unittest.mock import patch
 
-from benchmarks.workloads.training_step import training_step_case
+from examples.benchmarking.workloads.training_step import training_step_case
 from tierweave.benchmarking import run_benchmark
 from tierweave.training.engine.engine import TrainingEngine
 from tierweave.training.policy.offload import OffloadPolicy
@@ -88,7 +88,7 @@ class TrainingStepBenchmarkTests(unittest.TestCase):
 
     def test_equivalent_results_cannot_hide_skipped_offload(self):
         for option, missing in (("offload.weight", "weight_stages"), ("offload.grad", "cpu_gradient_batches")):
-            with self.subTest(option=option), patch("benchmarks.workloads.training_step.OffloadPolicy",
+            with self.subTest(option=option), patch("examples.benchmarking.workloads.training_step.OffloadPolicy",
                                                      return_value=OffloadPolicy()):
                 report = self.measure(option, warmup=0, repeats=1)
                 candidate = report.results[-1]

@@ -77,21 +77,23 @@ class StructureCheckerTests(unittest.TestCase):
             "tierweave/benchmarking/__init__.py": "",
             "tierweave/benchmarking/runner.py": "from ..core.types import Task\nclass Case: pass\n",
             "tierweave/modeling/__init__.py": "",
-            "tierweave/modeling/benchmark.json": "{}\n",
+            "examples/benchmarking/defaults.json": "{}\n",
             "tierweave/modeling/kernel.py": (
                 "def configure():\n    import torch\n    torch.backends.cudnn.benchmark = False\n"
             ),
-            "benchmarks/modeling/benchmark.py": (
+            "examples/benchmarking/workloads/modeling.py": (
                 "from tierweave.modeling.kernel import configure\n"
                 "from tierweave.benchmarking.runner import Case\n"
             ),
-            "scripts/benchmark.py": "from benchmarks.modeling.benchmark import Case\n",
+            "scripts/benchmark.py": "from examples.benchmarking.workloads.modeling import Case\n",
         })
         self.assertTrue(report.ok, report.diagnostics)
 
-    def test_production_packages_only_keep_benchmark_manifests(self):
+    def test_production_packages_exclude_benchmark_code_and_manifests(self):
         paths = {
             "tierweave/inference/benchmark.py",
+            "tierweave/inference/benchmark.json",
+            "tierweave/training/engine/benchmark.json",
             "tierweave/modeling/gpt/_benchmark.py",
             "tierweave/training/engine/_benchmark_workloads.py",
             "tierweave/training/state/gradient_benchmark.py",
@@ -103,7 +105,6 @@ class StructureCheckerTests(unittest.TestCase):
         report = self.check({
             **{f"tierweave/{layer}/__init__.py": "" for layer in ("inference", "modeling", "training", "runtime")},
             **{path: "" for path in paths},
-            "tierweave/training/engine/benchmark.json": "{}\n",
         })
         self.assertEqual({item.path for item in report.diagnostics if item.code == "layout"}, paths)
 
@@ -117,7 +118,7 @@ class StructureCheckerTests(unittest.TestCase):
                 "run(None, benchmark_mode=True)\n"
                 "backend = {'benchmark_fusion': False}\n"
             ),
-            "benchmarks/catalog.py": "manifest = open('benchmark.json')\n",
+            "examples/benchmarking/catalog.py": "manifest = open('benchmark.json')\n",
         })
         self.assertEqual({(item.path, item.line) for item in report.diagnostics if item.code == "benchmark"},
                          {("tierweave/core/execution.py", number) for number in range(1, 6)})
@@ -153,7 +154,7 @@ class StructureCheckerTests(unittest.TestCase):
             ("tierweave/benchmarking/runner.py", 2),
         })
 
-    def test_package_imports_cannot_reach_external_workloads_or_scripts(self):
+    def test_package_imports_cannot_reach_examples_external_workloads_or_scripts(self):
         for path in ("tierweave/core/__init__.py", "tierweave/benchmarking/runner.py"):
             with self.subTest(path=path):
                 report = self.check({
@@ -168,10 +169,14 @@ class StructureCheckerTests(unittest.TestCase):
                         "cases = load('benchmarks')\n"
                         "import scripts.benchmark as cli\n"
                         "from benchmarks.training import *\n"
+                        "import examples.benchmarking.catalog as catalog\n"
+                        "from examples import benchmarking\n"
+                        "def example(): return modules.import_module('examples.benchmarking.workloads')\n"
+                        "training = load('examples.training')\n"
                     ),
                 })
                 self.assertEqual({(item.path, item.line) for item in report.diagnostics if item.code == "layer"},
-                                 {(path, line) for line in range(3, 10)})
+                                 {(path, line) for line in range(3, 14)})
 
     def test_dynamic_package_children_follow_the_same_layer_rules_as_from_imports(self):
         path = "tierweave/runtime/__init__.py"

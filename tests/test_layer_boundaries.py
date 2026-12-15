@@ -1,7 +1,9 @@
 """Exercise shared-layer isolation in fresh interpreters, without tensor code."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import textwrap
 import unittest
 
@@ -11,12 +13,55 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @unittest.skipIf(sys.version_info < (3, 10), "TierWeave requires Python 3.10 or newer")
 class LayerBoundaryTests(unittest.TestCase):
-    def run_python(self, source):
+    def run_python(self, source, root=ROOT):
+        # Exclude site packages, PYTHONPATH and the original working directory.
+        program = "import sys\nsys.path.insert(0, sys.argv[1])\n" + textwrap.dedent(source)
         result = subprocess.run(
-            [sys.executable, "-B", "-c", textwrap.dedent(source)],
-            cwd=ROOT, capture_output=True, text=True, timeout=30,
+            [sys.executable, "-I", "-S", "-B", "-c", program, str(root)],
+            cwd=root, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_benchmark_runner_works_with_only_core_and_benchmarking(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = ROOT / "tierweave"
+            package = root / "tierweave"
+            package.mkdir()
+            shutil.copyfile(source / "__init__.py", package / "__init__.py")
+            for layer in ("core", "benchmarking"):
+                shutil.copytree(source / layer, package / layer, ignore=shutil.ignore_patterns("__pycache__"))
+
+            self.run_python("""
+                from contextlib import nullcontext
+                import json
+                from pathlib import Path
+                from tierweave.benchmarking import (
+                    AccuracyCheck, BenchmarkCase, BenchmarkRegistry, PreparedBenchmark, run_benchmark, run_manifest,
+                )
+
+                def prepare(name):
+                    methods = {"sum": lambda: sum(range(5)), "formula": lambda: 4 * 5 // 2}
+                    return nullcontext(PreparedBenchmark(run=methods[name]))
+
+                def compare(expected, actual):
+                    return (AccuracyCheck("sum", expected == actual == 10, "exact", {}),)
+
+                case = BenchmarkCase(name="integer_sum", reference="sum", variable="method", conditions={},
+                                     timing_scope="calculation", prepare=prepare, compare=compare)
+                report = run_benchmark(case, ["formula"], warmup=0, repeats=1)
+                assert [result.status for result in report.results] == ["reference", "passed"]
+
+                registry = BenchmarkRegistry()
+                registry.register("local.sum", lambda point, *, seed, device: case, candidates=["formula"])
+                experiment = {"name": "sum", "workload": "local.sum", "parameters": {},
+                              "baseline": "sum", "candidates": "registered"}
+                path = Path("local.json")
+                path.write_text(json.dumps({"schema_version": 1, "benchmarks": [experiment]}))
+                suite = run_manifest(path, registry=registry, warmup=0, repeats=1)
+                assert suite.passed and len(suite.reports) == 1
+                assert not {"torch", "examples", "scripts", "benchmarks"}.intersection(sys.modules)
+            """, root)
 
     def test_shared_imports_work_when_training_and_torch_are_unavailable(self):
         self.run_python("""
@@ -25,7 +70,7 @@ class LayerBoundaryTests(unittest.TestCase):
 
             class ForbiddenImports:
                 def find_spec(self, fullname, path=None, target=None):
-                    if (fullname == 'benchmarks' or fullname.startswith('benchmarks.')
+                    if (fullname.partition('.')[0] in {'benchmarks', 'examples', 'scripts'}
                             or fullname == 'tierweave.training' or fullname.startswith('tierweave.training.')
                             or fullname == 'tierweave.inference' or fullname.startswith('tierweave.inference.')
                             or fullname == 'torch' or fullname.startswith('torch.')):
@@ -75,9 +120,9 @@ class LayerBoundaryTests(unittest.TestCase):
             from tierweave.training.adapters import FunctionalBlock, gpt_invocations
             from tierweave.training.adapters.contracts import Invocation
             from tierweave.training.planning import plan_bucket_layout, partition_pipeline
-            assert 'benchmarks' not in sys.modules and 'tierweave.benchmarking' not in sys.modules
-            from benchmarks.workloads.training_step import training_step_case
-            from benchmarks.workloads.gradient_accumulation import gradient_accumulation_case
+            assert not {'benchmarks', 'examples', 'scripts', 'tierweave.benchmarking'}.intersection(sys.modules)
+            from examples.benchmarking.workloads.training_step import training_step_case
+            from examples.benchmarking.workloads.gradient_accumulation import gradient_accumulation_case
 
             assert gradient_accumulation_case().variable == 'precision.grad_storage_dtype'
             assert training_step_case().variable == 'offload.weight'

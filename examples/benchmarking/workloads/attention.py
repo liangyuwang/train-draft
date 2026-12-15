@@ -1,7 +1,7 @@
 """Compare complete local causal attention training with canonical QKV and output projections."""
 from __future__ import annotations
 
-from benchmarks.workloads._component import activation_shape, local_module_case, operation_candidates
+from ._component import activation_shape, local_module_case, operation_candidates
 from tierweave.benchmarking import BenchmarkCase
 from tierweave.modeling.gpt import GPTConfig
 from tierweave.modeling.gpt.components.attention.softmax import CAUSAL_SOFTMAX_OPERATION

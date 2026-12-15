@@ -329,13 +329,11 @@ def check_repository(root: Path) -> Report:
         relative = path.relative_to(root)
         if not path.is_file():
             continue
-        # Workload code belongs under the repository's benchmarks/ directory.
-        # A production package can declare cases in one data-only manifest.
+        # Both workload code and experiment data live outside production modules.
         if relative.parts[0] == PACKAGE and relative.parts[:2] != (PACKAGE, "benchmarking"):
-            parts = relative.parent.parts if path.name == "benchmark.json" else relative.parts
-            if any("benchmark" in part.lower() for part in parts):
+            if any("benchmark" in part.lower() for part in relative.parts):
                 error(relative.as_posix(), 1, "layout",
-                      "only benchmark.json may accompany production code; put workloads under benchmarks/")
+                      "keep benchmark workloads and experiment files in examples/benchmarking/")
         if path.suffix not in TEXT_SUFFIXES and path.name != ".gitignore":
             continue
         name = relative.as_posix()
@@ -386,7 +384,7 @@ def check_repository(root: Path) -> Report:
         # Repository tools are external callers. They have no nodes in the
         # package dependency graph, so check this boundary before filtering.
         root_name = target.partition(".")[0] if target else None
-        if source.module is not None and root_name in {"benchmarks", "scripts"}:
+        if source.module is not None and root_name in {"benchmarks", "examples", "scripts"}:
             error(source.relative_path, line, "layer",
                   f"{source.module} cannot depend on repository tools: {target}")
         return root_name == PACKAGE

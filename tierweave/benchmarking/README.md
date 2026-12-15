@@ -1,134 +1,122 @@
 # Benchmarking
 
-Use `tierweave.benchmarking` to compare implementations on the same workload,
-store measured operation costs, or simulate a graph. [Executable cases](../../benchmarks/README.md)
-read declarations kept alongside the features they measure. Importing the shared package requires only the
-Python standard library and TierWeave core.
+Use `run_benchmark` for a single `BenchmarkCase` or `run_manifest` for
+a collection of comparisons. Both work with the installed package and the
+Python standard library. Each caller supplies its own workloads, reference
+calculations and numerical criteria.
 
-| Task | Entry point | Source |
+| Task | Public entry points | Source |
 | --- | --- | --- |
-| Read versioned, data-only declarations | `parse_manifest`, `BenchmarkDefinition` | [schema.py](schema.py) |
-| Format timing and accuracy reports | `format_report` | [report.py](report.py) |
-| Check results against a reference and measure execution time | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
-| Validate a requested CPU/CUDA target and record an already loaded Torch environment | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
-| Store observations and attach estimates to tasks | `ProfileKey`, `TensorSignature`, `MeasurementSource`, `ProfileDatabase` | [database.py](database.py) |
-| Model lane occupancy, communication queues and shared capacity | `simulate`, `SimulatedSpan`, `Simulation` | [simulation.py](simulation.py) |
+| Read an experiment document | `parse_manifest`, `BenchmarkDefinition` | [schema.py](schema.py) |
+| Bind workload IDs and expand sweeps | `BenchmarkRegistry`, `BenchmarkPoint` | [registry.py](registry.py) |
+| Run a file across seeds | `run_manifest`, `BenchmarkSuiteReport` | [suite.py](suite.py) |
+| Time an implementation and check its results | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
+| Format a single report | `format_report` | [report.py](report.py) |
+| Validate CPU/CUDA targets and record a supplied Torch environment | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
+| Record measured costs and estimate graph execution | `ProfileDatabase`, `simulate` | [database.py](database.py), [simulation.py](simulation.py) |
 
 ## Run a comparison
 
-Start with `python scripts/benchmark.py list` to discover the declarations.
-See the [suite guide](../../benchmarks/README.md) for `run` and `official`.
-For an interactive comparison with PyTorch available, choose one case in
-[scripts/benchmark.py](../../scripts/benchmark.py). The defaults use CPU,
-two warmups and five timed samples per implementation.
+This standalone example times two ways of summing integers. Save the
+following document as `experiments.json`.
 
-```sh
-python scripts/benchmark.py rms-norm --mode decode --shape 2 1 64
-python scripts/benchmark.py attention-training --shape 2 8 64 --heads 4
-python scripts/benchmark.py prefix-reuse --branches 8 --prompt-length 32 --steps 3 --page-size 16
-python scripts/benchmark.py gradient-accumulation --elements 4096 --contributions 8
-python scripts/benchmark.py training-step --option offload.weight --microbatches 4 --batch-size 8 --width 16
-python scripts/benchmark.py training-step --workload gpt --reference '{"offload.weight":true,"engine.prefetch_depth":1}' --candidate '{"offload.weight":true,"engine.prefetch_depth":2}'
+```json
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "total",
+      "workload": "integer.sum",
+      "parameters": {"count": 10000},
+      "baseline": "loop",
+      "candidates": ["builtin"]
+    }
+  ]
+}
 ```
 
-Each command writes one JSON report to stdout. Use `--device`, `--seed`,
-`--warmup`, `--repeats`, `--rtol` and `--atol` to control the comparison.
-`conditions` includes the Git revision and dirty flag when Git can read
-the checkout. The two component commands discover registered implementations
-and take a `--dtype` and `--shape` in batch, query and hidden order.
-Their `metadata.tensor_bytes` records logical payload sizes of inputs,
-parameters, cotangents and observed results. Aliasing, temporary workspace
-and allocator peaks require separate accounting.
-The [prefix workload](../inference/README.md#compare-explicit-prefix-reuse)
-uses a small FP32 GPT with SDPA and fixed decode inputs.
-The [gradient workload](../training/state/README.md#compare-gradient-storage)
-checks each storage recipe independently and reports drift from FP32.
-The [completed training step](../training/engine/README.md#compare-completed-training-steps)
-offers `--workload linear` (the default) and a two-layer `--workload gpt`, both
-single-rank FP32 workloads with recomputation and CPU AdamW.
-The GPT workload uses sequence length 8 and vocabulary size 32. The `--width`
-argument sets its hidden width (a multiple of four) or the linear layer's input/output width.
-Choose `--option offload.weight` (the default), `offload.grad`, or
-`precision.grad_storage_dtype` to vary one registered setting against `baseline`.
-BF16 gradient storage is currently supported only by the linear workload.
-For configuration comparisons, use `--candidate` and optionally `--reference`
-with JSON objects instead of `--option`. Each side starts from the same defaults.
-Repeat shared overrides in both objects. The GPT example holds weight offload
-enabled while changing only prefetch depth. Supported settings also include
-`engine.optimizer_window` and `engine.grad_transfer_window`.
-JSON comparisons use `configuration` as both the variable and candidate name.
-See `conditions.configuration.effective_changes` for controls that actually differ.
-Each trial times the second update with a warm plan cache through training-state
-and weight publication. Setup, state reset, the first update and numerical
-checks stay outside that timing.
-`--rtol` and `--atol` control only the comparison against the baseline.
-Independent checks of each precision recipe still apply.
-The report records the configuration change, logical tensor bytes and named
-memory scopes. CPU offload comparisons do not establish CUDA transfer performance.
-
-A mismatch or unavailable reference gives a nonzero exit code and preserves
-the report. Inapplicable or unavailable optional implementations carry a
-reason. Check for a `passed` candidate before interpreting relative timings.
-Setup or execution errors fail the command with a diagnostic on stderr.
-
-For a passing candidate, `median_speedup` divides the reference median by
-the candidate median. It is null without a valid comparison or positive
-medians. A ratio above one means less elapsed time for this case. The optional
-`--min-speedup` requires at least one measured candidate and every measured
-candidate to pass its checks and meet the requested ratio. The CLI preserves
-the report and returns status 1 on failure. Set a threshold only for a
-controlled device and workload. See the [coverage inventory](../../docs/benchmarking.md)
-for the implemented comparisons and remaining gaps.
-
-## Inspect registered options
-
-The `options` command accepts `training`, `offload` or `precision` and needs
-no PyTorch installation. Without a candidate it emits the full option schema.
-Supply JSON objects to compare registered values against explicit settings or
-the registry defaults.
-
-```sh
-python scripts/benchmark.py options training
-python scripts/benchmark.py options offload --candidate '{"offload.grad":true}'
-python scripts/benchmark.py options precision --reference '{"precision.grad_storage_dtype":"float32"}' --candidate '{"precision.grad_storage_dtype":"bfloat16"}'
-```
-
-This is a static [configuration comparison](../configuration/README.md).
-Invalid inputs return status 1 with both validation records and null changes.
-No timing or numerical conclusion follows from the declarations.
-
-## Comparison cases
-
-A case fixes the workload, reference, comparison variable and completion
-boundary. For each implementation the runner prepares resources, warms up,
-records repeated completed wall times and takes a separate observation for
-the case's accuracy checks. When provided, `validate_sample` runs on each timed
-result after synchronization and before reset. With `verify_timed=True`, the
-runner also requires `compare_reference` and checks each timed result against
-a separate baseline observation. Validation runs outside the measured interval. `report.to_dict()` includes the individual
-durations in seconds, median, p95, numerical checks and implementation status.
-An owner can provide a separate memory measurement with a named scope.
-The [development handbook](../../docs/development/optimization.md#benchmark-comparison-rules)
-defines what each case owns and how to report alignment, applicability and performance.
+Run the following code in the same directory.
 
 ```python
-from tierweave.benchmarking import run_benchmark
-from benchmarks.workloads.rms_norm import rms_norm_case, rms_norm_candidates
+from contextlib import nullcontext
+from tierweave.benchmarking import (
+    AccuracyCheck, BenchmarkCase, BenchmarkRegistry, PreparedBenchmark, run_manifest,
+)
 
-case = rms_norm_case(shape=(2, 8, 64), device="cpu", mode="training")
-report = run_benchmark(case, rms_norm_candidates(), warmup=2, repeats=5)
-for result in report.to_dict()["results"]:
-    print(result["candidate"], result["status"], result["median_seconds"])
+def validate(point):
+    params = point.definition.parameters
+    if set(params) != {"count"} or type(params["count"]) is not int or params["count"] < 1:
+        raise ValueError("Expected a positive integer count")
+    if point.definition.variable is not None or point.definition.baseline != "loop":
+        raise ValueError("Expected named implementations with a loop baseline")
+
+def factory(point, *, seed, device):
+    n = point.definition.parameters["count"]
+    values = range(n)
+
+    def loop():
+        total = 0
+        for value in values:
+            total += value
+        return total
+
+    def prepare(name):
+        implementations = {"loop": loop, "builtin": lambda: sum(values)}
+        return nullcontext(PreparedBenchmark(run=implementations[name]))
+
+    def compare(reference, actual):
+        valid = reference == actual == n * (n - 1) // 2
+        return [AccuracyCheck("total", valid, "exact integer sum", {"total": actual})]
+
+    return BenchmarkCase("sum", "loop", "method", {}, "integer addition", prepare, compare)
+
+registry = BenchmarkRegistry()
+registry.register("integer.sum", factory, validate=validate, candidates=["builtin"])
+result = run_manifest("experiments.json", registry=registry, name="total",
+                      overrides={"parameters": {"count": 5000}}, seeds=(1, 2))
+print(result.format_text())
+assert result.passed
 ```
 
-The RMSNorm training comparison checks the output, input gradient and scale
-gradient. The attention training case checks eager and SDPA on the same full
-causal sequence, including gradients of both projections. Inference has
-workload-specific probes for complete decode calls and for the time to the
-first and subsequent generated tokens.
-[RMSNorm](../modeling/gpt/components/norm/README.md#compare-rmsnorm-implementations) ·
-[Attention training](../modeling/gpt/components/attention/README.md#compare-attention-training-implementations) ·
-[Inference measurements](../../benchmarks/workloads/inference.py)
+## Binding and configuration
+
+- Each registry belongs to its caller. A document can select only an explicitly
+  registered workload. Arbitrary module names and executable expressions have
+  no role in resolution. Use trusted Python factories and validators.
+- `registry.resolve(path)` expands experiments in declaration order, running
+  the optional validator on every point before selecting by name. Keep the
+  validator free of model allocation. A factory receives a point plus
+  `seed` and `device` and returns a case or a context manager yielding one.
+- A named comparison declares a string baseline and a list of candidates.
+  Supply `candidates=` at registration to constrain that list and enable
+  `"registered"` discovery. The actual case reference must match the baseline.
+- A sweep replaces `candidates` with a single `variable`, for example
+  `{"depth":[1,2,4]}`, and sets `baseline` to `{"depth":1}`. Use `fixed`
+  for the unchanged settings. The factory calls `point.settings()` to get two
+  independent dictionaries. Its case uses `case.reference` and `case.variable`
+  as the two implementation names. The runner measures a fresh pair per point.
+- With a named experiment, `overrides` accepts a mapping or JSON string.
+  Use existing fields and parameter types. Invalid axes, unknown fields,
+  duplicate JSON keys and changes to the workload ID are rejected.
+- `result.to_dict()` records parameters, selected implementations or both
+  settings, seed and device alongside case conditions. A workload should add
+  any additional resolved defaults, precision, environment and timing scope.
+
+## Timing and correctness
+
+`before_each` and synchronization precede timing. The clock stops after
+the operation and its completion synchronization. An optional
+`validate_sample` checks each timed result before reset. By default the
+numerical comparison uses a separate untimed observation. With
+`verify_timed=True`, supply both `validate_sample` and `compare_reference`
+to check every timed result against an untimed baseline observation.
+Use independent formulas when both implementations might share an error.
+
+A failed reference blocks its candidates. Mismatches retain timings and have
+no speedup. Each point needs at least one passing candidate and no mismatches
+to pass. Optional exclusions retain their reasons. The median speedup is the
+reference median divided by the candidate median. A passing result establishes
+only the declared checks. See the [coverage inventory](../../docs/benchmarking.md).
 
 ## Measured costs and simulation
 

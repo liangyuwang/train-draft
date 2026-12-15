@@ -1,4 +1,4 @@
-"""Version 1 experiment declarations. Only an external catalogue can bind a workload."""
+"""Data-only experiment declarations and explicit overrides of a named experiment."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -94,8 +94,31 @@ def _definition(item):
     return BenchmarkDefinition(name, workload, parameters, base, candidates, fixed, key)
 
 
-def parse_manifest(text: str) -> tuple[BenchmarkDefinition, ...]:
-    """Check the closed JSON envelope. Workload owners further restrict parameters and choices."""
+def _override(items, name, overrides):
+    if type(name) is not str or not name:
+        raise ValueError("Overrides require a single experiment name")
+    patch = json.loads(overrides, object_pairs_hook=_object) if isinstance(overrides, str) else overrides
+    if not isinstance(patch, Mapping) or not patch:
+        raise ValueError("Expected a nonempty experiment override object")
+    target = next((item for item in items if item["name"] == name), None)
+    if target is None:
+        raise ValueError(f"Unknown benchmark {name!r}")
+    for key, value in patch.items():
+        if key not in target or key in ("name", "workload"):
+            raise ValueError(f"Cannot override field {key!r}")
+        original = target[key]
+        if isinstance(original, dict):
+            if not isinstance(value, Mapping) or not value or set(value) - set(original):
+                raise ValueError(f"Expected existing settings in {key!r}")
+            if any(type(v) is not type(original[k]) for k, v in value.items()):
+                raise ValueError(f"Overrides must preserve the types in {key!r}")
+            target[key] = {**original, **value}
+        else:
+            target[key] = value
+
+
+def parse_manifest(text: str, *, name: str | None = None, overrides=None) -> tuple[BenchmarkDefinition, ...]:
+    """Parse all declarations. A named override may replace existing fields but cannot rename a workload."""
     data = json.loads(text, object_pairs_hook=_object)
     _fields(data, {"schema_version", "benchmarks"}, "Manifest")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
@@ -105,4 +128,7 @@ def parse_manifest(text: str) -> tuple[BenchmarkDefinition, ...]:
     definitions = tuple(_definition(item) for item in data["benchmarks"])
     if len({item.name for item in definitions}) != len(definitions):
         raise ValueError("Duplicate benchmark name")
+    if overrides is not None:
+        _override(data["benchmarks"], name, overrides)
+        definitions = tuple(_definition(item) for item in data["benchmarks"])
     return definitions

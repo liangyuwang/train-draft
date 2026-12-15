@@ -27,12 +27,10 @@ The [GPT directory guide](gpt/README.md) covers model construction; the
 | [components/utils.py](gpt/components/utils.py) | Shared tensor/group guards, prepared projections and scoped kernel bindings |
 | [components/parallel_linear.py](gpt/components/parallel_linear.py) | Official PyTorch TP projection hooks and temporary DTensor views of local weights |
 | [attention/softmax.py](gpt/components/attention/softmax.py) | Causal softmax attention, including local, CP and native/PyTorch DTensor TP/SP implementations |
-| [attention/benchmark.json](gpt/components/attention/benchmark.json) | Full-sequence attention training comparison settings |
 | [attention/gated_delta.py](gpt/components/attention/gated_delta.py) | Gated DeltaNet reference recurrence and optional FLA implementation |
 | [ffn/dense.py](gpt/components/ffn/dense.py) | Dense feed-forward computation with configurable activation/gating |
 | [ffn/moe.py](gpt/components/ffn/moe.py) | Routed expert computation and its local/distributed implementations |
 | [norm/rms.py](gpt/components/norm/rms.py) | RMS normalization implementations |
-| [norm/benchmark.json](gpt/components/norm/benchmark.json) | RMSNorm comparison settings |
 | [embedding/learned.py](gpt/components/embedding/learned.py) | Token and learned absolute-position embeddings |
 | [head/linear.py](gpt/components/head/linear.py) | Untied vocabulary projection |
 

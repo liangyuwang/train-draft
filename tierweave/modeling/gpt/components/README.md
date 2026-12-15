@@ -30,12 +30,9 @@ whole-model capture. See [native computation graphs](../../../../docs/native_gra
 Each family file groups one configurable mathematical definition. Compare
 implementations with matching configuration, parameters and logical input/output
 layouts. Activation, head arrangement and parallel layout can be options within
-a family. The [benchmark suite](../../../../benchmarks/README.md) reads the
-family's `benchmark.json` and discovers candidates by registered operation.
-Its [shared component helper](../../../../benchmarks/workloads/_component.py)
-prepares seeded inputs and binds contracts. After each timed sample, it
-checks the returned tensors for expected shape, dtype, device and finite
-values. A separate observation compares outputs and gradients.
+a family. Use the registered `operation` to discover comparable implementations.
+Bind each candidate's contract and check matching mode, precision and parameter
+layout before comparing outputs and gradients.
 [RMSNorm](norm/README.md#compare-rmsnorm-implementations) ·
 [Attention training](attention/README.md#compare-attention-training-implementations)
 

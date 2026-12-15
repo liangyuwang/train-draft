@@ -7,8 +7,8 @@ from dataclasses import asdict
 import math
 from typing import Any
 
-from benchmarks.references.adamw import adamw_reference, gpt_workload, linear_workload
-from benchmarks.workloads._training_config import WINDOWS, compare_settings
+from ..references.adamw import adamw_reference, gpt_workload, linear_workload
+from ._training_config import WINDOWS, compare_settings
 from tierweave.benchmarking import (
     AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
 )

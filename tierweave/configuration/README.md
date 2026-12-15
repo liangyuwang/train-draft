@@ -24,7 +24,7 @@ effects, conditions, scope and change timing. Explicit defaults compare
 equal to omitted defaults. An invalid side produces `changes=None`, distinct
 from an empty list for equal resolved scalars. Inherited block values, model
 compatibility and execution paths still need owner-specific checks. See the
-[options command](../benchmarking/README.md#inspect-registered-options).
+[configuration comparison guide](../../docs/public_interfaces.md#compare-declared-effects).
 
 `ConfigRegistry.parse_args` accepts registered names literally. It does not
 implicitly read environment variables or configuration files. Applications own

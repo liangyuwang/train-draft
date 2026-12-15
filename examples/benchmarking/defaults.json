@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "nanogpt_training",
+      "workload": "nanogpt.training",
+      "parameters": {
+        "batch_size": 4
+      },
+      "baseline": "eager",
+      "candidates": [
+        "sdpa"
+      ]
+    },
+    {
+      "name": "rms_norm_training",
+      "workload": "norm.rms",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "mode": "training",
+        "dtype": "float32"
+      },
+      "baseline": "rms_norm",
+      "candidates": "registered"
+    },
+    {
+      "name": "causal_attention_training",
+      "workload": "attention.causal.training",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "num_heads": 4,
+        "dtype": "float32"
+      },
+      "baseline": "eager",
+      "candidates": "registered"
+    },
+    {
+      "name": "gradient_storage",
+      "workload": "training.gradient_accumulation",
+      "parameters": {
+        "elements": 4096,
+        "contributions": 8
+      },
+      "baseline": "float32",
+      "candidates": [
+        "bfloat16"
+      ]
+    },
+    {
+      "name": "weight_prefetch",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {
+        "hidden_size": 16,
+        "num_layers": 2,
+        "batch_size": 8,
+        "microbatches": 4
+      },
+      "fixed": {
+        "offload.weight": true,
+        "offload.grad": false,
+        "precision.grad_storage_dtype": "float32",
+        "engine.optimizer_window": 2,
+        "engine.grad_transfer_window": 2
+      },
+      "variable": {
+        "engine.prefetch_depth": [
+          1,
+          2,
+          4
+        ]
+      },
+      "baseline": {
+        "engine.prefetch_depth": 1
+      }
+    },
+    {
+      "name": "gradient_transfer",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {
+        "hidden_size": 16,
+        "num_layers": 2,
+        "batch_size": 8,
+        "microbatches": 4
+      },
+      "fixed": {
+        "offload.weight": false,
+        "offload.grad": true,
+        "precision.grad_storage_dtype": "float32",
+        "engine.prefetch_depth": 2,
+        "engine.optimizer_window": 2
+      },
+      "variable": {
+        "engine.grad_transfer_window": [
+          1,
+          2
+        ]
+      },
+      "baseline": {
+        "engine.grad_transfer_window": 1
+      }
+    },
+    {
+      "name": "optimizer_window",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {
+        "hidden_size": 16,
+        "num_layers": 2,
+        "batch_size": 8,
+        "microbatches": 4
+      },
+      "fixed": {
+        "offload.weight": false,
+        "offload.grad": false,
+        "precision.grad_storage_dtype": "float32",
+        "engine.prefetch_depth": 2,
+        "engine.grad_transfer_window": 2
+      },
+      "variable": {
+        "engine.optimizer_window": [
+          1,
+          2
+        ]
+      },
+      "baseline": {
+        "engine.optimizer_window": 1
+      }
+    },
+    {
+      "name": "linear_weights",
+      "workload": "training.linear.adamw_step",
+      "parameters": {
+        "width": 16,
+        "batch_size": 8,
+        "microbatches": 4
+      },
+      "fixed": {
+        "offload.grad": false,
+        "precision.grad_storage_dtype": "float32",
+        "engine.prefetch_depth": 2,
+        "engine.optimizer_window": 2,
+        "engine.grad_transfer_window": 2
+      },
+      "variable": {
+        "offload.weight": [
+          false,
+          true
+        ]
+      },
+      "baseline": {
+        "offload.weight": false
+      }
+    },
+    {
+      "name": "shared_prefix",
+      "workload": "inference.prefix_reuse",
+      "parameters": {
+        "branches": 8,
+        "prompt_length": 32,
+        "steps": 3,
+        "page_size": 16
+      },
+      "baseline": "independent",
+      "candidates": [
+        "fork"
+      ]
+    }
+  ]
+}

@@ -19,7 +19,7 @@ multi-turn sessions.
 | Understand the architecture or find a design document | [Documentation index](docs/README.md) |
 | Locate a package or source file | [TierWeave source map](tierweave/README.md) |
 | Build a model, choose a kernel or add a component | [Modeling README](tierweave/modeling/README.md) |
-| Compare implementations or model a task graph's timing | [Benchmark suite](benchmarks/README.md) and [shared utilities](tierweave/benchmarking/README.md) |
+| Compare implementations or model a task graph's timing | [Benchmarking API](tierweave/benchmarking/README.md) and [benchmark examples](examples/benchmarking/README.md) |
 | Work on graph execution, memory, streams or communication | [Runtime README](tierweave/runtime/README.md) |
 | Plan a tensor redistribution or load compute weights across layouts | [Resharding README](tierweave/resharding/README.md) |
 | Publish live training weights to a separate inference group | [Weight handoff](tierweave/orchestration/README.md) |

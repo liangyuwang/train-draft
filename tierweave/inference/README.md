@@ -15,7 +15,6 @@ There is no dependency on training.
 | [engine](engine/README.md) | `InferenceEngine`: resource preparation, cached execution transactions and lifecycle; graph construction and communication certification |
 | [state](state/README.md) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
 | [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, distributed workers and DP replica routing |
-| [benchmark.json](benchmark.json) | Declare prefix reuse comparisons for the benchmark suite |
 | [__init__.py](__init__.py) | Public exports; importing them does not load Torch or kernels |
 
 Public entry points remain under `tierweave.inference`. Internal code imports
@@ -74,77 +73,17 @@ token. A fork inherits KV state only, within the same engine and weight version.
 
 ## Comparing inference implementations
 
-From the repository root, import the [inference workload helpers](../../benchmarks/workloads/inference.py)
-from `benchmarks.workloads.inference`. Prepare the
-reference and candidate engines with the same weights, batch order and cache
-histories. On each engine, create one sequence per prompt and pass the same
-CPU int64 tensors to `run_decode_trace(engine, sequence_ids, prompts, continuation,
-warmup=..., prefill_chunk_size=...)`. It appends to those sequences and returns
-timings in seconds plus completed CPU logits for every continuation step.
-Prefill and warmup have separate timings. The caller owns sequence release.
-Use `compare_decode_logits(reference, actual, rtol=..., atol=...)` to obtain
-one accuracy check per step, including warmup. Each comparable pair records
-the maximum absolute error and the number of changed argmax tokens.
-
-`run_greedy_serving(engine, prompts, steps=..., warmup=..., prefill_chunk_size=...)`
-borrows a local engine for a burst of prompt rows. Start with sufficient free
-KV pages and sequence IDs available for the workload. It measures time from
-burst submission to each request's first token publication and records
-`steps` publication intervals per request after warmup. Compare the returned
-token sequences with `compare_greedy_sequences` for exact generated-token
-agreement. The [eager and CUDA graph benchmark](../../scripts/benchmark_decode_graph.py)
-applies both workloads to identical fixtures and separately probes native replay.
-Its JSON report retains the measured times when an accuracy check fails.
-`accuracy_failures` identifies the zero-based repeat and step or request,
-the acceptance criterion and the observed metrics. A case-wide logit maximum
-or argmax count is `null` if any step lacks that measurement. A completed run
-that misses either the accuracy or speedup criterion exits with status 1.
+Match weights, batch order, cache histories and input tokens. Compare
+completed CPU logits before using timings. See the [inference comparison
+guide](../../docs/benchmarking.md#comparing-inference-implementations)
+for decode traces, first-token latency and publication intervals.
 
 ### Compare explicit prefix reuse
 
-Use the [benchmark command](../benchmarking/README.md#run-a-comparison) or
-borrow an idle local engine with an empty KV pool. Supply a CPU int64 prompt
-of shape `[1, P]` and a fixed CPU int64 continuation of shape `[B, D]` for
-at least two branches. Allow one full `B * P` prefill and enough pages for
-`B` independent sequences of length `P + D`.
-
-```python
-from benchmarks.workloads.inference import prefix_reuse_case
-from tierweave.benchmarking import run_benchmark
-
-case = prefix_reuse_case(engine, prompt, continuation)
-report = run_benchmark(case, ["fork"], warmup=2, repeats=5)
-```
-
-The reference prefills all copies of the prompt in one batch. The candidate
-prefills one sequence, keeps it as the first branch and forks the remaining
-branches. Both replay the same decode tokens. Each sample starts with sequence
-creation, includes prefill and any fork, and ends after the requested steps
-return completed last-position logits on CPU. Set `D=0` to stop after branch
-creation. The case releases its sequences outside timing. The caller owns
-the engine and must keep it exclusively available throughout the comparison.
-
-After the timer stops, the workload checks each sample's CPU logits for
-shape, dtype and finite values, then checks committed lengths and page use.
-A separate observation checks the last prompt logits and every decode step
-within tolerance. The report also counts different argmax decisions.
-An additional untimed prefix-only observation checks the committed prefill
-token count and physical pages before and after fork. This catches a fork
-that duplicates KV even when its logits match, including short prefixes whose
-tail pages become private during decode. Both the independent reference and
-the candidate must match their expected page counts and committed lengths.
-Failed path checks retain the timing samples and report a mismatch.
-`metadata.prefill_tokens` counts committed tokens in the initial prefill.
-Work hidden inside a backend is outside this measurement.
-`metadata.prefill_pages` and `metadata.fork_pages` record prefix-only occupancy.
-`metadata.kv_pages` counts occupied physical pages after the last commit,
-before release. Both strategies reserve the same `conditions.kv_pool_bytes`.
-The pool must fit the independent workload before either strategy starts.
-All state and page inspections, including the extra prefix observation, run
-outside the timed region. Cleanup releases only successfully created sequences
-and attempts every owned branch even if one release fails.
-These measurements describe explicit sharing within one group. Automatic
-prefix lookup across requests and serving latency are outside this case.
+Compare independent prefill and explicit forks at one weight version. Preserve
+the same decode inputs, allow enough pages for the independent batch and
+check physical page use as well as logits. See the [prefix reuse guide](../../docs/benchmarking.md#compare-explicit-prefix-reuse)
+for page accounting and timing boundaries.
 
 ## Execution backends
 
