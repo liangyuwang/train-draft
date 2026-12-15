@@ -168,3 +168,35 @@ For cross-checkout runs, select a trusted framework checkout with
 `--source-root` in a fresh process. The experiment code stays with the CLI.
 See [profiling](../../docs/runtime_profiling.md) and [decode graphs](../../docs/native_graphs.md)
 for complete commands and hardware requirements.
+
+## Compare training configurations
+
+```sh
+python scripts/benchmark.py run examples/benchmarking/heterogeneous.json --format text
+torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run examples/benchmarking/parallel_training.json --distributed --format text
+```
+
+[Heterogeneous steps](heterogeneous.json) vary a single placement or precision
+setting. A CPU run checks policy, tensor contents and placement decisions.
+Physical transfer costs require GPU execution. For comparisons that switch
+precision or AdamW update paths a zero-gradient first step keeps the measured
+step's starting master weights and moments identical.
+
+[Parallel training](workloads/parallel_training.py) times the second FP32
+nanoGPT update after a fresh first update on each sample. Global tokens,
+initial weights and microbatch count match an unsharded PyTorch baseline
+on each participant. The baseline is a single-device cost. The distributed
+time includes the global loss reduction and uses the slowest rank. Each
+rank checks published weights and its owned AdamW masters and moments in
+global coordinates. The [two-rank cases](parallel_training.json) cover DP,
+TP with and without SP, CP, DP with EP, and replicated versus sharded AdamW
+ownership. For four ranks, try the following joint TP and CP case.
+
+```sh
+torchrun --standalone --nproc-per-node=4 scripts/benchmark.py run examples/benchmarking/parallel_training.json \
+  --distributed --name training_tp_sp --override '{"parameters":{"cp":2}}' --format text
+```
+
+The product of DP, TP and CP must equal the group size. EP partitions
+independent token lanes. `optimizer_shard_size=0` uses the full replica
+group and `1` keeps a complete optimizer copy per replica.

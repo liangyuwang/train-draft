@@ -18,7 +18,8 @@ _ACTIVATION = OptionSpec(
     effects=(EffectSpec("memory", "changes", "Retaining the graph keeps forward tensors and weight readers alive."),
              EffectSpec("performance", "changes", "Recomputation replays the forward during backward.")),
 )
-_SUPPORTED = {*_SHORTCUTS, *WINDOWS, _ACTIVATION.name}
+_GPT_SETTINGS = {"offload.master_weight", "offload.optim_state", "precision.weight_dtype"}
+_SUPPORTED = {*_SHORTCUTS, *WINDOWS, _ACTIVATION.name, *_GPT_SETTINGS}
 # Use the original schemas, including all defaults needed by their constraints.
 _OWNERS = (get_training_registry(), get_offload_registry(), get_precision_registry())
 _OPTIONS = ConfigRegistry(
@@ -41,23 +42,24 @@ def compare_settings(workload, option, reference, candidate):
         raise ValueError("Use either an option shortcut or explicit configurations")
     variable = option or "configuration"
     report = _OPTIONS.describe_changes({} if reference is None else reference, candidate)
+    supported = _SUPPORTED if workload == "gpt" else _SUPPORTED - _GPT_SETTINGS
     sides = {}
     for key, name in (("reference", "baseline"), ("candidate", variable)):
         side = report[key]
         if not side["valid"]:
             errors = [issue["message"] for issue in side["issues"] if issue["severity"] == "error"]
             raise ValueError(f"Invalid {key}: " + ", ".join(errors))
-        unsupported = {k for k, origin in side["origins"].items() if origin == "explicit"} - _SUPPORTED
+        unsupported = {k for k, origin in side["origins"].items() if origin == "explicit"} - supported
         if unsupported:
             raise ValueError(f"Unsupported {key} settings for this workload: {sorted(unsupported)}")
         values = {k: side["resolved"][k] for k in sorted(_SUPPORTED)}
         # The fixture supplies FP32 parameter metadata when the policy inherits.
         values["precision.grad_storage_dtype"] = values["precision.grad_storage_dtype"] or "float32"
-        if values["precision.grad_storage_dtype"] == "bfloat16":
-            if values["offload.grad"]:
-                raise ValueError(f"{key}: CPU gradient accumulation requires FP32")
-            if workload != "linear":
-                raise ValueError("The GPT comparison requires FP32 gradient storage")
+        values["precision.weight_dtype"] = values["precision.weight_dtype"] or "float32"
+        if values["precision.weight_dtype"] not in ("float32", "bfloat16"):
+            raise ValueError(f"{key}: compute weights must be FP32 or BF16")
+        if values["precision.grad_storage_dtype"] == "bfloat16" and values["offload.grad"]:
+            raise ValueError(f"{key}: CPU gradient accumulation requires FP32")
         sides[name] = values
     left, right = sides["baseline"], sides[variable]
     report["effective_changes"] = [key for key in left if left[key] != right[key]]

@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from examples.benchmarking.workloads.training_step import training_step_case
-from tierweave.benchmarking import run_benchmark
+from examples.benchmarking.catalog import DEFAULTS, build_registry
+from tierweave.benchmarking import run_benchmark, run_manifest
 from tierweave.training.engine.engine import TrainingEngine
 
 
@@ -39,8 +40,10 @@ class TrainingStepConfigurationTests(unittest.TestCase):
             dict(candidate={"engine.check_finite": False}), dict(candidate={"offload.master_weight": False}),
             dict(candidate={"precision.weight_dtype": "float16"}), dict(candidate={"engine.prefetch_depth": 0}),
             dict(candidate={"offload.grad": True, "precision.grad_storage_dtype": "bfloat16"}),
-            dict(workload="gpt", option="precision.grad_storage_dtype"),
-            dict(workload="gpt", candidate={"precision.grad_storage_dtype": "bfloat16"}),
+            dict(workload="gpt", candidate={"precision.weight_dtype": "float16"}),
+            dict(workload="gpt", candidate={"precision.weight_dtype": "float32"}),
+            dict(workload="gpt", candidate={"offload.weight": True, "offload.master_weight": False}),
+            dict(workload="gpt", candidate={"offload.grad": True, "precision.grad_storage_dtype": "bfloat16"}),
             dict(workload="unknown", candidate={"offload.weight": True}),
             dict(workload="gpt", num_layers=0), dict(workload="gpt", num_layers=True),
             dict(workload="gpt", num_layers=1.5), dict(workload="linear", num_layers=3),
@@ -52,6 +55,76 @@ class TrainingStepConfigurationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
 class GPTStepConfigurationTests(unittest.TestCase):
+    def test_heterogeneous_manifest_exercises_real_updates_and_dtype_casts(self):
+        import torch
+
+        before = torch.get_rng_state()
+        with self.assertWarnsRegex(RuntimeWarning, "BF16"):
+            suite = run_manifest(DEFAULTS.with_name("heterogeneous.json"), registry=build_registry(),
+                                 warmup=0, repeats=1, verify_timed=True)
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+        cases = {report.conditions["experiment"]: report for report in suite.reports}
+        self.assertEqual(set(cases), {"gpt_master_placement", "gpt_moment_placement", "gpt_streamed_adamw",
+                                      "gpt_bf16_streaming", "gpt_gradient_storage"})
+        for name, report in cases.items():
+            with self.subTest(name=name):
+                left, right = report.results
+                self.assertEqual((left.status, right.status), ("reference", "passed"))
+                zero = name in ("gpt_streamed_adamw", "gpt_gradient_storage")
+                self.assertEqual(report.conditions["priming_loss"] == "zero gradient", zero)
+                for result in report.results:
+                    data = result.metadata
+                    settings, sizes = data["settings"], data["tensor_bytes"]
+                    cpu = settings["offload.master_weight"] and settings["offload.optim_state"]
+                    self.assertEqual(data["component_updates"], 0 if cpu else data["buckets"])
+                    for field, option in (("gradient", "precision.grad_storage_dtype"),
+                                          ("backing", "precision.weight_dtype")):
+                        ratio = 2 if settings[option] == "bfloat16" else 1
+                        self.assertEqual(sizes[field] * ratio, sizes["master"])
+                    self.assertEqual(sizes["resident"], 0 if settings["offload.weight"] else sizes["backing"])
+                    self.assertEqual(sizes["first_moment"], sizes["master"])
+                    self.assertEqual(sizes["second_moment"], sizes["master"])
+
+    def test_cross_precision_drift_is_separate_from_per_policy_correctness(self):
+        case = training_step_case(workload="gpt", candidate={"precision.weight_dtype": "bfloat16"},
+                                  width=8, microbatches=2, batch_size=1, rtol=0, atol=0)
+        report = run_benchmark(case, [case.variable], warmup=0, repeats=1, verify_timed=True)
+        candidate = report.results[-1]
+        self.assertEqual(candidate.status, "mismatch")
+        failed = [check.name for check in candidate.checks if not check.passed]
+        self.assertTrue(failed)
+        self.assertTrue(all(name.startswith("drift.") and not name.startswith("drift.start.") for name in failed))
+
+    def test_bf16_publication_is_checked_against_the_cast_master_even_with_loose_drift(self):
+        case = training_step_case(workload="gpt", width=8, microbatches=1, batch_size=1,
+                                  candidate={"precision.weight_dtype": "bfloat16"}, rtol=1e6, atol=1e6)
+        original = TrainingEngine.train_step
+
+        def corrupt(engine, *args, **kwargs):
+            result = original(engine, *args, **kwargs)
+            entry = next(iter(engine.store.entries.values()))
+            if entry.spec.dtype == "bfloat16" and result.version == 2:
+                entry.gpu_weight.zero_()
+            return result
+
+        with patch.object(TrainingEngine, "train_step", corrupt):
+            report = run_benchmark(case, [case.variable], warmup=0, repeats=1, verify_timed=True)
+        candidate = report.results[-1]
+        self.assertEqual(candidate.status, "mismatch")
+        self.assertTrue(any(c.name.endswith(".published") and not c.passed for c in candidate.checks))
+
+    def test_ignored_master_placement_cannot_hide_behind_shared_cpu_tensors(self):
+        from tierweave.training import OffloadPolicy
+
+        case = training_step_case(workload="gpt", width=8, microbatches=1, batch_size=1,
+                                  reference={"offload.optim_state": False},
+                                  candidate={"offload.optim_state": False, "offload.master_weight": False})
+        with patch("examples.benchmarking.workloads.training_step.OffloadPolicy",
+                   return_value=OffloadPolicy(optim_state=False)):
+            report = run_benchmark(case, [case.variable], warmup=0, repeats=1)
+        self.assertEqual(report.results[-1].status, "mismatch")
+        self.assertIn("offload.master_weight", report.results[-1].reason)
+
     def test_activation_policy_changes_readers_and_preserves_complete_updates(self):
         for offload in (False, True):
             with self.subTest(offload=offload):

@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "training_dp",
+      "workload": "training.nanogpt.parallel",
+      "parameters": {"dp": 2, "global_batch_size": 4, "microbatches": 2},
+      "baseline": "torch_adamw",
+      "candidates": ["tierweave"]
+    },
+    {
+      "name": "training_tp",
+      "workload": "training.nanogpt.parallel",
+      "parameters": {"dp": 1, "tp": 2},
+      "baseline": "torch_adamw",
+      "candidates": ["tierweave"]
+    },
+    {
+      "name": "training_tp_sp",
+      "workload": "training.nanogpt.parallel",
+      "parameters": {"dp": 1, "tp": 2, "sequence_parallel": true},
+      "baseline": "torch_adamw",
+      "candidates": ["tierweave"]
+    },
+    {
+      "name": "training_cp",
+      "workload": "training.nanogpt.parallel",
+      "parameters": {"dp": 1, "cp": 2},
+      "baseline": "torch_adamw",
+      "candidates": ["tierweave"]
+    },
+    {
+      "name": "training_dp_ep",
+      "workload": "training.nanogpt.parallel",
+      "parameters": {"dp": 2, "ep": 2, "num_experts": 4, "top_k": 2},
+      "baseline": "torch_adamw",
+      "candidates": ["tierweave"]
+    },
+    {
+      "name": "training_optimizer_replication",
+      "workload": "training.nanogpt.parallel",
+      "parameters": {"dp": 2, "optimizer_shard_size": 1},
+      "baseline": "torch_adamw",
+      "candidates": ["tierweave"]
+    }
+  ]
+}

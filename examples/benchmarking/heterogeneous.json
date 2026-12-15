@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "gpt_master_placement",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {"hidden_size": 16, "num_layers": 2, "batch_size": 8, "microbatches": 4},
+      "fixed": {"offload.optim_state": false, "offload.weight": false, "precision.weight_dtype": "bfloat16"},
+      "variable": {"offload.master_weight": [false, true]},
+      "baseline": {"offload.master_weight": false}
+    },
+    {
+      "name": "gpt_moment_placement",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {"hidden_size": 16, "num_layers": 2, "batch_size": 8, "microbatches": 4},
+      "fixed": {"offload.master_weight": false, "offload.weight": false, "precision.weight_dtype": "float32"},
+      "variable": {"offload.optim_state": [false, true]},
+      "baseline": {"offload.optim_state": false}
+    },
+    {
+      "name": "gpt_streamed_adamw",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {"hidden_size": 16, "num_layers": 2, "batch_size": 8, "microbatches": 4},
+      "fixed": {"offload.master_weight": true, "offload.weight": true, "precision.weight_dtype": "bfloat16"},
+      "variable": {"offload.optim_state": [false, true]},
+      "baseline": {"offload.optim_state": false}
+    },
+    {
+      "name": "gpt_bf16_streaming",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {"hidden_size": 16, "num_layers": 2, "batch_size": 8, "microbatches": 4},
+      "fixed": {
+        "offload.master_weight": true, "offload.optim_state": true,
+        "offload.grad": true, "precision.weight_dtype": "bfloat16"
+      },
+      "variable": {"offload.weight": [false, true]},
+      "baseline": {"offload.weight": false}
+    },
+    {
+      "name": "gpt_gradient_storage",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {"hidden_size": 16, "num_layers": 2, "batch_size": 8, "microbatches": 4},
+      "fixed": {"offload.grad": false, "precision.weight_dtype": "bfloat16"},
+      "variable": {"precision.grad_storage_dtype": ["float32", "bfloat16"]},
+      "baseline": {"precision.grad_storage_dtype": "float32"}
+    }
+  ]
+}

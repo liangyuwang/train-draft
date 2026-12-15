@@ -227,7 +227,7 @@ print(json.dumps([listing, "torch" in sys.modules]))
             dict(SWEEP, fixed={"unknown.setting": True}),
             dict(SWEEP, fixed={"engine.check_finite": True}),
             dict(SWEEP, fixed={"offload.weight": "true"}),
-            dict(SWEEP, fixed={"precision.grad_storage_dtype": "bfloat16"}),
+            dict(SWEEP, fixed={"offload.grad": True, "precision.grad_storage_dtype": "bfloat16"}),
         ):
             with self.subTest(item=item), self.assertRaisesRegex(ValueError, "prefetch"):
                 self.load(NAMED, item, name="norm")

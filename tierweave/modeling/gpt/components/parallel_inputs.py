@@ -226,6 +226,7 @@ def _native_trial(torch, logical, setup, name, mode, dtype, target, group, resou
     module = None
     parameters = {}
     versions = {}
+    metadata = {"contract": contract.name, "adapter": adapter}
 
     def start():
         nonlocal module
@@ -234,6 +235,7 @@ def _native_trial(torch, logical, setup, name, mode, dtype, target, group, resou
         devices = [target.index] if target.type == "cuda" else []
         with torch.random.fork_rng(devices=devices), torch.device("cpu"):
             module = factory(setup["config"], **kwargs)
+        metadata["parallel_signature"] = module.parallel_signature
         module._tierweave_component_info = info
         bind_component_contract(module, contract.name, mode=mode)
         module.to(device=target, dtype=hidden.dtype).train(mode == "training")
@@ -267,7 +269,7 @@ def _native_trial(torch, logical, setup, name, mode, dtype, target, group, resou
                 communication.all_reduce(results["router.weight_gradient"])
         return results
 
-    return ComponentTrial(run, start=start, observe=validate, metadata={"contract": contract.name, "adapter": adapter})
+    return ComponentTrial(run, start=start, observe=validate, metadata=metadata)
 
 
 def parallel_inputs(*, logical, resources, batch_size, sequence_length, hidden_size, mode, dtype,

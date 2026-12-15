@@ -141,10 +141,10 @@ return a failing exit status when the requested device or runtime is unavailable
 | Distributed optimizer through [`OptimizerUnitLayout`, task plans](optimizers.md#tp-task-execution) | TP microgroup bytes, matrix batch bytes, ownership. Per-head versus whole-matrix Muon changes the algorithm. | [Task Test](../tests/test_optimizer_task_graph.py), [distributed Test](../tests/test_optimizer_runtime_distributed.py). Align complete logical units. | [TP Script](../examples/benchmarking/experiments/tp_optimizer.py). Maximum completed step time across ranks. Optional final tensors. | Planned group/host-slot bytes. Actual network traffic and device peak unmeasured. | Real multi-GPU scaling. Compare group/batch changes at fixed mathematical units. |
 | Optimizer compilation/artifacts through [`optimizer_compile_options`](optimizers.md#optional-optimizer-computation-compilation) | Compiler choices, dynamic scalars and replica artifact agreement. No change to acceptance/publication ownership. | [Math Test](../tests/test_optimizer_compiled_math.py), [artifact Test](../tests/test_optimizer_artifact_preparation.py). | Optimizer Scripts record warmed compiler graph counts. Setup/artifact costs are separate. | Candidate workspace declarations. Native compiler pools unmeasured. | Native artifact distribution cost and repeated-state numerical/peak-memory comparisons. |
 | Training precision through [`apply_block_config`, `PrecisionPolicy`](precision.md) | [Declared effects](public_interfaces.md#per-block-precision-controls) for weight, gradient and Muon dtypes. | [Policy Test](../tests/test_block_precision_config.py), [precision Test](../tests/test_optimizer_precision.py) and [gradient Test](../tests/test_gradient_accumulation_benchmark.py). Independent checks of each storage recipe and FP32 drift. | [Gradient Case](../examples/benchmarking/workloads/gradient_accumulation.py) isolates accumulation. The step below includes an AdamW update. | Observed persistent gradient payload. Allocator peak unmeasured. | Weight and Muon precision in full updates, distributed reductions and convergence. |
-| Local AdamW step through [`training_step_case`](../tierweave/training/engine/README.md#compare-completed-training-steps) | Compare two configurations on Linear or two-layer GPT with planned buckets. Placement applies uniformly. BF16 gradients currently require Linear. | [Tests](../tests/test_training_step_benchmark.py) check eager derivatives, rounding, moments, masters, versioned publication and completed task counts. [GPT tests](../tests/test_training_step_configuration.py) inject shared faults. | **Case** times the second step after a fixed first update. [Linear Record](validation.md#completed-training-step-comparisons) and [GPT Record](validation.md#local-gpt-scheduling-windows). | Tensor payloads, arena bytes and peak staging leases. | Mixed placement, master and optimizer-state location, CUDA, whole-process peaks and multi-rank execution. |
+| Local AdamW step through [`training_step_case`](../tierweave/training/engine/README.md#compare-completed-training-steps) | Compare two configurations on Linear or two-layer GPT with planned buckets. Placement applies uniformly. Both models support BF16 device gradients. | [Tests](../tests/test_training_step_benchmark.py) check eager derivatives, rounding, moments, masters, versioned publication and completed task counts. [GPT tests](../tests/test_training_step_configuration.py) inject shared faults. | **Case** times the second step after a fixed first update. [Linear Record](validation.md#completed-training-step-comparisons) and [GPT Record](validation.md#local-gpt-scheduling-windows). | Tensor payloads, arena bytes and peak staging leases. | Mixed placement, master and optimizer-state location, CUDA, whole-process peaks and multi-rank execution. |
 | Step scheduling through [`TrainingEngine.train_step`](integrated_training.md) | Prefetch/optimizer/gradient windows, clipping and finite rejection have [EffectSpec](../tierweave/training/policy/options.py) declarations. | [Step behavior Test](../tests/test_step_behavior_engine.py), [cache Test](../tests/test_training_plan_cache.py), [cleanup Test](../tests/test_training_cleanup.py), [optimizer controls](../tests/test_nanogpt_training.py), [value lifetime](../tests/test_executor.py), [window Test](../tests/test_training_step_configuration.py). | Local step Case compares all three windows and checks plan reuse. Scripts cover selected optimizer and dispatch workloads. | [Recipe counts](validation.md#step-controls-task-lifetimes-and-serving). Nonempty slot capacities and dependency changes are distinct from measured lease peaks and completed durations. | Nonfinite/no-update behavior, clipping and phase comparisons. No portable speed threshold. |
 | CPU offload and hierarchy through [`OffloadPolicy`, `ResourceTopology`](cpu_offload.md) | Weight/master/gradient/state placement and reduction device. Mathematical equivalence has same-dtype/formula/lifecycle conditions. | [Effects Test](../tests/test_offload_configuration.py), [hybrid Test](../tests/test_hybrid_updates.py), [hierarchy Test](../tests/test_cpu_hierarchy.py). | Local step Case and optimizer Scripts cover selected placement paths. | Arena/slot Estimates and local staging lease peaks. Actual shared-memory residency and DMA bandwidth need measurement. | Matched placement combinations with completed transfers, CPU/device peaks and rounding evidence. SSD remains unimplemented. |
-| DP/TP/CP/SP/EP/PP/VPP through [training layouts](module_parallelism.md), [pipeline](pipeline.md) | Explicit groups, replica normalization, optimizer units and schedule boundaries. Supported combinations are owner-defined. | [Training Test](../tests/test_nanogpt_training_parallel.py), [TP/EP Test](../tests/test_tp_ep_training.py), [VPP Test](../tests/test_vpp_engine.py). Reconstruct logical gradients/weights. | TP optimizer Script and CPU/Gloo Records. No unified model-parallel scaling Case. | Planner capacity/liveness Estimates, not physical peaks. | Strong/weak scaling with fixed global work. Real NCCL overlap and partition/RNG alignment. |
+| DP/TP/CP/SP/EP/PP/VPP through [training layouts](module_parallelism.md), [pipeline](pipeline.md) | Explicit groups, replica normalization, optimizer units and schedule boundaries. Supported combinations are owner-defined. | [Training Test](../tests/test_nanogpt_training_parallel.py), [TP/EP Test](../tests/test_tp_ep_training.py), [VPP Test](../tests/test_vpp_engine.py). Reconstruct logical gradients/weights. | [Parallel training Case](../examples/benchmarking/README.md#compare-training-configurations) for DP, TP, CP, SP, EP and optimizer sharding. PP and VPP retain separate tests. | Planner capacity/liveness Estimates, not physical peaks. | Strong/weak scaling with fixed global work. Real NCCL overlap and partition/RNG alignment. |
 
 ## Inference and online workflows
 
@@ -345,7 +345,10 @@ before model allocation. A combined change measures its joint effect.
 | --- | --- |
 | `offload.weight` | Stream compute weights from CPU for forward and recompute. |
 | `offload.grad` | Transfer each block's contributions and accumulate on CPU in FP32. |
-| `precision.grad_storage_dtype` | Linear supports FP32 and BF16 device accumulation. GPT uses FP32 so the first update can establish identical state across schedules. |
+| `precision.grad_storage_dtype` | Use FP32 or BF16 for device gradients. CPU accumulation requires FP32. |
+| `offload.master_weight` | GPT keeps FP32 master weights on CPU by default. A device master requires resident compute weights. |
+| `offload.optim_state` | GPT keeps FP32 AdamW moments on CPU by default. Select device storage independently of the master. |
+| `precision.weight_dtype` | GPT uses FP32 (default) or BF16 for compute weights and backing. Cross entropy uses FP32 logits. |
 | `engine.prefetch_depth` | Bound in-flight weight operations. Resident weights can still have release dependencies. |
 | `engine.optimizer_window` | Bound concurrent update and publication slots. One bucket can change capacity without changing dependencies. |
 | `engine.grad_transfer_window` | Bound pending gradient transfers. Changing this requires CPU gradient accumulation on at least one side. |
@@ -360,7 +363,23 @@ batches of length eight. Choose a width divisible by four and a positive
 `num_layers` (default 2). GPT initialization requires the default PyTorch
 dtype to be `torch.float32`.
 
-Both use one rank, FP32 compute weights and CPU AdamW master weights and moments.
+Both use one rank and default to FP32 compute weights and CPU AdamW masters
+and moments. The optional [heterogeneous training manifest](../examples/benchmarking/heterogeneous.json)
+compares master and moment placements, streamed weights and gradient storage.
+A CPU run exercises logical placements and the update schedule on host memory.
+
+```bash
+python scripts/benchmark.py run examples/benchmarking/heterogeneous.json --format text
+python scripts/benchmark.py training-step --workload gpt --candidate '{"precision.weight_dtype":"bfloat16"}'
+```
+
+GPT uses a zero-gradient first step when switching precision or crossing
+between CPU AdamW and the device component update path. This runs the
+complete backward and weight decay while keeping the measured step's
+starting FP32 state identical. Otherwise both steps use token cross entropy.
+The report records `conditions.priming_loss` and counts completed per-bucket
+device component updates under `metadata.component_updates`.
+
 `activation_recomputation` holds placement and scheduling fixed while changing
 the GPT invocation policy from `retain` to `recompute`. Retained backwards
 reuse the forward weight readers. Recomputed blocks acquire one new reader
@@ -381,9 +400,12 @@ The untimed observation checks each implementation against an unsplit model
 using [PyTorch autograd and unfused CPU AdamW](../examples/benchmarking/references/adamw.py).
 This reference shares model kernels with training and checks the training
 integration. Checks cover starting master weights, loss, gradients, moments
-and updated master weights. BF16 gradients
-must match the per-addition recipe exactly. Each versioned export must match
-its new FP32 master exactly. Version and optimizer counters must reach two.
+and updated master weights. The first update has its own independent check.
+The reference evaluates the second update from the observed starting masters
+and moments, avoiding propagation of first-step rounding through the next
+forward pass. BF16 gradients must match the per-addition recipe exactly.
+Each versioned export must exactly equal its FP32 master cast to the selected
+compute dtype. Version and optimizer counters must reach two.
 Completed task records check that streaming and CPU accumulation ran when
 requested. Both paths must start the measured step with identical master weights
 and moments. With `verify_timed=True`, every timed baseline and candidate must
@@ -391,9 +413,10 @@ match the untimed baseline's starting masters and both AdamW moments exactly.
 This check runs after timing and supplements the independent AdamW checks.
 Only the `drift.*` comparisons of final values across policies use the caller's
 tolerances. Defaults are relative 1e-5 and absolute 1e-7, or relative zero
-and absolute 0.001 when changing gradient dtype. The BF16 default is a
-diagnostic budget for this small workload.
-It can fail at other shapes or seeds even when both implementations are correct.
+and absolute 0.001 when changing gradient or compute weight dtype. The BF16
+default is a diagnostic budget for this small workload.
+Changing precision, shape or seed can exceed that budget even when both
+independent checks pass. Inspect the reported drift separately from the per-policy checks.
 
 The executor records whether the two submitted steps reused their immutable
 execution plan. For window-only changes, `window_effect` compares the actual

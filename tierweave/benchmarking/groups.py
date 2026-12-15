@@ -60,14 +60,17 @@ class _Participants:
         selected = [(name, self.signatures.get(name)) for name in names]
         plan = (case.name, case.reference, selected, case.performance_baseline, conditions,
                 case.timing_scope, warmup, repeats, verify_timed)
-        encoded = json.dumps(plan, sort_keys=True, allow_nan=False).encode()
-        hashes = self._gather(list(sha256(encoded).digest()))
-        if any(row != hashes[0] for row in hashes):
-            raise ValueError("Benchmark settings or trial order disagree across ranks")
+        self.check_agreement(plan, "Benchmark settings or trial order")
         if self.control.type != conditions["device"]:
             raise BenchmarkNotApplicable("Group measurements require Gloo on CPU or NCCL on CUDA")
         return {"backend": self.backend, "ranks": self.ranks, "group_size": len(self.ranks),
                 "sample_duration": "maximum across group ranks"}
+
+    def check_agreement(self, value, label):
+        encoded = json.dumps(value, sort_keys=True, allow_nan=False).encode()
+        hashes = self._gather(list(sha256(encoded).digest()))
+        if any(row != hashes[0] for row in hashes):
+            raise ValueError(f"{label} disagree across ranks")
 
     def _records(self, record):
         # Exchange only bounded JSON diagnostics, never pickled objects or payload tensors.
@@ -111,13 +114,18 @@ class _Participants:
                 samples = torch.tensor(seconds, device=self.control, dtype=torch.float64)
                 dist.all_reduce(samples, op=dist.ReduceOp.MAX, group=self.group)
                 seconds = tuple(samples.tolist())
-        records = self._records((result.status, result.reason, [asdict(check) for check in result.checks]))
-        failed = [i for i, (status, _, _) in enumerate(records) if status == "mismatch"]
-        # Keep representative evidence from an actual output owner, even if
-        # rank zero has no defined result (e.g. a reduction to a different rank).
-        owners = [i for i, (_, _, checks) in enumerate(records) if any(c["name"] != "completion" for c in checks)]
+        # Elect one output owner before transferring diagnostics. A complete
+        # MoE can have hundreds of parameter checks per participant.
+        owner = any(check.name != "completion" for check in result.checks)
+        records = self._records((result.status, result.reason, owner, len(result.checks)))
+        failed = [i for i, record in enumerate(records) if record[0] == "mismatch"]
+        owners = [i for i, record in enumerate(records) if record[2]]
         selected = (failed or owners or [0])[0]
-        status, reason, checks = records[selected]
+        status, reason, _, count = records[selected]
+        checks = []
+        for offset in range(0, count, 64):
+            local = result.checks[offset:offset + 64] if self.rank == selected else ()
+            checks.extend(self._records([asdict(check) for check in local])[selected])
         if failed:
             reason = f"Rank {self.ranks[selected]}: {reason or 'Numerical mismatch'}"
         metadata = {**result.metadata, "checked_rank": self.ranks[selected],
@@ -239,11 +247,18 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                 if high and not callable(trial.formula):
                     raise ValueError("A group reference requires an independent formula")
             sync = (lambda: torch.cuda.synchronize(target)) if cuda else (lambda: None)
-            with participants.local_step("Collective setup"):
-                trial.start()
+            with participants.local_step("Collective setup", preparing=True):
+                try:
+                    trial.start()
+                except ImportError as error:
+                    raise BenchmarkUnavailable(str(error)) from error
                 sync()
                 metadata = {**device_metadata(torch, target), "implementation": name, **trial.metadata}
                 json.dumps(metadata, allow_nan=False)
+            if distributed:
+                # Construction can bind caller-owned buffers or kernels with
+                # their own protocol. Vote on startup before exchanging hashes.
+                participants.check_agreement(metadata.get("parallel_signature"), "Prepared protocols")
             checked = None
 
             def reset():

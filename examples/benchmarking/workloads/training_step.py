@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 import math
 from typing import Any
@@ -47,8 +47,11 @@ def _layout(initial, calls, config, settings):
                                    state_names=optimizer.plan(tuple(value.shape), config).state_names)
                for key, value in initial.items()]
     policy = BlockConfig(
-        offload=OffloadPolicy(weight=settings["offload.weight"], grad=settings["offload.grad"]),
-        precision=PrecisionPolicy(weight_dtype="float32", grad_storage_dtype=settings["precision.grad_storage_dtype"]),
+        offload=OffloadPolicy(weight=settings["offload.weight"], grad=settings["offload.grad"],
+                              master_weight=settings["offload.master_weight"],
+                              optim_state=settings["offload.optim_state"]),
+        precision=PrecisionPolicy(weight_dtype=settings["precision.weight_dtype"],
+                                  grad_storage_dtype=settings["precision.grad_storage_dtype"]),
     )
     applied = apply_block_config(layouts, {key: ParameterSpec(key, optimizer=config) for key in initial},
                                  uses, {}, default=policy)
@@ -75,13 +78,18 @@ def _plan_evidence(engine, metadata):
     return plan.dependencies, plan.launch_dependencies
 
 
-def _required(settings, keys, calls):
+def _cpu_adamw(settings):
+    return settings["offload.master_weight"] and settings["offload.optim_state"]
+
+
+def _required(settings, keys, calls, buckets):
     counts = {key: {"version": 2, "master_version": 2, "optimizer_step": 2} for key in keys}
     recompute = settings["block.activation_policy"] == "recompute"
     return {"version": 2, "update_counts": counts, "plan_reused": True,
             "backward_weight_loads": calls if recompute else 0,
             "weight_stages": 2 * calls if settings["offload.weight"] and recompute else 0,
             "retained_weight_stages": int(settings["offload.weight"] and not recompute),
+            "component_updates": 0 if _cpu_adamw(settings) else buckets,
             "cpu_gradient_batches": calls if settings["offload.grad"] else 0,
             "windows": {key: settings[key] for key in WINDOWS}}
 
@@ -99,8 +107,28 @@ def _execution_evidence(engine, result, block_count):
             "backward_weight_loads": sum(task.endswith(loads) for task in tasks),
             "weight_stages": sum(task.endswith(stages) for task in tasks),
             "retained_weight_stages": sum(task.endswith("retained_weights/stage") for task in tasks),
+            "component_updates": sum(task.endswith("/component_apply") for task in tasks),
             "cpu_gradient_batches": sum(task.endswith("/gradient_accumulate") for task in tasks),
             "windows": {k: getattr(engine.config, k.removeprefix("engine.")) for k in WINDOWS}}
+
+
+def _validate_storage(torch, store, settings, weight_dtype, grad_dtype):
+    # CPU trials use host tensors for both logical locations. Check the policy
+    # and actual devices separately so an ignored placement still fails.
+    for entry in store.entries.values():
+        if (entry.backing.dtype != weight_dtype
+                or entry.gpu_weight is not None and entry.gpu_weight.dtype != weight_dtype):
+            raise RuntimeError("Incorrect compute weight storage dtype")
+        for option, residency, tensors, dtype in (
+            ("offload.grad", entry.spec.gradient_residency, (entry.gradient,), grad_dtype),
+            ("offload.master_weight", entry.spec.master_weight_residency, (entry.master,), torch.float32),
+            ("offload.optim_state", entry.spec.optimizer_state_residency,
+             entry.optimizer_state.values(), torch.float32),
+        ):
+            location = torch.device("cpu") if settings[option] else store.device
+            if residency != ("cpu" if settings[option] else "device") or any(
+                    value.device != location or value.dtype != dtype for value in tensors):
+                raise RuntimeError(f"Incorrect placement or dtype for {option}")
 
 
 def _observe(torch, store, result, start, metadata):
@@ -134,7 +162,10 @@ def _observe(torch, store, result, start, metadata):
 
 
 def _checks(name, observation, settings, microbatches):
+    import torch
+
     values, expected, metadata, _ = observation
+    weight_dtype = getattr(torch, settings["precision.weight_dtype"])
     for key, value in expected.items():
         # A single absolute tolerance could mask a missing second moment.
         exact = key.endswith(".gradient") and settings["precision.grad_storage_dtype"] == "bfloat16"
@@ -147,9 +178,10 @@ def _checks(name, observation, settings, microbatches):
             continue
         key = field.removesuffix(".master")
         keys.append(key)
-        yield compare_tensors(f"{name}.{key}.published", values[field], values[f"{key}.published"], rtol=0, atol=0)
+        published = values[f"{key}.published"]
+        yield compare_tensors(f"{name}.{key}.published", values[field].to(weight_dtype), published, rtol=0, atol=0)
     calls = microbatches * len(metadata["blocks"])
-    for key, value in _required(settings, keys, calls).items():
+    for key, value in _required(settings, keys, calls, metadata["buckets"]).items():
         yield AccuracyCheck(f"{name}.{key}", metadata[key] == value,
                             "two completed updates using the selected storage path and scheduling settings",
                             {"expected": value, "observed": metadata[key]})
@@ -180,8 +212,12 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
     validate_device(device)
     variable, configuration, sides = compare_settings(workload, option, reference, candidate)
     policies = {name: settings["block.activation_policy"] for name, settings in sides.items()}
-    precision = "precision.grad_storage_dtype" in configuration["effective_changes"]
-    windows_only = set(configuration["effective_changes"]).issubset(WINDOWS)
+    changes = set(configuration["effective_changes"])
+    precision = bool(changes.intersection(("precision.weight_dtype", "precision.grad_storage_dtype")))
+    # CPU AdamW and component updates can round the priming moments differently.
+    update_paths = {_cpu_adamw(side) for side in sides.values()}
+    zero_prime = workload == "gpt" and (precision or len(update_paths) > 1)
+    windows_only = changes.issubset(WINDOWS)
     rtol = (0.0 if precision else 1e-5) if rtol is None else rtol
     atol = (0.001 if precision else 1e-7) if atol is None else atol
     if any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in (rtol, atol)):
@@ -192,9 +228,10 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
                                  intermediate_size=2 * width, dropout=0.0)
         model_description = {**asdict(model_config), "attention": "sdpa"}
         build, loss_name = gpt_workload, "token cross entropy"
+        priming_loss = "zero gradient" if zero_prime else loss_name
     else:
         model_config, model_description = width, "FP32 Linear with bias"
-        build, loss_name = linear_workload, "mean squared error"
+        build, loss_name, priming_loss = linear_workload, "mean squared error", "linear probe"
 
     @contextmanager
     def prepare(name):
@@ -205,18 +242,23 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
         except ImportError as error:
             raise BenchmarkUnavailable(str(error)) from error
         target = target_device(torch, device)
-        with (torch.inference_mode(False), torch.autocast(target.type, enabled=False),
+        with (torch.cuda.device(target) if target.type == "cuda" else nullcontext(),
+              torch.inference_mode(False), torch.autocast(target.type, enabled=False),
               prepare_step(torch, target, sides[name]) as step):
             yield step
 
     @contextmanager
     def prepare_step(torch, target, settings):
-        model, prime, measured = build(torch, model_config, microbatches, batch_size, seed)
+        weight_dtype = getattr(torch, settings["precision.weight_dtype"])
+        if target.type == "cuda" and weight_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+            raise BenchmarkUnavailable(f"{target} does not support BF16 weights")
+        kwargs = {"zero_prime": zero_prime} if workload == "gpt" else {}
+        model, prime, measured = build(torch, model_config, microbatches, batch_size, seed, **kwargs)
         initial = {key: tensor.detach().clone() for key, tensor in model.named_parameters()}
         calls = gpt_invocations(model, activation_policy=settings["block.activation_policy"])
         applied, plan = _layout(initial, calls, config, settings)
-        required = _required(settings, initial, microbatches * len(calls))
-        dtype = getattr(torch, settings["precision.grad_storage_dtype"])
+        required = _required(settings, initial, microbatches * len(calls), len(plan.buckets))
+        grad_dtype = getattr(torch, settings["precision.grad_storage_dtype"])
         engine_config = EngineConfig(**{key.removeprefix("engine."): settings[key] for key in WINDOWS})
         metadata = {**device_metadata(torch, target), "blocks": [call.id for call in calls],
                     "buckets": len(plan.buckets), "settings": dict(settings),
@@ -244,16 +286,17 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
                 engine = TrainingEngine(store, calls, _StepExecutor(backend, trace=True), config=engine_config)
                 engine.train_step(prime.batches, prime.loss, loss_scale=prime.scale)
                 for key, entry in store.entries.items():
-                    start[f"start.{key}.master"] = entry.master.detach().clone()
+                    start[f"start.{key}.master"] = entry.master.detach().to("cpu", copy=True)
                     for field, tensor in entry.optimizer_state.items():
-                        start[f"start.{key}.{field}"] = tensor.detach().clone()
+                        start[f"start.{key}.{field}"] = tensor.detach().to("cpu", copy=True)
 
             def snapshot(result):
                 values = _observe(torch, store, result, start, metadata)
                 metadata.update(_execution_evidence(engine, result, len(calls)))
                 dependencies = _plan_evidence(engine, metadata)
                 with torch.enable_grad():
-                    expected = adamw_reference(torch, model, initial, prime, measured, target, config, dtype)
+                    expected = adamw_reference(torch, model, initial, prime, measured, target, config,
+                                               grad_dtype, weight_dtype, start)
                 return values, expected, dict(metadata), dependencies
 
             def peaks():
@@ -280,8 +323,7 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
                 for field, value in required.items():
                     if observed[field] != value:
                         raise RuntimeError(f"Training step failed {field} validation")
-                if any(entry.gradient.dtype != dtype for entry in store.entries.values()):
-                    raise RuntimeError("Incorrect gradient storage dtype")
+                _validate_storage(torch, store, settings, weight_dtype, grad_dtype)
 
             yield PreparedBenchmark(before_each=reset, run=run, snapshot=snapshot,
                                     metadata=metadata, measure_peak_bytes=peaks, validate_sample=validate_sample)
@@ -300,7 +342,7 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
             if start_only and not exact:
                 continue
             other = right[key]
-            if key.endswith(".gradient"):
+            if key.endswith((".gradient", ".published")):
                 value, other = value.float(), other.float()
             yield compare_tensors(f"drift.{key}", value, other,
                                   rtol=0 if exact else rtol, atol=0 if exact else atol)
@@ -328,8 +370,10 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
     return BenchmarkCase(
         name="training.step", reference="baseline", variable=variable,
         conditions={"configuration": configuration, "workload": workload, "microbatches": microbatches,
-                    "batch_size": batch_size, "width": width, "seed": seed, "device": device, "rtol": rtol, "atol": atol,
+                    "batch_size": batch_size, "width": width, "seed": seed, "device": device,
+                    "rtol": rtol, "atol": atol,
                     "model": model_description, "loss": loss_name,
+                    "priming_loss": priming_loss,
                     "activation_policy": policies if len(set(policies.values())) > 1 else policies["baseline"],
                     "optimizer": {"kind": config.kind, "lr": config.lr, "weight_decay": config.weight_decay,
                                   "beta1": config.beta1, "beta2": config.beta2, "eps": config.eps},

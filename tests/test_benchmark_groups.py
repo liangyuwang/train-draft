@@ -72,6 +72,34 @@ def _worker(rank, rendezvous):
         test.assertEqual(other.checks[0].name, "output")
         test.assertEqual(report.conditions["ranks"], [0, 1])
 
+        def many_checks(name, *args):
+            def start():
+                if name == "missing" and rank == 1:
+                    raise ImportError("optional dependency")
+
+            def sample():
+                value = torch.ones(1, dtype=torch.float64)
+                return {f"expert.{i}.weight": value for i in range(256)} if rank else {}
+
+            return _trial(sample, start=start)
+
+        report = run_benchmark(_case(many_checks), ["missing", "other"], warmup=0, repeats=1)
+        test.assertEqual([r.status for r in report.results], ["reference", "unavailable", "passed"])
+        test.assertEqual(len(report.results[-1].checks), 256)
+        test.assertEqual(report.results[-1].checks[-1].name, "expert.255.weight")
+
+        def incompatible(name, *args):
+            metadata = {}
+
+            def start():
+                if name == "other":
+                    metadata["parallel_signature"] = f"buffer-{rank}"
+
+            return _trial(test.fail if name == "other" else dict, start=start, metadata=metadata)
+
+        with test.assertRaisesRegex(ValueError, "Prepared protocols"):
+            run_benchmark(_case(incompatible), ["other"], warmup=0, repeats=1)
+
         def broken(name, *args):
             def fail(*args):
                 raise TypeError("fault on peer")
