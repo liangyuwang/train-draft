@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
 from dataclasses import asdict, replace
 
 from tierweave.benchmarking import (
@@ -25,7 +26,7 @@ def _config(length, seed, device):
 
 
 @contextmanager
-def _models(config, seed, device, batch_size, page_size=None):
+def _models(config, seed, device, batch_size, page_size=None, *, accuracy=True):
     """Create identical FP32 weights for an uncached CPU oracle and the measured engine."""
     try:
         import torch
@@ -38,9 +39,10 @@ def _models(config, seed, device, batch_size, page_size=None):
           torch.autocast(target.type, enabled=False)):
         with torch.random.fork_rng(devices=[]), torch.device("cpu"):
             torch.default_generator.manual_seed(seed)
-            eager = build_gpt(config, GPTComponents(attention="eager")).eval()
             model = build_gpt(config, GPTComponents(attention="sdpa")).eval()
-            model.load_state_dict(eager.state_dict())
+            eager = build_gpt(config, GPTComponents(attention="eager")).eval() if accuracy else None
+            if eager is not None:
+                eager.load_state_dict(model.state_dict())
         pages = 0 if page_size is None else batch_size * ((config.max_seq_len + page_size - 1) // page_size)
         with InferenceEngine(gpt_adapter(model), device=target, num_pages=pages, page_size=page_size or 1,
                              max_batch_size=batch_size, max_batch_tokens=batch_size * config.max_seq_len) as engine:
@@ -74,10 +76,10 @@ def scoring_case(*, batch_size, sequence_length, mode, top_k=None, device="cpu",
     temperature = 1.0 if mode == "logits" else 0.75
 
     @contextmanager
-    def prepare(name):
+    def prepare(name, *, accuracy=True):
         if name not in ("full_logits", "selected"):
             raise ValueError(f"Unknown scoring implementation {name!r}")
-        with _models(config, seed, device, batch_size) as (torch, engine, eager, metadata):
+        with _models(config, seed, device, batch_size, accuracy=accuracy) as (torch, engine, eager, metadata):
             tokens = torch.randint(config.vocab_size, (batch_size, sequence_length), device="cpu",
                                    generator=torch.Generator(device="cpu").manual_seed(seed))
             dense = ScoreSelection(tuple((b, t) for b in range(batch_size) for t in range(sequence_length)))
@@ -100,7 +102,8 @@ def scoring_case(*, batch_size, sequence_length, mode, top_k=None, device="cpu",
                     return TokenScores(normalized[range(len(ids)), ids], None)
                 return TokenScores(*normalized.topk(top_k, dim=-1))
 
-            expected = project(eager(tokens))
+            expected = project(eager(tokens)) if accuracy else None
+            shape = (len(positions),) if ids is not None else (len(positions), top_k or config.vocab_size)
 
             def run():
                 scores = engine.score_full(tokens, selection=requested)
@@ -112,7 +115,7 @@ def scoring_case(*, batch_size, sequence_length, mode, top_k=None, device="cpu",
                 if engine.cache is not None or metadata["kv_pool_bytes"] != 0:
                     raise ValueError("Stateless scoring must use no KV pages")
                 if (not isinstance(scores, TokenScores) or scores.values.dtype != torch.float32
-                        or scores.values.device.type != "cpu" or scores.values.shape != expected.values.shape
+                        or scores.values.device.type != "cpu" or scores.values.shape != shape
                         or not scores.values.isfinite().all() or (scores.token_ids is None) != (top_k is None)):
                     raise ValueError("Invalid score payload")
                 if top_k and (scores.token_ids.dtype != torch.long or scores.token_ids.device.type != "cpu"
@@ -136,7 +139,8 @@ def scoring_case(*, batch_size, sequence_length, mode, top_k=None, device="cpu",
                          conditions=dict(model=asdict(config), batch_size=batch_size, mode=mode, top_k=top_k,
                                          temperature=temperature, seed=seed, device=device, dtype="float32"),
                          timing_scope="complete score_full including download and any host selection",
-                         prepare=prepare, compare=compare, compare_reference=compare)
+                         prepare=prepare, prepare_timing=partial(prepare, accuracy=False),
+                         compare=compare, compare_reference=compare)
 
 
 def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, device="cpu", seed=2026):
@@ -148,10 +152,10 @@ def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, dev
     config = _config(prompt_length + steps - 1, seed, device)
 
     @contextmanager
-    def prepare(name):
+    def prepare(name, *, accuracy=True):
         if name not in ("serial", "batched"):
             raise ValueError(f"Unknown serving implementation {name!r}")
-        with _models(config, seed, device, batch_size, page_size) as (torch, engine, eager, metadata):
+        with _models(config, seed, device, batch_size, page_size, accuracy=accuracy) as (torch, engine, eager, metadata):
             limit = 1 if name == "serial" else batch_size
             requests, expected = [], []
             rng = torch.Generator(device="cpu").manual_seed(seed)
@@ -160,10 +164,13 @@ def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, dev
                 count = steps if index % 3 else steps // 2
                 tokens = torch.randint(config.vocab_size, (1, length), device="cpu", generator=rng)
                 requests.append((tuple(tokens[0].tolist()), SamplingParams(max_new_tokens=count, seed=seed)))
+                if not accuracy:
+                    continue
                 for _ in range(count):
                     tokens = torch.cat((tokens, eager(tokens)[:, -1].argmax(-1, keepdim=True)), dim=1)
                 expected.append(tuple(tokens[0, length:].tolist()))
-            metadata.update(admission_limit=limit, requests=len(requests), generated_tokens=sum(map(len, expected)),
+            metadata.update(admission_limit=limit, requests=len(requests),
+                            generated_tokens=sum(params.max_new_tokens for _, params in requests),
                             ttft_seconds=[], inter_token_seconds=[], tokens_per_second=[])
 
             def run():
@@ -209,7 +216,8 @@ def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, dev
                                          steps=steps, page_size=page_size, chunk_size=chunk_size,
                                          seed=seed, device=device, dtype="float32"),
                          timing_scope="one mixed greedy burst including scheduler startup, retirement and shutdown",
-                         prepare=prepare, compare=compare, compare_reference=compare)
+                         prepare=prepare, prepare_timing=partial(prepare, accuracy=False),
+                         compare=compare, compare_reference=compare)
 
 
 def register_online(registry):

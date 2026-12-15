@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
 
 from tierweave.benchmarking import (
     BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
@@ -26,7 +27,7 @@ def _formula(config, step, gradient, master, first_moment, second_moment):
     return {"master": updated.float(), "first_moment": first.float(), "second_moment": second.float()}
 
 
-def _inputs(torch, config, shape, seed):
+def _inputs(torch, config, shape, seed, *, accuracy=True):
     generator = torch.Generator(device="cpu").manual_seed(seed)
 
     def draw():
@@ -35,7 +36,7 @@ def _inputs(torch, config, shape, seed):
     master, prime, gradient = draw(), draw(), draw()
     zero = torch.zeros_like(master)
     start = _formula(config, 1, prime, master, zero, zero)
-    return start, gradient, _formula(config, 2, gradient, **start)
+    return start, gradient, _formula(config, 2, gradient, **start) if accuracy else None
 
 
 def _torch_update(torch, config, start, gradient, metadata):
@@ -135,7 +136,7 @@ def adamw_case(*, matrices: int = 4, rows: int = 32, columns: int = 64,
     config = OptimizerConfig(kind="adamw", lr=0.001, weight_decay=0.02)
 
     @contextmanager
-    def prepare(name):
+    def prepare(name, *, accuracy=True):
         if name not in ("torch_adamw", "tierweave_adamw"):
             raise ValueError(f"Unknown AdamW implementation {name!r}")
         try:
@@ -146,7 +147,7 @@ def adamw_case(*, matrices: int = 4, rows: int = 32, columns: int = 64,
         if target.type != "cpu":
             raise BenchmarkNotApplicable("Local CPU AdamW requires device=cpu")
         with torch.inference_mode(False), torch.autocast("cpu", enabled=False):
-            start, gradient, expected = _inputs(torch, config, shape, seed)
+            start, gradient, expected = _inputs(torch, config, shape, seed, accuracy=accuracy)
             metadata = device_metadata(torch, target)
             with _local_update(name, torch, config, start, gradient, metadata) as (reset, run, read):
 
@@ -204,7 +205,8 @@ def adamw_case(*, matrices: int = 4, rows: int = 32, columns: int = 64,
                     "rtol": _RTOL, "atol": dict(_ATOL)},
         timing_scope="second synchronous CPU AdamW group update through master, moment and step writes, "
                      "excluding allocation, restore, gradient generation, weight publication and validation",
-        prepare=prepare, compare=compare, compare_reference=compare,
+        prepare=prepare, prepare_timing=partial(prepare, accuracy=False),
+        compare=compare, compare_reference=compare,
     )
 
 

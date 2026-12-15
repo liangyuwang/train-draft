@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
 import math
 
 from tierweave.benchmarking import BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors
@@ -43,7 +44,7 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
         return total
 
     @contextmanager
-    def prepare(name):
+    def prepare(name, *, accuracy=True):
         if name not in ("float32", "bfloat16"):
             raise ValueError(f"Unknown gradient storage policy {name!r}")
         try:
@@ -54,7 +55,7 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
         target = target_device(torch, device)
         host_values = inputs(torch)
         dtype = getattr(torch, name)
-        reference = expected(torch, dtype, host_values)
+        reference = expected(torch, dtype, host_values) if accuracy else None
         values = host_values.to(target).unbind()
         store = ParameterStore(device=target)
         complete = store.device_operations.complete_external_event
@@ -95,7 +96,7 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
                 # A skipped addition can round to the same value in BF16.
                 if result._version - reset_version < contributions:
                     raise RuntimeError("Missing gradient contribution")
-                if not torch.equal(result.detach().cpu(), reference):
+                if accuracy and not torch.equal(result.detach().cpu(), reference):
                     raise RuntimeError(f"Timed gradient differs from the {name} accumulation recipe")
 
             yield PreparedBenchmark(run=run, before_each=reset, synchronize=synchronize, validate_sample=validate_sample,
@@ -131,7 +132,8 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
                     "device": device, "gradient_residency": "device", "rtol": rtol, "atol": atol},
         timing_scope="one ordered sequence of ParameterStore.accumulate calls through device completion, "
                      "excluding allocation, input transfer, reset, reduction and optimizer update",
-        prepare=prepare, compare=compare, compare_reference=compare_reference,
+        prepare=prepare, prepare_timing=partial(prepare, accuracy=False),
+        compare=compare, compare_reference=compare_reference,
     )
 
 

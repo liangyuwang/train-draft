@@ -64,6 +64,10 @@ def arguments(argv=None):
         command.add_argument("--repeats", type=int, default=5, help="Timed trials per implementation")
         command.add_argument("--seed", type=int, default=2026, help="Seed for weights and inputs")
         command.add_argument("--format", choices=("text", "json"), default="json")
+        flags = ("--bench-mode",) if name == "rms-norm" else ("--mode", "--bench-mode")
+        command.add_argument(*flags, dest="bench_mode", choices=("accuracy", "performance", "both"), default="both")
+        command.add_argument("--implementation", action="append", help="Select a timed implementation in performance mode")
+        command.add_argument("--verify-timed", action=argparse.BooleanOptionalAction, help="Also check every timed sample in both mode")
         if name == "run":
             command.add_argument("--builtin", action="store_true", help=builtin_help)
             command.add_argument("--distributed", action="store_true",
@@ -105,6 +109,15 @@ def arguments(argv=None):
     args = parser.parse_args(argv)
     if args.case == "list":
         return args
+    if args.case != "options":
+        if args.implementation and (args.bench_mode != "performance" or args.case == "run" and not args.name):
+            parser.error("--implementation requires performance mode and a single experiment")
+        if args.verify_timed is None:
+            args.verify_timed = args.case == "run" and args.bench_mode == "both"
+        if args.verify_timed and args.bench_mode != "both":
+            parser.error("--verify-timed requires both mode")
+        if args.bench_mode == "accuracy" and getattr(args, "min_speedup", None) is not None:
+            parser.error("--min-speedup requires timing")
     if args.case == "options":
         if args.reference is not None and args.candidate is None:
             parser.error("--reference requires --candidate")
@@ -152,7 +165,12 @@ def _interactive(args):
 
     def measure(case, candidates):
         case = replace(case, conditions={**case.conditions, **source_metadata(ROOT)})
-        return run_benchmark(case, candidates, warmup=args.warmup, repeats=args.repeats)
+        if args.implementation:
+            if not set(args.implementation).issubset((*candidates, case.timed_reference or case.reference)):
+                raise ValueError("Unknown timed implementation")
+            candidates = args.implementation
+        return run_benchmark(case, candidates, warmup=args.warmup, repeats=args.repeats,
+                             mode=args.bench_mode, verify_timed=args.verify_timed)
 
     options = {"device": args.device, "seed": args.seed}
     options.update({k: getattr(args, k) for k in ("rtol", "atol") if getattr(args, k) is not None})
@@ -188,7 +206,7 @@ def _interactive(args):
                 return BenchmarkReport.excluded(
                     error, case="inference.prefix_reuse", reference="independent", variable="prefix_strategy",
                     candidates=("fork",), conditions={**options, "decode_steps": args.steps, **source_metadata(ROOT)},
-                    warmup=args.warmup, repeats=args.repeats,
+                    warmup=args.warmup, repeats=args.repeats, mode=args.bench_mode,
                 )
             return measure(case, ("fork",))
         raise RuntimeError("Prefix workload suppressed an execution error")
@@ -317,7 +335,8 @@ def _experiments(args):
             rank = stack.enter_context(_world(args.device))
         result = run_manifest(manifest, registry=registry, name=args.name, overrides=args.override, workloads=workloads,
                               seeds=(args.seed,), device=args.device, warmup=args.warmup,
-                              repeats=args.repeats, verify_timed=True)
+                              repeats=args.repeats, verify_timed=args.verify_timed,
+                              mode=args.bench_mode, implementations=args.implementation)
     if rank:
         return result.passed, None
     if args.format == "text":
@@ -370,7 +389,7 @@ def main(argv=None) -> int:
         if args.min_speedup is not None:
             ratios = [r["median_speedup"] for r in body["results"]
                       if r["candidate"] != body["performance_baseline"] and r["seconds"]
-                      and r["status"] in ("reference", "passed", "mismatch")]
+                      and r["status"] in ("reference", "passed", "measured", "mismatch")]
             body["min_speedup"] = args.min_speedup
             body["performance_passed"] = bool(ratios) and all(
                 ratio is not None and ratio >= args.min_speedup for ratio in ratios)
@@ -385,8 +404,7 @@ def main(argv=None) -> int:
         if error.__cause__ is not None:
             print(f"related error: {error.__cause__}", file=sys.stderr)
         return 1
-    return int(not body.get("performance_passed", True) or not report.results or report.results[0].status != "reference"
-               or any(result.status == "mismatch" for result in report.results))
+    return int(not body.get("performance_passed", True) or not report.passed)
 
 
 if __name__ == "__main__":

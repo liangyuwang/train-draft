@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from dataclasses import asdict
 
 from examples.inference.generate import make_engine
@@ -110,7 +111,7 @@ def _case(stage, *, reference, variable, scope, batch_size, prompt_length, steps
         conditions.update(attention="sdpa")
 
     @contextmanager
-    def prepare(name):
+    def prepare(name, *, accuracy=True):
         candidates = {"prefill": ("full", "chunked"), "kv_cache": ("reference", "candidate")}
         if name not in (decode_candidates() if stage == "decode" else candidates[stage]):
             raise ValueError(f"Unknown {stage} implementation {name!r}")
@@ -151,7 +152,7 @@ def _case(stage, *, reference, variable, scope, batch_size, prompt_length, steps
             with _engine(model, target, batch_size, page, chunk) as (engine, sequences):
                 # Read the reference weights once while its engine is live. The independent
                 # CPU forward uses the whole context, with no paged cache or sampling.
-                eager = torch.stack(_eager_logits(engine, tokens, start), dim=1) if name == reference else None
+                eager = torch.stack(_eager_logits(engine, tokens, start), dim=1) if accuracy and name == reference else None
                 metadata = {**device_metadata(torch, target), "attention": attention, "contracts": contracts,
                             "backend": info.backend, "model_version": engine.model_version,
                             "chunk_size": chunk, "page_size": page, "num_pages": engine.cache.num_pages,
@@ -168,7 +169,8 @@ def _case(stage, *, reference, variable, scope, batch_size, prompt_length, steps
 
     return BenchmarkCase(name=f"inference.{stage}", reference=reference, variable=variable,
                          conditions=conditions, timing_scope=scope + ", excluding sequence creation and release",
-                         prepare=prepare, compare=compare, compare_reference=compare)
+                         prepare=prepare, prepare_timing=partial(prepare, accuracy=False),
+                         compare=compare, compare_reference=compare)
 
 
 def _trace(torch, engine, tokens, sequences, metadata, eager, start, prompt_length, chunk):

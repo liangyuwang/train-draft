@@ -21,6 +21,16 @@ The runner imports no model or training code.
 | Validate CPU/CUDA targets and record a supplied Torch environment | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
 | Record measured costs and estimate graph execution | `ProfileDatabase`, `simulate` | [database.py](database.py), [simulation.py](simulation.py) |
 
+## Separate accuracy and timing
+
+Pass `mode="accuracy"`, `"performance"` or `"both"` to either runner.
+See [execution modes](../../docs/benchmarking.md#execution-modes).
+In pure performance mode `run_benchmark` measures exactly the supplied names.
+Use `prepare_timing` when preparing the accuracy fixture requires extra work.
+It must preserve inputs, state and completion checks. Omitting `mode` in the
+Python API preserves the original single-pass ordering and `verify_timed`
+behavior for existing callers. The CLI always selects a mode.
+
 ## Run a comparison
 
 This standalone example times two ways of summing integers. Save the

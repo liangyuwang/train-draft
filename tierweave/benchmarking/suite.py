@@ -22,16 +22,7 @@ class BenchmarkSuiteReport:
 
     @property
     def passed(self) -> bool:
-        def passed(report):
-            requested = report.conditions.get("comparison", {}).get("candidates")
-            # A timed copy of the numerical reference must not hide the
-            # exclusion of every requested alternative.
-            return (report.results[0].status == "reference"
-                    and any(item.status == "passed" and (requested is None or item.candidate in requested)
-                            for item in report.results[1:])
-                    and all(item.status in {"passed", "not_applicable", "unavailable"}
-                            for item in report.results[1:]))
-        return bool(self.reports) and all(passed(report) for report in self.reports)
+        return bool(self.reports) and all(report.passed for report in self.reports)
 
     def to_dict(self) -> dict:
         return {"schema_version": 1, "passed": self.passed, "reports": [
@@ -47,7 +38,8 @@ class BenchmarkSuiteReport:
 
 
 def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int, device: str,
-               warmup: int, repeats: int, verify_timed: bool, suite_size: int) -> BenchmarkReport:
+               warmup: int, repeats: int, verify_timed: bool, suite_size: int,
+               mode: str | None, implementations: tuple[str, ...] | None) -> BenchmarkReport:
     spec = point.definition
     if spec.variable is None:
         comparison = {"baseline": spec.baseline, "candidates": list(spec.candidates)}
@@ -70,8 +62,8 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
                 reference, candidates = "reference", ("candidate",)
             return BenchmarkReport.excluded(
                 error, case=spec.workload, reference=reference, variable=spec.variable or "implementation",
-                candidates=candidates, conditions={"device": device, **declared},
-                warmup=warmup, repeats=repeats, verify_timed=verify_timed,
+                candidates=implementations or candidates, conditions={"device": device, **declared},
+                warmup=warmup, repeats=repeats, verify_timed=verify_timed, mode=mode or "both",
             )
 
         if not isinstance(case, BenchmarkCase):
@@ -90,12 +82,24 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
             if case.variable == case.reference:
                 raise ValueError("Sweep reference and candidate must have distinct names")
             candidates = (case.variable,)
+        if mode == "performance":
+            # Do not add a reference implementation unless it was selected
+            # explicitly or the experiment requests a relative speed.
+            eligible = (baseline, *spec.candidates) if spec.variable is None else (case.reference, case.variable)
+            if implementations is not None:
+                if not set(implementations).issubset(eligible):
+                    raise ValueError("Select only implementations in this experiment")
+                candidates = implementations
+            elif spec.variable is None and case.performance_baseline is None:
+                candidates = spec.candidates
+            else:
+                candidates = eligible
         conditions = {"device": device, **case.conditions, **declared}
         if case.participants is not None:
             # Detect unequal schedules even when one is a prefix of the other.
             conditions["suite_size"] = suite_size
         report = run_benchmark(replace(case, conditions=conditions), candidates,
-                               warmup=warmup, repeats=repeats, verify_timed=verify_timed)
+                               warmup=warmup, repeats=repeats, verify_timed=verify_timed, mode=mode)
     if report is None:
         raise RuntimeError(f"Workload {spec.workload!r} suppressed an execution error")
     return report
@@ -104,7 +108,8 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
 def run_manifest(path: str | Path | dict, *, registry: BenchmarkRegistry, name: str | None = None,
                  overrides=None, workloads: Iterable[str] | None = None,
                  seeds: Iterable[int] = (2026,), device: str = "cpu",
-                 warmup: int = 2, repeats: int = 5, verify_timed: bool = False) -> BenchmarkSuiteReport:
+                 warmup: int = 2, repeats: int = 5, verify_timed: bool = False,
+                 mode: str | None = None, implementations: Iterable[str] | None = None) -> BenchmarkSuiteReport:
     """Resolve a manifest file or dictionary, then construct a fresh case for each seed and point.
 
     The optional workloads filter selects registered IDs after full validation.
@@ -118,9 +123,18 @@ def run_manifest(path: str | Path | dict, *, registry: BenchmarkRegistry, name: 
     if not seeds or any(type(seed) is not int or not 0 <= seed < 2**63 for seed in seeds):
         raise ValueError("Expected at least one integer seed in [0, 2**63)")
     _validate_trials(warmup, repeats, verify_timed)
+    if mode not in (None, "accuracy", "performance", "both") or verify_timed and mode in ("accuracy", "performance"):
+        raise ValueError("Invalid benchmark mode")
+    if implementations is not None:
+        if isinstance(implementations, (str, bytes)) or mode != "performance" or name is None:
+            raise ValueError("Selecting implementations requires a named performance experiment")
+        implementations = tuple(implementations)
+        if not implementations or len(set(implementations)) != len(implementations):
+            raise ValueError("Expected unique implementation names")
     points = registry.resolve(path, name=name, overrides=overrides, workloads=workloads)
     return BenchmarkSuiteReport(tuple(
         _run_point(point, registry, seed=seed, device=device, warmup=warmup, repeats=repeats,
-                   verify_timed=verify_timed, suite_size=len(seeds) * len(points))
+                   verify_timed=verify_timed, suite_size=len(seeds) * len(points),
+                   mode=mode, implementations=implementations)
         for seed in seeds for point in points
     ))

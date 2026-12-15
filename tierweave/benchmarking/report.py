@@ -19,6 +19,7 @@ def format_report(report: BenchmarkReport) -> str:
     data = report.to_dict()
     lines = [
         f"Case  {data['case']}",
+        f"Mode  {report.mode}" + (" (accuracy unverified)" if report.mode == "performance" else ""),
         f"Reference  {data['reference']}    Variable  {data['variable']}"
         f"    Warmup  {data['warmup']}    Repeats  {data['repeats']}",
         f"Performance baseline  {data['performance_baseline'] or '-'}",

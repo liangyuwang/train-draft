@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 import math
 from statistics import median
@@ -152,6 +152,7 @@ class BenchmarkCase:
     prepare_reference: Callable[[], ContextManager[PreparedBenchmark]] | None = None
     timed_reference: str | None = None
     participants: _Participants | None = None
+    prepare_timing: Callable[[str], ContextManager[PreparedBenchmark]] | None = None
 
 
 @dataclass(frozen=True)
@@ -185,12 +186,24 @@ class BenchmarkReport:
     repeats: int
     results: tuple[BenchmarkResult, ...]
     performance_baseline: str | None = None
+    mode: str = "both"
+
+    @property
+    def passed(self):
+        requested = self.conditions.get("comparison", {}).get("candidates")
+        if self.mode == "performance":
+            return (any(r.status == "measured" for r in self.results)
+                    and all(r.status in ("measured", "not_applicable", "unavailable") for r in self.results))
+        return (bool(self.results) and self.results[0].status == "reference"
+                and any(r.status == "passed" and (requested is None or r.candidate in requested)
+                        for r in self.results[1:])
+                and all(r.status in ("passed", "not_applicable", "unavailable") for r in self.results[1:]))
 
     @classmethod
     def excluded(cls, error: BenchmarkNotApplicable | BenchmarkUnavailable, *, case: str, reference: str,
                  variable: str, candidates: Iterable[str], conditions: Mapping[str, Any],
                  warmup: int, repeats: int, verify_timed: bool = False,
-                 performance_baseline: str | None = None) -> BenchmarkReport:
+                 performance_baseline: str | None = None, mode: str = "both") -> BenchmarkReport:
         """Record an explicit preparation exclusion before a case is available."""
         if not isinstance(error, (BenchmarkNotApplicable, BenchmarkUnavailable)):
             raise TypeError("Expected a benchmark preparation exclusion")
@@ -198,28 +211,34 @@ class BenchmarkReport:
         _text(reference, "reference")
         _text(variable, "variable")
         _validate_trials(warmup, repeats, verify_timed)
-        names = _candidate_names(reference, candidates)
+        names = _candidate_names(None if mode == "performance" else reference, candidates)
         baseline = _excluded_result(reference, error)
+        results = (baseline, *(_not_run(name, baseline) for name in names))
+        if mode == "performance":
+            results = tuple(_excluded_result(name, error) for name in names)
+        if mode == "accuracy":
+            warmup = repeats = 0
         return cls(case, reference, variable, _report_conditions(conditions, verify_timed),
-                   "Excluded before timing", warmup, repeats,
-                   (baseline, *(_not_run(name, baseline) for name in names)), performance_baseline)
+                   "Excluded before timing", warmup, repeats, results, performance_baseline, mode)
 
     def to_dict(self) -> dict[str, Any]:
         results = [result.to_dict() for result in self.results]
         name = self.performance_baseline
-        if name is None and any(item["candidate"] == self.reference and item["seconds"] for item in results):
+        if (self.mode == "both" and name is None
+                and any(item["candidate"] == self.reference and item["seconds"] for item in results)):
             name = self.reference
         baseline = next((item["median_seconds"] for item in results
-                         if item["candidate"] == name and item["status"] in ("reference", "passed")), None)
+                         if item["candidate"] == name and item["status"] in ("reference", "passed", "measured")), None)
         for item in results:
             measured = item["median_seconds"]
             # Keep the raw times of a failed comparison without ranking it.
             item["median_speedup"] = None
-            if (item["candidate"] != name and item["status"] in ("reference", "passed")
+            if (item["candidate"] != name and item["status"] in ("reference", "passed", "measured")
                     and baseline is not None and baseline > 0
                     and measured is not None and measured > 0):
                 item["median_speedup"] = baseline / measured
-        return {"schema_version": 1, "case": self.case, "reference": self.reference,
+        return {"schema_version": 1, "case": self.case, "reference": self.reference, "mode": self.mode,
+                "accuracy_requested": self.mode != "performance",
                 "performance_baseline": name,
                 "variable": self.variable, "conditions": _record(self.conditions),
                 "timing_scope": self.timing_scope, "warmup": self.warmup, "repeats": self.repeats,
@@ -255,7 +274,7 @@ def _validation_failure(prepared: PreparedBenchmark, value: Any) -> str | None:
 
 def _observe_reference(case: BenchmarkCase, prepared: PreparedBenchmark) -> tuple[BenchmarkResult, Any]:
     """Take one validated snapshot outside timing before any candidate is prepared."""
-    if not callable(prepared.validate_sample):
+    if case.prepare_reference and not callable(prepared.validate_sample):
         raise ValueError(f"prepare_reference requires validate_sample for {case.reference!r}")
     value = _untimed(prepared)
     failure = _validation_failure(prepared, value)
@@ -263,7 +282,7 @@ def _observe_reference(case: BenchmarkCase, prepared: PreparedBenchmark) -> tupl
         return BenchmarkResult(case.reference, "mismatch", reason=f"Reference failed validation ({failure})",
                                metadata=_record(prepared.metadata)), None
     anchor = prepared.snapshot(value)
-    checks = _checks(case.compare_reference, anchor, anchor)
+    checks = _checks(case.compare_reference, anchor, anchor) if case.compare_reference else ()
     failed = next((check for check in checks if not check.passed), None)
     reason = f"Reference failed numerical check {failed.name!r}" if failed else None
     return BenchmarkResult(case.reference, "mismatch" if failed else "reference",
@@ -315,17 +334,25 @@ def _not_run(name: str, reference: BenchmarkResult) -> BenchmarkResult:
 
 
 def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int,
-                       reference: Any, *, verify_timed: bool) -> tuple[BenchmarkResult, Any]:
-    separate = case.prepare_reference if name == case.reference else None
+                       reference: Any, *, verify_timed: bool, phase: str = "both") -> tuple[BenchmarkResult, Any]:
+    separate = case.prepare_reference if name == case.reference and phase != "performance" else None
+    prepare = case.prepare_timing if phase == "performance" and not verify_timed else None
     try:
-        resources = case.prepare(name) if separate is None else separate()
+        resources = (prepare or case.prepare)(name) if separate is None else separate()
         prepared = resources.__enter__()
     except (BenchmarkNotApplicable, BenchmarkUnavailable) as exc:
         return _excluded_result(name, exc), reference
 
     try:
-        if separate is not None:
+        if separate is not None or phase == "accuracy" and name == case.reference:
             result = _observe_reference(case, prepared)
+        elif phase == "accuracy":
+            sample = _untimed(prepared)
+            failure = _validation_failure(prepared, sample)
+            checks = () if failure else _checks(case.compare, reference, prepared.snapshot(sample))
+            valid = not failure and all(check.passed for check in checks)
+            result = BenchmarkResult(name, "passed" if valid else "mismatch", checks=checks,
+                                     metadata=_record(prepared.metadata), reason=failure), reference
         else:
             if verify_timed and not callable(prepared.validate_sample):
                 raise ValueError(f"verify_timed requires validate_sample for {name!r}")
@@ -335,10 +362,11 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
             if verify_timed:
                 compare = case.compare
                 if name == case.reference:
-                    reference = prepared.snapshot(_untimed(prepared))
+                    if phase == "both":
+                        reference = prepared.snapshot(_untimed(prepared))
                     compare = case.compare_reference
             seconds, checks, reason = _sample(prepared, repeats, reference, compare)
-            if not verify_timed:
+            if phase == "both" and not verify_timed:
                 # Preserve separate numerical observations in the default mode.
                 observation = prepared.snapshot(_untimed(prepared))
             peak_bytes = None
@@ -356,9 +384,11 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
         raise
     resources.__exit__(None, None, None)
 
-    if separate is not None:
+    if separate is not None or phase == "accuracy":
         return result
-    if name == case.reference:
+    if phase == "performance":
+        status = "measured" if reason is None else "mismatch"
+    elif name == case.reference:
         status = "reference" if reason is None else "mismatch"
         if not verify_timed:
             reference = observation
@@ -383,7 +413,7 @@ def _report_conditions(values: Mapping[str, Any], verify_timed: bool) -> dict[st
     return conditions
 
 
-def _candidate_names(reference: str, candidates: Iterable[str]) -> tuple[str, ...]:
+def _candidate_names(reference: str | None, candidates: Iterable[str]) -> tuple[str, ...]:
     if isinstance(candidates, (str, bytes)):
         raise TypeError("candidates must be an iterable of names")
     names = tuple(candidates)
@@ -394,9 +424,25 @@ def _candidate_names(reference: str, candidates: Iterable[str]) -> tuple[str, ..
     return tuple(name for name in names if name != reference)
 
 
+def _combine(accuracy, measured):
+    """Merge disjoint passes. A timing failure or numerical mismatch always survives."""
+    if measured.status != "measured":
+        if accuracy.status == "mismatch":
+            return replace(accuracy, seconds=measured.seconds, reason=accuracy.reason or measured.reason)
+        return replace(measured, checks=measured.checks or accuracy.checks)
+    return replace(accuracy, seconds=measured.seconds, peak_bytes=measured.peak_bytes,
+                   metadata={**accuracy.metadata, **measured.metadata})
+
+
 def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int = 2,
-                  repeats: int = 5, verify_timed: bool = False) -> BenchmarkReport:
+                  repeats: int = 5, verify_timed: bool = False, mode: str | None = None) -> BenchmarkReport:
     """Measure reference and candidates independently and retain failed comparisons.
+
+    Explicit mode="both" checks all implementations before a fresh timing pass.
+    Accuracy alone has no warmup, clocks or repeated measurements. Performance
+    alone measures exactly the requested names, without a numerical reference.
+    Omitting mode in the Python API retains the original
+    single-pass lifecycle for callers that depend on the preparation order.
 
     Only owner-declared exclusions during preparation become skip records.
     Invalid timed samples disqualify that implementation, including a reference.
@@ -414,40 +460,61 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
     """
     for label in ("name", "reference", "variable", "timing_scope"):
         _text(getattr(case, label), label)
+    legacy = mode is None
+    mode = "both" if mode is None else mode
     _validate_trials(warmup, repeats, verify_timed)
-    if verify_timed or case.prepare_reference is not None:
+    if mode not in ("accuracy", "performance", "both") or verify_timed and mode != "both":
+        raise ValueError("Expected accuracy, performance or both. Timed verification requires both")
+    if verify_timed or (mode != "performance" and case.prepare_reference is not None):
         if not callable(case.compare_reference) or not callable(case.compare):
             raise ValueError("Reference verification requires both compare_reference and compare")
-    names = _candidate_names(case.reference, candidates)
-    timed = (case.reference, *names) if case.prepare_reference is None else names
-    baseline = case.performance_baseline
-    if baseline is None and case.prepare_reference is None:
+    names = _candidate_names(None if mode == "performance" else case.reference, candidates)
+    if mode == "performance" and (not names or case.prepare_reference and case.reference in names):
+        raise ValueError("Performance requires a timed implementation")
+    timed = (case.reference, *names) if mode != "performance" and case.prepare_reference is None else names
+    baseline = None if mode == "accuracy" else case.performance_baseline
+    if mode == "both" and baseline is None and case.prepare_reference is None:
         baseline = case.reference
     if baseline is not None:
         _text(baseline, "performance_baseline")
     conditions = _report_conditions(case.conditions, verify_timed)
     if case.participants is not None:
         try:
-            conditions.update(case.participants.agree(case, names, warmup, repeats, verify_timed))
+            schedule = replace(case, conditions={**case.conditions, "benchmark_mode": mode, "legacy": legacy})
+            conditions.update(case.participants.agree(schedule, names, warmup, repeats, verify_timed))
         except (BenchmarkNotApplicable, BenchmarkUnavailable) as exc:
             return BenchmarkReport.excluded(exc, case=case.name, reference=case.reference, variable=case.variable,
                                             candidates=names, conditions=conditions, warmup=warmup, repeats=repeats,
-                                            verify_timed=verify_timed, performance_baseline=baseline)
+                                            verify_timed=verify_timed, performance_baseline=baseline, mode=mode)
     # Agree on selection first so one rank cannot reject a missing baseline while peers enter preparation.
+    if mode == "performance" and baseline not in timed:
+        baseline = None
     if baseline is not None and baseline not in timed:
         raise ValueError(f"performance_baseline must name a timed implementation, got {baseline!r}")
-    results = []
+    if mode == "accuracy":
+        warmup = repeats = 0
+    results = {}
     reference = None
-    for name in (case.reference, *names):
-        if results and results[0].status != "reference":
-            results.append(_not_run(name, results[0]))
-            continue
-        result, reference = _measure_candidate(case, name, warmup, repeats, reference, verify_timed=verify_timed)
-        if case.participants is not None:
-            result = case.participants.summarize(result)
-        results.append(result)
+    phases = ("both",) if legacy else ("accuracy", "performance") if mode == "both" else (mode,)
+    for phase in phases:
+        for name in timed if phase == "performance" else (case.reference, *names):
+            previous = results.get(name)
+            if phase == "performance" and previous is not None:
+                if previous.status not in ("passed", "reference", "mismatch"):
+                    continue
+                if results[case.reference].status != "reference":
+                    results[name] = _not_run(name, results[case.reference])
+                    continue
+            elif results and phase != "performance" and results[case.reference].status != "reference":
+                results[name] = _not_run(name, results[case.reference])
+                continue
+            result, reference = _measure_candidate(case, name, warmup, repeats, reference,
+                                                   verify_timed=verify_timed, phase=phase)
+            if case.participants is not None:
+                result = case.participants.summarize(result)
+            results[name] = _combine(previous, result) if previous is not None else result
     return BenchmarkReport(case.name, case.reference, case.variable, conditions, case.timing_scope,
-                           warmup, repeats, tuple(results), baseline)
+                           warmup, repeats, tuple(results.values()), baseline, mode)
 
 
 __all__ = ["AccuracyCheck", "BenchmarkCase", "BenchmarkNotApplicable", "BenchmarkReport",

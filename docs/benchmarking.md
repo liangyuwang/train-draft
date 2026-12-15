@@ -14,6 +14,28 @@ keep their original implementation, including when used as a reference.
 Keep timing, validation, profiling and resource probes in the benchmark
 execution path. See the [development contract](development/optimization.md#benchmark-comparison-rules).
 
+## Execution modes
+
+The CLI defaults to `both`. It checks the reference and candidates before
+opening fresh timing contexts. Manifest runs also check each timed output
+after completion by default. Use `--no-verify-timed` to keep only the
+preflight and structural sample checks. Interactive cases can opt in with
+`--verify-timed`. For the RMSNorm command use `--bench-mode` because
+`--mode` already selects a model stage.
+
+```sh
+python scripts/benchmark.py run --builtin --name causal_attention_training --mode accuracy
+python scripts/benchmark.py run --builtin --name causal_attention_training --mode performance --implementation sdpa
+```
+
+Accuracy runs one observation per implementation without clocks or warmups.
+Performance skips the numerical oracle and reports `measured` with
+`accuracy_requested=false`. A successful exit indicates completed measurement
+only. Repeat `--implementation` for any subset of a named experiment, including
+its ordinary reference implementation. With no selection, named comparisons
+measure the declared candidates and any requested speed baseline. Sweeps
+measure both configurations. Failed checks disqualify timings from ranking.
+
 ## Numerical references and performance baselines
 
 **A reference defines the expected mathematical result. It has no speed
