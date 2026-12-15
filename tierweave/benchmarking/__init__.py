@@ -22,6 +22,8 @@ from .runner import (
 from .schema import BenchmarkDefinition, parse_manifest
 from .report import format_report
 from .registry import BenchmarkPoint, BenchmarkRegistry
+from .discovery import ModuleBenchmark, get_benchmark, list_benchmarks, register_benchmarks
+from .projection import project_parameters, project_reference
 from .suite import BenchmarkSuiteReport, run_manifest
 from .simulation import (
     SimulatedSpan,
@@ -35,6 +37,12 @@ __all__ = [
     "BenchmarkDefinition",
     "BenchmarkPoint",
     "BenchmarkRegistry",
+    "ModuleBenchmark",
+    "get_benchmark",
+    "list_benchmarks",
+    "register_benchmarks",
+    "project_parameters",
+    "project_reference",
     "BenchmarkSuiteReport",
     "run_manifest",
     "parse_manifest",

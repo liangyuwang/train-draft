@@ -20,7 +20,7 @@ from typing import Any
 
 from tierweave.core.module_effects import declare_composed_forward_rng
 from tierweave.modeling.gpt import ComponentFactory, GPTComponents, GPTConfig, build_gpt
-from tierweave.modeling.gpt.components import gelu_mlp
+from tierweave.modeling.gpt.components.ffn import build_local_moe
 
 
 @dataclass(frozen=True)
@@ -86,42 +86,6 @@ def decoder_pipeline_layout(topology, num_layers, virtual_chunks=1):
         chunks.append(tuple(names))
     rows = tuple(tuple(chunks[topology.stage_of(rank)::topology.pp_degree]) for rank in range(topology.world_size))
     return PipelineLayout(topology, virtual_chunks, rows)
-
-
-def build_local_moe(config: GPTConfig, *, num_experts: int, top_k: int,
-                    expert_factory: ComponentFactory = gelu_mlp) -> Any:
-    """Build local selected-softmax routing with a fresh dense module per expert."""
-    if not isinstance(config, GPTConfig) or not callable(expert_factory):
-        raise TypeError("Expected a GPTConfig and an expert factory")
-    if type(num_experts) is not int or num_experts < 1:
-        raise ValueError("num_experts must be a positive integer")
-    if type(top_k) is not int or not 1 <= top_k <= num_experts:
-        raise ValueError("top_k must be between one and num_experts")
-
-    import torch
-    from torch import nn
-
-    class LocalExperts(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
-            self.experts = nn.ModuleDict({str(i): expert_factory(config) for i in range(num_experts)})
-            if len({id(expert) for expert in self.experts.values()}) != num_experts:
-                raise ValueError("Each expert factory call must return a fresh module")
-
-        def forward(self, hidden):
-            rows = hidden.reshape(-1, config.hidden_size)
-            scores, indices = self.router(rows).float().topk(top_k, dim=-1)
-            gates = scores.softmax(dim=-1).to(hidden.dtype)
-            result = torch.zeros_like(rows)
-            for index, expert in self.experts.items():
-                tokens, slots = torch.where(indices == int(index))
-                values = expert(rows.index_select(0, tokens))
-                result = result.index_add(0, tokens, values * gates[tokens, slots, None])
-            return result.reshape_as(hidden)
-
-    module = LocalExperts()
-    return declare_composed_forward_rng(module, module.experts.values())
 
 
 def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "sdpa",
@@ -209,4 +173,4 @@ def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "s
     return model
 
 
-__all__ = ("NanoGPTConfig", "build_local_moe", "build_model", "decoder_pipeline_layout")
+__all__ = ("NanoGPTConfig", "build_model", "decoder_pipeline_layout")

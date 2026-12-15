@@ -2,6 +2,7 @@
 
 Symbol index:
     ComponentInfo        Immutable capabilities and valid precision combinations.
+    ComponentBenchmark   Comparison boundary shared by an operation's implementations.
     register_component   Register a factory and its capability record.
     get_component_info   Inspect one name, factory or bound partial.
     list_components      Filter declarations by kind and execution mode.
@@ -16,8 +17,9 @@ imports a kernel library, calls its factory, or changes the callable.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial, wraps
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, TypeVar, cast
 
 from ..config import ComponentFactory, GPTComponents
@@ -57,6 +59,74 @@ def _mode(mode: str) -> None:
 
 
 @dataclass(frozen=True)
+class ComponentBenchmark:
+    """Shared comparison defaults and a trusted input factory for one operation.
+
+    Only explicit case construction calls inputs. Registration and capability
+    queries keep the factory dormant and expose only data through to_dict().
+    """
+
+    shape_fields = ("batch_size", "sequence_length", "hidden_size")
+
+    name: str
+    workload: str
+    reference: str
+    modes: tuple[str, ...]
+    defaults: Mapping[str, str | int | bool]
+    inputs: Callable[..., Mapping[str, Any]] = field(repr=False)
+    reference_kind: str = "registered"
+    local_candidates: tuple[str, ...] = ()
+    reference_modes: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        _text(self.name, "Benchmark name")
+        _text(self.workload, "Benchmark workload")
+        _text(self.reference, "Benchmark reference")
+        if self.reference_kind not in ("registered", "functional"):
+            raise ValueError("Benchmark reference_kind must be registered or functional")
+        local = _strings(self.local_candidates, "Local benchmark candidates")
+        if self.reference in local:
+            raise ValueError("Local benchmark candidates cannot include the reference")
+        object.__setattr__(self, "local_candidates", local)
+        object.__setattr__(self, "modes", _strings(self.modes, "Benchmark modes"))
+        if not self.modes:
+            raise ValueError("Benchmark modes must not be empty")
+        modes = self.modes if self.reference_modes is None else _strings(self.reference_modes, "Reference modes")
+        if not set(self.modes).issubset(modes):
+            raise ValueError("Reference modes must include every measured mode")
+        object.__setattr__(self, "reference_modes", modes)
+        for mode in modes:
+            _mode(mode)
+        if not callable(self.inputs):
+            raise TypeError("Benchmark inputs must be a callable")
+        if not isinstance(self.defaults, Mapping):
+            raise TypeError("Benchmark defaults must be a mapping")
+        defaults = dict(self.defaults)
+        for key, value in defaults.items():
+            _text(key, "Benchmark parameter")
+            if type(value) not in (str, int, bool):
+                raise TypeError(f"Expected a string, integer or boolean for {key}")
+        if "mode" in defaults and defaults["mode"] not in self.modes:
+            raise ValueError("Default mode must be one of the declared benchmark modes")
+        object.__setattr__(self, "defaults", MappingProxyType(defaults))
+
+    def __reduce__(self):
+        # Rebuild the immutable mapping when copying or exchanging a component.
+        return type(self), (self.name, self.workload, self.reference, self.modes, dict(self.defaults), self.inputs,
+                            self.reference_kind, self.local_candidates, self.reference_modes)
+
+    @property
+    def parameters(self) -> tuple[str, ...]:
+        return tuple(self.defaults)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "workload": self.workload, "reference": self.reference,
+                "reference_kind": self.reference_kind, "local_candidates": list(self.local_candidates),
+                "reference_modes": list(self.reference_modes),
+                "modes": list(self.modes), "parameters": list(self.parameters), "defaults": dict(self.defaults)}
+
+
+@dataclass(frozen=True)
 class ComponentInfo:
     """Declared capabilities, separately from local availability or validation.
 
@@ -72,7 +142,8 @@ class ComponentInfo:
     Concrete modules declare complete layouts, including ordinary direct
     parameters; explicitly customized variants may declare an unknown layout.
     An optional operation identifies the mathematical family for comparison
-    under matching configuration, state and operands.
+    under matching configuration, state and operands. Its optional benchmark
+    describes the family's comparison, not this backend's eligibility.
     Use to_dict(), not dataclasses.asdict(), for the immutable nested maps.
     """
 
@@ -89,6 +160,7 @@ class ComponentInfo:
     parameter_layout_recipe: str | None = None
     parameter_layout_kind: str = "unknown"
     operation: str | None = None
+    benchmark: ComponentBenchmark | None = None
 
     def __post_init__(self) -> None:
         _kind(self.kind)
@@ -105,6 +177,11 @@ class ComponentInfo:
             _text(self.parameter_schema, "Parameter schema")
         if self.operation is not None:
             _text(self.operation, "Mathematical operation")
+        if self.benchmark is not None:
+            if not isinstance(self.benchmark, ComponentBenchmark):
+                raise TypeError("Expected a ComponentBenchmark declaration")
+            if self.operation is None:
+                raise ValueError("A component benchmark requires a mathematical operation")
         if self.parameter_layout_recipe is not None:
             _text(self.parameter_layout_recipe, "Parameter layout recipe")
         if self.parameter_layout_kind not in ("direct", "packed", "unknown"):
@@ -165,6 +242,7 @@ class ComponentInfo:
                 "dependencies": list(self.dependencies), "devices": list(self.devices),
                 "dtypes": list(self.dtypes), "constraints": list(self.constraints),
                 "parameter_schema": self.parameter_schema, "operation": self.operation,
+                "benchmark": self.benchmark.to_dict() if self.benchmark is not None else None,
                 "parameter_layout_kind": self.parameter_layout_kind,
                 "parameter_layout_recipe": self.parameter_layout_recipe,
                 "contracts": None if self.contracts is None else [item.to_dict() for item in self.contracts]}
@@ -181,6 +259,7 @@ def register_component(
     parameter_layout_recipe: str | None = None,
     parameter_layout_kind: str = "unknown",
     operation: str | None = None,
+    benchmark: ComponentBenchmark | None = None,
 ) -> Callable[[ComponentFactory], ComponentFactory]:
     """Register a fresh-module factory and its explicit capabilities.
 
@@ -188,16 +267,30 @@ def register_component(
     with unknown parameter layout. Builtin factories explicitly declare direct
     or packed layout recipes. A factory may be selected by name or bound with partial;
     binding a group does not create it or declare a different protocol.
+    A benchmark declaration applies to every implementation of the operation,
+    including those registered before the reference.
     """
     info = ComponentInfo(kind, name, modes, backend, dependencies, devices, dtypes, constraints,
-                         parameter_schema, contracts, parameter_layout_recipe, parameter_layout_kind, operation)
+                         parameter_schema, contracts, parameter_layout_recipe, parameter_layout_kind, operation,
+                         benchmark)
 
     def register(factory: ComponentFactory) -> ComponentFactory:
         if not callable(factory):
             raise TypeError("Component factory must be callable")
         if name in _REGISTRY[kind]:
             raise ValueError(f"Duplicate GPT component: {kind}/{name}")
-        _REGISTRY[kind][name] = (factory, info)
+        registered = info
+        if operation is not None:
+            family = [(fn, item) for fn, item in _REGISTRY[kind].values() if item.operation == operation]
+            shared = family[0][1].benchmark if family else None
+            if shared is not None:
+                if benchmark is not None and benchmark != shared:
+                    raise ValueError(f"Conflicting benchmark for {kind}/{operation}")
+                registered = replace(info, benchmark=shared)
+            elif benchmark is not None:
+                for fn, item in family:
+                    _REGISTRY[kind][item.name] = (fn, replace(item, benchmark=benchmark))
+        _REGISTRY[kind][name] = (factory, registered)
         return factory
 
     return register

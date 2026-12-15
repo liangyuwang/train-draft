@@ -1,4 +1,5 @@
 """Readable benchmark summaries without a tensor runtime or live measurements."""
+from dataclasses import replace
 import unittest
 
 from tierweave.benchmarking import AccuracyCheck, BenchmarkReport, BenchmarkResult, format_report
@@ -9,6 +10,23 @@ def report_with(*results):
 
 
 class BenchmarkReportTests(unittest.TestCase):
+    def test_timed_reference_can_be_ranked_against_another_implementation(self):
+        report = replace(report_with(
+            BenchmarkResult("baseline", "reference", (.002,)),
+            BenchmarkResult("other", "passed", (.001,)),
+            BenchmarkResult("fast", "passed", (.0005,)),
+        ), performance_baseline="other")
+        data = report.to_dict()
+        self.assertEqual(data["performance_baseline"], "other")
+        self.assertIn("Performance baseline  other", format_report(report))
+        self.assertEqual([row["median_speedup"] for row in data["results"]], [.5, None, 2.])
+
+    def test_untimed_reference_never_supplies_a_speedup(self):
+        report = report_with(BenchmarkResult("baseline", "reference"), BenchmarkResult("other", "passed", (.002,)))
+        self.assertIsNone(report.to_dict()["performance_baseline"])
+        self.assertTrue(all(row["median_speedup"] is None for row in report.to_dict()["results"]))
+        self.assertIn("Performance baseline  -", format_report(report))
+
     def test_summary_uses_completed_times_and_preserves_scoped_zero_peaks(self):
         report = report_with(
             BenchmarkResult("baseline", "reference", (.010, .001, .005)),

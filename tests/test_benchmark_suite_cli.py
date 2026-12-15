@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +34,59 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         for label in labels:
             self.assertIn(f"{DEFAULTS}  {label}", listing)
 
+    def test_builtin_defaults_list_and_run_without_examples_or_a_manifest_file(self):
+        from tierweave.benchmarking import list_benchmarks
+        from tierweave.modeling import gpt
+
+        unavailable = {"torch": None, "examples": None, "examples.benchmarking.catalog": None}
+        with patch.dict("sys.modules", unavailable), patch.object(Path, "read_text", side_effect=AssertionError):
+            rows = json.loads(self.invoke("list", "--builtin", "--format", "json"))
+            text = self.invoke("list", "--builtin")
+            failed = json.loads(self.invoke("run", "--builtin", expected=1))
+        builtins = {bench.workload: bench for bench in list_benchmarks(gpt)}
+        self.assertEqual([r["label"] for r in rows], [r["label"] for r in failed["reports"]])
+        self.assertTrue(all(r["results"][0]["status"] == "unavailable" for r in failed["reports"]))
+        self.assertEqual({r["workload"] for r in rows}, set(builtins))
+        self.assertTrue({"norm.rms", "attention.causal.training", "embedding.learned", "head.linear",
+                         "ffn.dense.gelu", "ffn.dense.swiglu", "ffn.moe.gelu", "ffn.moe.swiglu",
+                         "attention.gated_delta"} <= set(builtins))
+        for row in rows:
+            bench = builtins[row["workload"]]
+            self.assertEqual(row["manifest"], "builtin")
+            self.assertEqual(row["name"], bench.default_experiment()["name"])
+            self.assertEqual((row["operation"], row["reference"]), (bench.operation, bench.reference))
+            self.assertTrue(row["candidates"])
+            self.assertNotIn(bench.reference, row["candidates"])
+            self.assertIn(f"{row['workload']}  {row['reference']} -> {', '.join(row['candidates'])}", text)
+
+    def test_builtin_filter_uses_workload_ids_and_respects_custom_candidates(self):
+        data = json.loads((ROOT / DEFAULTS).read_text(encoding="utf-8"))
+        rms = next(spec for spec in data["benchmarks"] if spec["workload"] == "norm.rms")
+        data["benchmarks"] = [{**rms, "name": "custom", "candidates": ["torch_rms_norm"]}]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "custom.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            row, = json.loads(self.invoke("list", str(path), "--builtin", "--format", "json"))
+            self.assertEqual((row["name"], row["candidates"]), ("custom", ["torch_rms_norm"]))
+            data["benchmarks"].append({"name": "other", "workload": "unknown", "parameters": {},
+                                       "baseline": "base", "candidates": ["new"]})
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(self.invoke("list", str(path), "--builtin", expected=1), "")
+        self.assertEqual(self.invoke("run", "--builtin", "--name", "transformer_block_training", expected=1), "")
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_builtin_runs_only_selected_experiments_and_applies_named_overrides(self):
+        args = ("run", "--builtin", "--warmup", "0", "--repeats", "1")
+        body = json.loads(self.invoke(*args))
+        rows = json.loads(self.invoke("list", "--builtin", "--format", "json"))
+        self.assertEqual([r["label"] for r in body["reports"]], [r["label"] for r in rows])
+        self.assertTrue(all(r["conditions"]["verify_timed"] for r in body["reports"]))
+        overridden = json.loads(self.invoke(*args, "--name", "causal_attention_training",
+                                            "--override", '{"parameters":{"num_heads":2,"hidden_size":16}}'))
+        report, = overridden["reports"]
+        self.assertEqual(report["conditions"]["shape"], [2, 8, 16])
+        self.assertEqual(report["conditions"]["num_heads"], 2)
+
     def test_run_rejects_tolerance_and_policy_overrides_before_evaluation(self):
         with patch("tierweave.benchmarking.run_manifest") as evaluate:
             for key, value in (("--rtol", "1"), ("--atol", "1"), ("--policy", "unknown")):
@@ -40,6 +94,42 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
                     self.invoke("run", str(ROOT / DEFAULTS), key, value)
                 self.assertEqual(rejected.exception.code, 2)
             evaluate.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_accuracy_and_speed_baselines_can_be_chosen_independently(self):
+        for dtype, reference_dtype in (("float16", "float32"), ("float32", "float64"), ("float32", "float32")):
+            with self.subTest(dtype=dtype, reference_dtype=reference_dtype):
+                settings = {"dtype": dtype, "reference_dtype": reference_dtype, "performance_baseline": "sdpa",
+                            "batch_size": 1, "sequence_length": 3, "hidden_size": 8, "num_heads": 2}
+                override = json.dumps({"parameters": settings, "candidates": ["sdpa"]})
+                data = json.loads(self.invoke("run", "--builtin", "--name", "causal_attention_training",
+                                              "--override", override, "--warmup", "0", "--repeats", "1"))
+                report, = data["reports"]
+                self.assertTrue(data["passed"])
+                self.assertEqual(report["performance_baseline"], "sdpa")
+                results = {r["candidate"]: r for r in report["results"]}
+                self.assertIsNone(results["sdpa"]["median_speedup"])
+                self.assertAlmostEqual(results["eager"]["median_speedup"],
+                                       results["sdpa"]["median_seconds"] / results["eager"]["median_seconds"])
+                if dtype != reference_dtype:
+                    anchor = results["eager." + reference_dtype]
+                    self.assertEqual((anchor["status"], anchor["seconds"]), ("reference", []))
+                    self.assertIsNone(anchor["median_speedup"])
+                    self.assertEqual(results["eager"]["status"], "passed")
+                self.assertEqual(results["sdpa"]["metadata"]["dtype"], dtype)
+                self.assertEqual(results["sdpa"]["checks"][0]["metrics"]["reference_dtype"],
+                                 "torch." + reference_dtype)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_timed_reference_alone_cannot_pass_a_manifest_with_only_excluded_candidates(self):
+        override = {"parameters": {"dtype": "float16", "performance_baseline": "liger_rms_norm"},
+                    "candidates": ["liger_rms_norm"]}
+        data = json.loads(self.invoke("run", "--builtin", "--name", "rms_norm_training", "--warmup", "0",
+                                      "--repeats", "1", "--override", json.dumps(override), expected=1))
+        report, = data["reports"]
+        self.assertFalse(data["passed"])
+        self.assertEqual([r["status"] for r in report["results"]], ["reference", "passed", "not_applicable"])
+        self.assertTrue(all(r["median_speedup"] is None for r in report["results"]))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_real_cpu_sweep_runs_both_gpt_prefetch_depths_against_one(self):

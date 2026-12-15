@@ -6,6 +6,82 @@ Use the [benchmark API](../tierweave/benchmarking/README.md),
 [comparison rules](development/optimization.md#benchmark-comparison-rules) and
 [validation record](validation.md) for execution, methodology and recorded environments.
 
+## Numerical references and performance baselines
+
+**A reference defines the expected mathematical result. It has no speed
+target.** Cover each supported logical configuration of the operation,
+including the layouts used by parallel callers. A straightforward reference
+may use more memory, reconstruct complete tensors or replay a full prefix.
+It need not implement a candidate's low-precision kernel, communication
+schedule, cache layout or packing scheme. Document any limits on the
+reference's arithmetic and supported state.
+
+| Question | What to hold fixed | What to compare |
+| --- | --- | --- |
+| Is the result correct? | Logical inputs, parameters, token order, initial state, randomness and upstream gradients | Each implementation's outputs and named gradients against the same reference in logical coordinates |
+| Which implementation is faster? | Workload, precision, shape, device, parallel configuration, initial state and completion boundary | Completed timings of eligible implementations against a selected `performance_baseline` |
+
+The reference implementation can enter the timing comparison under exactly
+the same conditions as the other implementations. It can also be the
+performance baseline. Any other eligible implementation can fill that role.
+One measured implementation still provides useful timing and accuracy evidence.
+A speedup requires two valid timings.
+
+For example, check BF16 eager attention, SDPA and applicable FlashAttention
+kernels against FP32 eager attention. Time the BF16 calls together and choose
+SDPA as the performance baseline. The FP32 observation has no timing in
+this comparison. Run an FP32 timing comparison to measure FP32 eager itself.
+
+```sh
+python scripts/benchmark.py run --builtin --name causal_attention_training \
+  --override '{"parameters":{"dtype":"bfloat16","reference_dtype":"float32","performance_baseline":"sdpa"}}' \
+  --format text
+```
+
+The example can report a gradient mismatch and return exit code 1.
+See the [CPU findings](validation.md#logical-references-and-mixed-precision)
+for the observed BF16 differences and how to interpret the timing rows.
+
+For the [built-in module comparisons](../tierweave/benchmarking/README.md#compare-registered-modules),
+`dtype` selects the measured precision. FP16 and BF16 default to an FP32
+reference. FP32 and FP64 use their own precision by default. Choose FP64
+explicitly where supported or set `reference_dtype` equal to `dtype` for
+a same-precision comparison. Declared internal arithmetic still applies.
+For example, eager QK scores, RMSNorm reduction and MoE router softmax use
+FP32 even at an FP64 module boundary.
+
+The runner generates the measured operands once and promotes those exact
+values for a higher-precision reference. This isolates arithmetic differences
+after input rounding. It checks the reference against an independent CPU
+equation and compares candidates without rounding the reference result back
+to the measured dtype. Reports preserve both dtypes, error counts and raw
+timings. A mismatch disqualifies that row from ranking. A failed numerical
+reference blocks comparisons. A failed speed baseline leaves other valid
+measurements available without speed ratios.
+
+### Checking parallel and cached components
+
+Use [`reference_outputs`](../tierweave/benchmarking/discovery.py) with the
+complete logical input and named weights. Pass the complete output gradient
+for training. The operation owner supplies the equation and parameter
+schema. The caller supplies the parallel layout, process groups and any
+replica reductions. The [projection helpers](../tierweave/benchmarking/projection.py)
+select local coordinates without launching collectives.
+
+- [Causal attention](../tierweave/modeling/gpt/components/attention/README.md#check-a-parallel-implementation-against-eager)
+  applies one global causal mask before dividing tokens for CP and SP or
+  selecting TP parameter shards. A decode check can replay all preceding
+  tokens and return just the last query's result.
+- [Dense FFN and MoE](../tierweave/modeling/gpt/components/ffn/README.md#check-a-parallel-ffn-against-the-full-reference)
+  use declared TP row and column ranges or globally numbered experts.
+  Compare the replicated router gradient after reduction.
+- For [learned embeddings](../tierweave/modeling/gpt/components/embedding/README.md#compare-learned-embeddings),
+  preserve absolute positions across sequence partitions and check both tables.
+
+Keep reconstruction, reference evaluation and projection outside candidate
+timing. A correct projected result alone provides no distributed timing or
+cache-lifecycle evidence. The surrounding workload owns those measurements.
+
 ## Reading the evidence
 
 - **Case** means a reusable `BenchmarkCase` run by `run_benchmark`, with reference checks and repeated completed wall times.
@@ -32,12 +108,12 @@ return a failing exit status when the requested device or runtime is unavailable
 
 | Surface and entry | Controls and actual effect declarations | Correctness and alignment | Time evidence | Resource evidence | Remaining gap |
 | --- | --- | --- | --- | --- | --- |
-| RMSNorm through [`rms_norm_case`](../examples/benchmarking/workloads/rms_norm.py) | Registry operation, mode, shape, dtype, epsilon. Numerical equivalence requires the same operation/weights. | [Test](../tests/test_rms_norm_benchmark.py). Output, input and scale gradients. Gradient-only mismatch and exclusion checks. | **Case** measuring completed local forward or forward/backward. CPU [Record](validation.md#framework-benchmarking-2026-12-13). | Logical tensor payloads recorded. Allocator peak unmeasured. | Native Liger/CUDA timings and memory across supported shapes/dtypes. |
-| Attention training through [`attention_training_case`](../examples/benchmarking/workloads/attention.py) | Registry operation. Heads, bias, dtype. Fixed causal full sequences, zero dropout, canonical QKV/projection layout. | [Test](../tests/test_attention_benchmark.py). Same inputs, weights and cotangents. Output and every gradient. | **Case** measuring eager versus admitted implementations. CPU [Record](validation.md#local-attention-training-benchmark). | Logical tensor payloads recorded. Allocator peak unmeasured. | Cached/packed/distributed workloads and native GPU candidates need their own applicable evidence. |
-| [Learned embedding](../examples/benchmarking/workloads/embedding.py) and [LM head](../examples/benchmarking/workloads/lm_head.py) | Vocabulary size, mode, shape and dtype. Embeddings also select index dtype. | [Embedding](../tests/test_embedding_benchmark.py) and [head](../tests/test_lm_head_benchmark.py) tests cover repeated indices, table gradients and full-width logits. | Two [local cases](#compare-embedding-dense-ffn-and-lm-head) against functional PyTorch. | Operand and result bytes. | Tied weight updates, prepared projections and allocator peaks. |
-| [Dense FFN](../examples/benchmarking/workloads/dense_ffn.py) | Fixed activation, gating, width and bias within each comparison. | [Test](../tests/test_dense_ffn_benchmark.py) checks every enabled projection and rejects incorrect gate gradients. | Separate GELU and SwiGLU cases. | Operand and result bytes. | Native Liger, sharded and quantized comparisons. |
-| [Local MoE](../examples/benchmarking/workloads/moe.py) | Fixed expert count, top-k, activation, bias and routing rule. | [Test](../tests/test_moe_benchmark.py) checks outputs, input, router and all expert gradients including unused experts. | [GELU and SwiGLU cases](#compare-local-moe-and-gated-deltanet) include routing and standalone packing. | Logical tensor bytes. | Native ScatterMoE and SonicMoE timing, distributed routing, quantized experts and allocator peaks. |
-| [Gated DeltaNet](../examples/benchmarking/workloads/gated_delta.py) | Full sequence, fixed head geometry and zero initial state. | [Test](../tests/test_gated_delta_benchmark.py) checks outputs and gradients against an independent recurrence. | [Local training or prefill](#compare-local-moe-and-gated-deltanet). | Logical tensor bytes. | Native FLA, cached state and allocator peaks. |
+| RMSNorm through [`norm.rms`](../tierweave/modeling/gpt/components/norm/rms.py) | Registry operation, mode, shape, dtype, epsilon. Numerical equivalence requires the same operation/weights. | [Test](../tests/test_rms_norm_benchmark.py). Output, input and scale gradients. Gradient-only mismatch and exclusion checks. | **Case** measuring completed local forward or forward/backward. CPU [Record](validation.md#framework-benchmarking-2026-12-13). | Logical tensor payloads recorded. Allocator peak unmeasured. | Native Liger/CUDA timings and memory across supported shapes/dtypes. |
+| Attention training through [`attention.causal.training`](../tierweave/modeling/gpt/components/attention/softmax.py) | Registry operation. Heads, bias, dtype. Fixed causal full sequences, zero dropout, canonical QKV/projection layout. | [Test](../tests/test_attention_benchmark.py). Same inputs, weights and cotangents. Output and every gradient. | **Case** measuring eager versus admitted implementations. CPU [Record](validation.md#local-attention-training-benchmark). | Logical tensor payloads recorded. Allocator peak unmeasured. | Cached/packed/distributed workloads and native GPU candidates need their own applicable evidence. |
+| [Learned embedding](../tierweave/modeling/gpt/components/embedding/learned.py) and [LM head](../tierweave/modeling/gpt/components/head/linear.py) | Vocabulary size, mode, shape and dtype. Embeddings also select index dtype. | [Embedding](../tests/test_embedding_benchmark.py) and [head](../tests/test_lm_head_benchmark.py) tests cover repeated indices, table gradients and full-width logits. | Two [local cases](#compare-embedding-dense-ffn-and-lm-head) against functional PyTorch. | Operand and result bytes. | Tied weight updates, prepared projections and allocator peaks. |
+| [Dense FFN](../tierweave/modeling/gpt/components/ffn/dense.py) | Fixed activation, gating, width and bias within each comparison. | [Test](../tests/test_dense_ffn_benchmark.py) checks every enabled projection and rejects incorrect gate gradients. | Separate GELU and SwiGLU cases. | Operand and result bytes. | Native Liger, sharded and quantized comparisons. |
+| [Local MoE](../tierweave/modeling/gpt/components/ffn/moe.py) | Fixed expert count, top-k, activation, bias and routing rule. | [Test](../tests/test_moe_benchmark.py) checks outputs, input, router and all expert gradients including unused experts. | [GELU and SwiGLU cases](#compare-local-moe-and-gated-deltanet) include routing and standalone packing. | Logical tensor bytes. | Native ScatterMoE and SonicMoE timing, distributed routing, quantized experts and allocator peaks. |
+| [Gated DeltaNet](../tierweave/modeling/gpt/components/attention/gated_delta.py) | Full sequence, fixed head geometry and zero initial state. | [Test](../tests/test_gated_delta_benchmark.py) checks outputs and gradients against an independent recurrence. | [Local training or prefill](#compare-local-moe-and-gated-deltanet). | Logical tensor bytes. | Native FLA, cached state and allocator peaks. |
 | Packed computation parameters through [`ParameterLayoutContract`](parameter_layouts.md) | Physical packing/permutation preserves declared logical coordinates, not arbitrary shape equivalence. | [Test](../tests/test_component_parameter_layout.py). Output/gradient layouts. [distributed Test](../tests/test_parameter_layout_distributed.py). | No isolated packing-versus-direct Case. | Planned arenas/views are Estimates. | Completed packing, compute and transfer costs with logical gradient alignment. |
 | [Transformer block](../examples/benchmarking/workloads/transformer_block.py) | Change the local causal attention implementation while holding normalization and FFN fixed. | [Block test](../tests/test_transformer_block_benchmark.py) checks both residuals, output and all gradients. | [Complete block case](#compare-a-transformer-block) with a [CPU record](validation.md#local-component-and-block-comparisons). | Operand and result bytes. | Cached execution and distributed blocks. |
 | Block execution through [`FunctionalBlock`](../tierweave/training/adapters/functional.py) | `activation_policy`, compile options and [native recipes](native_graphs.md). | [Step tests](../tests/test_training_step_configuration.py) check backward readers, staging and updates. [Compile](../tests/test_block_compile.py) and [graph](../tests/test_training_cuda_graph.py) tests cover separate execution paths. | [Completed GPT step](#compare-completed-training-steps) varies retain/recompute. | Staging lease peaks. | Retained activations and allocator peaks, isolated replay costs and GPU measurements. |
@@ -99,10 +175,16 @@ Mathematical equivalence, tolerance-based tensor agreement, bitwise identity and
 
 ## Workload guides
 
-Run these examples from a source checkout with PyTorch available. The
-[example catalog](../examples/benchmarking/catalog.py) binds the workload
-names used by the [CLI](../scripts/benchmark.py). You can also construct
-each case directly and pass it to `run_benchmark`.
+The [runner](../tierweave/benchmarking/README.md#compare-registered-modules)
+discovers nine comparisons from [GPT component registrations](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison).
+Use `python scripts/benchmark.py list --builtin` to show each reference and
+its candidates. Run their declared defaults with
+`python scripts/benchmark.py run --builtin --format text`. Both commands
+work without a manifest file. From Python, pass the registry and a workload
+ID to `get_benchmark`, for example `get_benchmark(gpt, "ffn.moe.swiglu")`.
+See the [migration checks](validation.md#built-in-gpt-comparisons) for CPU
+results and BF16 gradient differences. The [example catalog](../examples/benchmarking/catalog.py)
+combines the same declarations with composed workloads for the [CLI](../scripts/benchmark.py).
 
 ### Compare attention in nanoGPT
 
@@ -281,15 +363,16 @@ training convergence.
 
 ### Compare RMSNorm implementations
 
-Run the [RMSNorm workload](../examples/benchmarking/workloads/rms_norm.py)
+Run the [RMSNorm workload](../tierweave/modeling/gpt/components/norm/rms.py)
 on identical inputs.
 
 ```python
-from examples.benchmarking.workloads.rms_norm import rms_norm_candidates, rms_norm_case
-from tierweave.benchmarking import run_benchmark
+from tierweave.benchmarking import get_benchmark, run_benchmark
+from tierweave.modeling import gpt
 
-case = rms_norm_case(shape=(2, 16, 128), eps=1e-5, dtype="float32", device="cpu", mode="training")
-report = run_benchmark(case, rms_norm_candidates(), warmup=2, repeats=5)
+norm = get_benchmark(gpt, "norm.rms")
+case = norm.case(shape=(2, 16, 128), eps=1e-5, dtype="float32", device="cpu", mode="training")
+report = run_benchmark(case, norm.candidates, warmup=2, repeats=5, verify_timed=True)
 for result in report.results:
     print(result.candidate, result.status, result.seconds, result.checks)
 ```
@@ -312,25 +395,29 @@ dependency versions. Peak allocator usage is unmeasured in this case.
 
 ### Compare attention training implementations
 
-The [attention workload](../examples/benchmarking/workloads/attention.py)
+The [attention workload](../tierweave/modeling/gpt/components/attention/softmax.py)
 compares full-sequence forward and backward calls.
 
 ```python
 import torch
-from examples.benchmarking.workloads.attention import attention_training_candidates, attention_training_case
-from tierweave.benchmarking import run_benchmark
+from tierweave.benchmarking import get_benchmark, run_benchmark
+from tierweave.modeling import gpt
 
 torch.set_num_threads(1)
-case = attention_training_case(shape=(2, 64, 128), num_heads=4, bias=True,
-                               dtype="float32", device="cpu", seed=2026)
-report = run_benchmark(case, attention_training_candidates(), warmup=10, repeats=40)
+attention = get_benchmark(gpt, "attention.causal.training")
+case = attention.case(shape=(2, 64, 128), num_heads=4, bias=True,
+                      dtype="float32", device="cpu", seed=2026)
+report = run_benchmark(case, attention.candidates, warmup=10, repeats=40, verify_timed=True)
 for result in report.to_dict()["results"]:
     print(result["candidate"], result["status"], result["median_seconds"], result["p95_seconds"])
     for check in result["checks"]:
         print(check["name"], check["passed"], check["metrics"]["max_abs_error"])
 ```
 
-Eager and SDPA both register `causal_softmax_attention.v1`. This case admits
+Eager, SDPA and the local FlashAttention 2 and 4 wrappers register
+`causal_softmax_attention.v1`. The FlashAttention wrappers require
+compatible NVIDIA hardware, FP16/BF16 and supported head widths.
+Their full-sequence calls are excluded from cached decode. This case admits
 implementations with the direct QKV and output projection layout and a matching
 local training precision contract. Each receives the same full sequence,
 projection parameters and upstream gradient. The causal mask, head count, bias selection
@@ -344,9 +431,10 @@ for a measured CPU comparison.
 
 ### Compare embedding, dense FFN and LM head
 
-The [example catalog](../examples/benchmarking/catalog.py) selects implementations
-by registered mathematical operation. Each experiment measures a `functional`
-PyTorch baseline and registered modules on the same target. The baseline includes
+The [embedding](../tierweave/modeling/gpt/components/embedding/learned.py),
+[dense FFN](../tierweave/modeling/gpt/components/ffn/dense.py) and
+[head](../tierweave/modeling/gpt/components/head/linear.py) declarations
+each measure a `functional` PyTorch baseline and registered modules on the same target. The baseline includes
 the functional calls and the candidate includes its module calls. Their ratio
 describes this complete local boundary, including Python dispatch.
 
@@ -374,7 +462,7 @@ These counts exclude temporary allocations and allocator overhead.
 
 ### Compare local MoE and Gated DeltaNet
 
-`moe_gelu` and `moe_swiglu` measure the same [routing rule](../examples/benchmarking/workloads/moe.py)
+`moe_gelu` and `moe_swiglu` measure the same [routing rule](../tierweave/modeling/gpt/components/ffn/moe.py)
 with different expert families. Set `num_experts` to a positive integer and
 choose `top_k` from 1 through that count. Each token takes the top-k logits
 and applies softmax only to that selection. There is no auxiliary loss or
@@ -382,14 +470,15 @@ token dropping. A single selected expert gives zero router gradient.
 
 The measured `all_experts` baseline computes every expert and gathers the
 selected outputs. Its intermediate storage scales with tokens times experts
-times hidden width. The `routed` candidate uses [nanoGPT's local MoE](../examples/model/nanogpt/README.md#architecture)
-to dispatch selected rows to the registered dense modules. The independent CPU formula uses a dense gate
+times hidden width. The `routed` candidate uses [the local MoE factory](../tierweave/modeling/gpt/components/ffn/moe.py)
+shared with [nanoGPT](../examples/model/nanogpt/README.md#architecture) to
+dispatch selected rows to registered dense modules. The independent CPU formula uses a dense gate
 matrix. Training checks every named gradient, including zeros for unused
 experts. Registry candidates include ScatterMoE for GELU and SonicMoE for
 SwiGLU. Their standalone calls include packing of the same logical expert
 parameters. This comparison uses no process group or expert-parallel traffic.
 
-`gated_delta_training` starts [Gated DeltaNet](../examples/benchmarking/workloads/gated_delta.py)
+`gated_delta_training` starts [Gated DeltaNet](../tierweave/modeling/gpt/components/attention/gated_delta.py)
 from zero state on every call. Choose a positive `num_heads` dividing
 `hidden_size`. The comparison includes Q/K normalization, decay, the gated
 delta update, per-head RMS normalization and output projection. The CPU

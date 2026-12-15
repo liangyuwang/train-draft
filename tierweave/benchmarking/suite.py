@@ -23,8 +23,12 @@ class BenchmarkSuiteReport:
     @property
     def passed(self) -> bool:
         def passed(report):
+            requested = report.conditions.get("comparison", {}).get("candidates")
+            # A timed copy of the numerical reference must not hide the
+            # exclusion of every requested alternative.
             return (report.results[0].status == "reference"
-                    and any(item.status == "passed" for item in report.results[1:])
+                    and any(item.status == "passed" and (requested is None or item.candidate in requested)
+                            for item in report.results[1:])
                     and all(item.status in {"passed", "not_applicable", "unavailable"}
                             for item in report.results[1:]))
         return bool(self.reports) and all(passed(report) for report in self.reports)
@@ -73,9 +77,15 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
         if not isinstance(case, BenchmarkCase):
             raise TypeError(f"Factory for {spec.workload!r} must provide a BenchmarkCase")
         if spec.variable is None:
-            if spec.baseline != case.reference:
-                raise ValueError(f"{spec.name} requires baseline {case.reference!r}")
+            baseline = case.reference
             candidates = spec.candidates
+            if case.prepare_reference is not None and case.timed_reference is not None:
+                baseline = case.timed_reference
+                # The numerical reference has its own precision-qualified label.
+                # Its ordinary implementation remains eligible at the measured dtype.
+                candidates = (baseline, *candidates)
+            if spec.baseline != baseline:
+                raise ValueError(f"{spec.name} requires baseline {baseline!r}")
         else:
             if case.variable == case.reference:
                 raise ValueError("Sweep reference and candidate must have distinct names")
@@ -88,11 +98,13 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
     return report
 
 
-def run_manifest(path: str | Path, *, registry: BenchmarkRegistry, name: str | None = None,
-                 overrides=None, seeds: Iterable[int] = (2026,), device: str = "cpu",
+def run_manifest(path: str | Path | dict, *, registry: BenchmarkRegistry, name: str | None = None,
+                 overrides=None, workloads: Iterable[str] | None = None,
+                 seeds: Iterable[int] = (2026,), device: str = "cpu",
                  warmup: int = 2, repeats: int = 5, verify_timed: bool = False) -> BenchmarkSuiteReport:
-    """Resolve a complete manifest, then construct a fresh case for each seed and point.
+    """Resolve a manifest file or dictionary, then construct a fresh case for each seed and point.
 
+    The optional workloads filter selects registered IDs after full validation.
     The registered factory may return a BenchmarkCase or a context manager yielding
     one. Named comparisons must match the declared reference. For a sweep the case
     uses its own reference name and its variable as the single candidate name.
@@ -103,7 +115,7 @@ def run_manifest(path: str | Path, *, registry: BenchmarkRegistry, name: str | N
     if not seeds or any(type(seed) is not int or not 0 <= seed < 2**63 for seed in seeds):
         raise ValueError("Expected at least one integer seed in [0, 2**63)")
     _validate_trials(warmup, repeats, verify_timed)
-    points = registry.resolve(path, name=name, overrides=overrides)
+    points = registry.resolve(path, name=name, overrides=overrides, workloads=workloads)
     return BenchmarkSuiteReport(tuple(
         _run_point(point, registry, seed=seed, device=device, warmup=warmup, repeats=repeats,
                    verify_timed=verify_timed)

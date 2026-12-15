@@ -7,19 +7,20 @@ from dataclasses import asdict
 from examples.inference.generate import make_engine
 from examples.model.nanogpt import NanoGPTConfig
 from tierweave.benchmarking import BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark
+from tierweave.benchmarking.modules import local_contract, operation_candidates
 from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
 from tierweave.core.parameter_layout import get_parameter_layout_contract
+from tierweave.modeling import gpt
 from tierweave.modeling.gpt import get_component_info
 from tierweave.modeling.gpt.components.attention.softmax import CAUSAL_SOFTMAX_OPERATION
 
-from ._component import _local_contract, operation_candidates
 from .inference import _compare_logits, _eager_logits
 from .nanogpt import _SMOKE, _initialized_model
 
 
 def decode_candidates() -> tuple[str, ...]:
     """Discover causal attention implementations before checking their cached-mode contracts."""
-    return operation_candidates("attention", CAUSAL_SOFTMAX_OPERATION)
+    return operation_candidates(gpt, "attention", CAUSAL_SOFTMAX_OPERATION, mode="decode")
 
 
 def prefill_case(*, batch_size: int, prompt_length: int, chunk_size: int, page_size: int,
@@ -124,7 +125,7 @@ def _case(stage, *, reference, variable, scope, batch_size, prompt_length, steps
                 or info.parameter_layout_recipe != "attention.qkv_projection.direct.v1"):
             raise BenchmarkNotApplicable("The nanoGPT comparison requires direct QKV projections")
         modes = ("prefill", "decode") if steps else ("prefill",)
-        contracts = {mode: _local_contract(info, mode, "float32").name for mode in modes}
+        contracts = {mode: local_contract(info, mode, "float32").name for mode in modes}
         try:
             import torch
         except ImportError as error:

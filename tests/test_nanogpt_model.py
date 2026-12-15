@@ -4,7 +4,8 @@ import importlib.util
 import math
 import unittest
 
-from examples.model.nanogpt import NanoGPTConfig, build_local_moe, build_model
+from examples.model.nanogpt import NanoGPTConfig, build_model
+from tierweave.modeling.gpt.components.ffn import build_local_moe
 
 
 class NanoGPTConfigurationTests(unittest.TestCase):

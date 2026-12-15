@@ -29,6 +29,7 @@ B,T,H,D tensors, log-space g, post-sigmoid beta, no head_first argument.
 """
 from __future__ import annotations
 
+from functools import partial
 import math
 from typing import Any
 
@@ -36,12 +37,148 @@ from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
-from ..registry import register_component
+from ..registry import ComponentBenchmark, register_component, resolve_components, use_components
 from ..utils import _parameter_check_values
 
 
 GATED_DELTA_OPERATION = "gated_delta.v1"
 _SCHEMA = "gated_delta.qkv_decay_beta_gated_rms_projection.v1"
+_FLA_HEAD_DIMS = (16, 32, 64, 128)
+
+
+def _gated_delta_inputs(shape, *, num_heads, bias, head_dim=None, value_head_dim=None,
+                        qk_norm_eps=1e-6, scale=None, norm_eps=1e-5):
+    """Compare all projections, gates, recurrence and output normalization from a fresh zero state."""
+    batch, length, width = shape
+    config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, hidden_size=width,
+                       num_heads=num_heads, bias=bias, norm_eps=norm_eps)
+    head_dim, value_head_dim, scale = _configuration(config, head_dim, value_head_dim, qk_norm_eps, scale)
+    qk_width, value_width = num_heads * head_dim, num_heads * value_head_dim
+    shapes = {"A_log": (num_heads,), "dt_bias": (num_heads,), "o_norm.weight": (value_head_dim,)}
+    for projection, outputs in (("q", qk_width), ("k", qk_width), ("v", value_width),
+                                ("a", num_heads), ("b", num_heads), ("g", value_width), ("o", width)):
+        shapes[f"{projection}_proj.weight"] = (outputs, value_width if projection == "o" else width)
+        if bias:
+            shapes[f"{projection}_proj.bias"] = (outputs,)
+
+    # A backend implementing the default geometry needs only the GPTConfig argument.
+    options = {key: value for key, value, default in (
+        ("head_dim", head_dim, width // num_heads), ("value_head_dim", value_head_dim, head_dim),
+        ("qk_norm_eps", qk_norm_eps, 1e-6), ("scale", scale, head_dim ** -0.5),
+    ) if value != default}
+
+    def build_module(builder):
+        factory = resolve_components(builder.components)["attention"]
+
+        @use_components(attention=partial(factory, **options))
+        def construct(scoped):
+            module = scoped.component("attention")
+            return module, module
+
+        return construct(builder)
+
+    def weight_scale(name):
+        if name == "o_norm.weight":
+            return 1.0
+        return (value_width if name.startswith("o_proj.") else width) ** -0.5
+
+    def check_candidate(name, torch):
+        if name == "fla_gated_delta":
+            if head_dim not in _FLA_HEAD_DIMS or value_head_dim not in _FLA_HEAD_DIMS:
+                return "not_applicable", "fla_gated_delta requires head_dim and value_head_dim in {16,32,64,128}"
+            if torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 8:
+                return "unavailable", "fla_gated_delta requires NVIDIA CUDA with compute capability >= 8"
+        return None
+
+    def functional(torch, hidden, weights):
+        F = torch.nn.functional
+        wide = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+
+        def project(name, value=hidden):
+            return F.linear(value, weights[f"{name}_proj.weight"], weights.get(f"{name}_proj.bias"))
+
+        def normalized(name):
+            value = F.silu(project(name)).unflatten(-1, (num_heads, head_dim)).to(wide)
+            unit = value * torch.rsqrt(value.square().sum(-1, keepdim=True) + qk_norm_eps)
+            # The recurrence consumes Q and K rounded to the activation dtype.
+            return unit.to(hidden.dtype).to(wide)
+
+        q, k = normalized("q"), normalized("k")
+        v = F.silu(project("v")).unflatten(-1, (num_heads, value_head_dim)).to(wide)
+        rate = F.softplus(project("a").to(wide) + weights["dt_bias"].to(wide))
+        decay = (-weights["A_log"].to(wide).exp() * rate).exp()
+        beta = project("b").to(wide).sigmoid()
+        state = q.new_zeros(batch, num_heads, head_dim, value_head_dim)
+        outputs = []
+        for t in range(length):
+            state = decay[:, t, :, None, None] * state
+            key = k[:, t, :, :, None]
+            error = v[:, t] - (key * state).sum(-2)
+            state = state + key * (beta[:, t, :, None] * error).unsqueeze(-2)
+            outputs.append(((q[:, t] * scale).unsqueeze(-1) * state).sum(-2))
+        attended = torch.stack(outputs, dim=1).to(hidden.dtype).to(wide)
+        norm = attended * torch.rsqrt(attended.square().mean(-1, keepdim=True) + config.norm_eps)
+        gate = F.silu(project("g").to(wide).unflatten(-1, (num_heads, value_head_dim)))
+        gated = norm * weights["o_norm.weight"].to(wide) * gate
+        return project("o", gated.flatten(2).to(hidden.dtype))
+
+    def formula(hidden, weights):
+        """Check the baseline on CPU with explicit affine maps and transposed state matrices."""
+        import torch
+
+        wide = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+
+        def affine(name, value=hidden):
+            matrix = weights[f"{name}_proj.weight"].T
+            if not bias:
+                return value @ matrix
+            projected = torch.addmm(weights[f"{name}_proj.bias"], value.flatten(0, 1), matrix)
+            return projected.unflatten(0, (batch, length))
+
+        def vector(name):
+            x = affine(name).reshape(batch, length, num_heads, value_head_dim if name == "v" else head_dim)
+            value = torch.nn.functional.silu(x).to(wide)
+            if name == "v":
+                return value
+            inverse_norm = (value.square().sum(-1, keepdim=True) + qk_norm_eps).rsqrt()
+            return (value * inverse_norm).to(hidden.dtype).to(wide)
+
+        query, key, value = (vector(name) for name in ("q", "k", "v"))
+        step = affine("a").to(wide) + weights["dt_bias"].to(wide)
+        decay = (-step.logaddexp(step.new_zeros(())) * weights["A_log"].to(wide).exp()).exp()
+        strength = affine("b").to(wide).sigmoid()
+        memory = value.new_zeros(batch, num_heads, value_head_dim, head_dim)
+        outputs = []
+        for t in range(length):
+            previous = memory * decay[:, t, :, None, None]
+            k = key[:, t].unsqueeze(-1)
+            residual = value[:, t].unsqueeze(-1) - previous @ k
+            memory = previous + (strength[:, t, :, None, None] * residual) @ k.transpose(-1, -2)
+            outputs.append((memory @ (query[:, t] * scale).unsqueeze(-1)).squeeze(-1))
+        output = torch.stack(outputs, dim=1).to(hidden.dtype).to(wide)
+        inverse_rms = (output.square().mean(-1, keepdim=True) + config.norm_eps).rsqrt()
+        gate = affine("g").to(wide)
+        gated = (output * inverse_rms * weights["o_norm.weight"].to(wide)).flatten(2) * (gate * gate.sigmoid())
+        return affine("o", gated.to(hidden.dtype))
+
+    return dict(
+        config=config, functional=functional, formula=formula, check_candidate=check_candidate,
+        parameter_schema=_SCHEMA, parameter_layout_recipe="attention.gated_delta.direct.v1",
+        state_shapes=shapes, weight_scale=weight_scale, build_module=build_module if options else None,
+        conditions={"num_heads": num_heads, "head_dim": head_dim, "value_head_dim": value_head_dim,
+                    "bias": bias, "qk_norm_eps": qk_norm_eps, "norm_eps": config.norm_eps,
+                    "scale": scale, "initial_state": "zero", "dropout": config.dropout, "cache": False},
+        timing_scope="completed local Gated DeltaNet",
+    )
+
+
+_GATED_DELTA_BENCHMARK = ComponentBenchmark(
+    name="gated_delta_training", workload="attention.gated_delta",
+    reference="functional", reference_kind="functional",
+    modes=("training", "prefill"), inputs=_gated_delta_inputs,
+    defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "num_heads": 4,
+              "bias": True, "mode": "training", "dtype": "float32"},
+)
 
 
 def _configuration(config: GPTConfig, head_dim: int | None, value_head_dim: int | None,
@@ -187,7 +324,7 @@ def _build(config: GPTConfig, *, head_dim: int, value_head_dim: int,
 
 @register_component(
     "attention", "gated_delta", backend="torch", dependencies=("torch",),
-    operation=GATED_DELTA_OPERATION,
+    operation=GATED_DELTA_OPERATION, benchmark=_GATED_DELTA_BENCHMARK,
     modes=("training", "prefill"), devices=("cpu", "cuda"),
     contracts=_matching_contracts(
         "tierweave.attention.gated_delta_reference", modes=("training", "prefill"),
@@ -239,7 +376,7 @@ def fla_gated_delta_attention(config: GPTConfig, *, head_dim: int | None = None,
                               scale: float | None = None) -> Any:
     """Select the optional FLA chunk kernel without changing the reference parameter recipe."""
     head_dim, value_head_dim, scale = _configuration(config, head_dim, value_head_dim, qk_norm_eps, scale)
-    if head_dim not in (16, 32, 64, 128) or value_head_dim not in (16, 32, 64, 128):
+    if head_dim not in _FLA_HEAD_DIMS or value_head_dim not in _FLA_HEAD_DIMS:
         raise ValueError("fla_gated_delta supports head_dim and value_head_dim in {16,32,64,128}")
     try:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule

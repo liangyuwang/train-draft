@@ -35,9 +35,11 @@ workflows import the shared model and own their data, launch options and
 execution settings. See the [example entry points](../../examples/README.md).
 Examples consume public framework APIs.
 
-Keep sample comparisons, workload bindings and reference calculations under
-[`examples/benchmarking/`](../../examples/benchmarking/README.md). Reuse model
-and data providers from the corresponding workflow. Follow the
+Keep sample configurations, composed workloads and their reference calculations under
+[`examples/benchmarking/`](../../examples/benchmarking/README.md). Declare
+[built-in comparisons](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
+with the owning operation. Reuse model and data providers from the corresponding workflow.
+Follow the
 [benchmark comparison rules](optimization.md#benchmark-comparison-rules)
 when adding an experiment to [defaults.json](../../examples/benchmarking/defaults.json).
 

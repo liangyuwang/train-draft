@@ -2,23 +2,114 @@
 
 Dense MLP and routed MoE share this functional directory and the `mlp` selection
 slot. The [component source map](../README.md) explains registration and layout
-contracts; each file's opening index identifies its implementations.
+contracts. Each file's opening index identifies its implementations.
 
 | File | Main entries and responsibility |
 | --- | --- |
 | [dense.py](dense.py) | `gelu_mlp`, `swiglu_mlp`, `tensor_parallel_{gelu,swiglu}_mlp`, `liger_swiglu_mlp`, `flashinfer_{fp8,nvfp4}_{gelu,swiglu}_mlp` and corresponding `_quantized_` factories; dense projections with activation or gating |
-| [moe.py](moe.py) | `build_expert_parallel_moe`, `build_replicated_expert_parallel_moe`, `build_scattermoe`, `build_sonicmoe`, `build_deep_ep_deepgemm_moe`, `build_flash_comm_moe`, `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe`; routing, expert computation and combine |
+| [moe.py](moe.py) | Local routing, native and fused expert parallelism, ScatterMoE, SonicMoE and FlashInfer experts with ordinary or prequantized weights |
 | [__init__.py](__init__.py) | Dense and MoE factory exports |
 
-Dense backend comparisons require matching activation, gating, widths, bias and
-parameters. MoE additionally requires matching top-k routing, expert definitions
-and global expert identities. The routing family applies softmax to selected
-top-k logits and sums weighted expert outputs; it does not add an auxiliary
-loss or drop tokens.
+## Tensor and parameter formats
 
-`tensor_parallel_gelu` and `tensor_parallel_swiglu` shard up/gate rows and down
-columns over an explicit native TP group. Tokens and output activations remain
-replicated (`parallel_token_layout="replicated"`); SP and CP are unsupported.
+In a GPT block, `mlp(hidden)` preserves shape `[B, T, H]`. Here `B` is batch
+size, `T` sequence length, `H` hidden size and `I` intermediate size. MoE
+also accepts `R` flattened token rows `[R, H]`. Let `E` be `num_experts` and
+`K` be `top_k`, with `1 <= K <= E`.
+
+| Declared `operation` | Registered `mlp` names | Per-token computation |
+| --- | --- | --- |
+| `gelu_ffn.v1` | `gelu` | `down(GELU(up(x)))` |
+| `swiglu_ffn.v1` | `swiglu`, `liger_swiglu` | `down(SiLU(gate(x)) * up(x))` |
+| `gelu_moe.v1` | `scattermoe` | Selected top-K mixture of GELU experts |
+| `swiglu_moe.v1` | `sonicmoe` | Selected top-K mixture of SwiGLU experts |
+
+These IDs group comparable implementations. Other registrations have their
+own layout, precision or communication requirements.
+
+For ordinary floating weights, read `state_dict()` keys relative to the module.
+Linear weights use `[out_features, in_features]`.
+
+| Key | Shape | Applies to |
+| --- | --- | --- |
+| `up.weight`, `up.bias` | `[I, H]`, `[I]` | Both dense families |
+| `gate.weight`, `gate.bias` | `[I, H]`, `[I]` | SwiGLU only |
+| `down.weight`, `down.bias` | `[H, I]`, `[H]` | Both dense families |
+| `router.weight` | `[E, H]` | MoE only, always bias-free |
+
+Projection biases exist only with `config.bias=True`. For standard MoE
+experts, prefix dense keys with `experts.<global_id>.`. Each rank stores its
+own experts. The router produces `[R, E]` logits, selects `[R, K]` logits
+and expert IDs, then applies softmax over those K logits. The weighted sum
+returns one vector per token without token dropping or an auxiliary loss.
+
+Packed layouts retain the logical expert keys. For `L` local experts, the
+canonical SwiGLU packs are `gate_up.weight [L, 2I, H]` in gate-then-up order
+and `down.weight [L, H, I]`. ScatterMoE packs up and down separately.
+Use the declared [compute permutation](../../../../../docs/parameter_layouts.md)
+when interpreting kernel views.
+
+## Compare dense and routed FFNs
+
+Each [built-in comparison](../README.md#declare-a-built-in-comparison) fixes
+one activation and uses FP32 training with `[B, T, H] = [2, 8, 64]` and
+`bias=True` by default. Change `intermediate_size` and `bias` to test other
+geometries. Both `prefill` and single-token `decode` measure forward only.
+
+| Experiment | Workload | Reference | Candidates | Default intermediate size |
+| --- | --- | --- | --- | --- |
+| `dense_ffn_gelu` | `ffn.dense.gelu` | `functional` | `gelu` | 256 |
+| `dense_ffn_swiglu` | `ffn.dense.swiglu` | `functional` | `swiglu`, `liger_swiglu` | 256 |
+| `moe_gelu` | `ffn.moe.gelu` | `all_experts` | `routed`, `scattermoe` | 128 |
+| `moe_swiglu` | `ffn.moe.swiglu` | `all_experts` | `routed`, `sonicmoe` | 128 |
+
+[Dense](dense.py) compares functional projections against registered
+implementations. The independent equation uses explicit affine maps with
+the error function or a sigmoid gate.
+
+[MoE](moe.py) defaults to `num_experts=4` and `top_k=2`. The measured
+reference computes all experts and gathers the selected outputs. The
+independent equation builds a dense gate matrix. The local candidate
+`routed` uses `build_local_moe` with one contract-bound dense module per
+expert. It is a comparison name, separate from GPT component selection.
+Training checks router and expert gradients, including zeros for unused
+experts. The timing includes routing, combination and any standalone packing.
+
+### Check a parallel FFN against the full reference
+
+Use the same dense or MoE workload with the complete input, logical weights
+and optional output gradient. Pass the matching `intermediate_size`, `bias`
+and, for MoE, `num_experts` and `top_k` to `reference_outputs`. Use FP32
+or FP64 for the reference. The MoE router computes the selected softmax
+in FP32 as declared by its precision contract.
+
+The [projection helpers](../../../../benchmarking/projection.py) work with
+the caller's local module. Load `project_parameters(module, weights)` into
+the local module before running it. Apply `project_reference(module, outputs)`
+to the named tensors returned by `reference_outputs` after the complete
+logical computation.
+
+- [Dense TP](../../../../../tests/test_tensor_parallel_cached_components.py)
+  retains the full token sequence. Parameter declarations select the local
+  up and gate rows, down columns and complete down bias. For a separate
+  sequence-sharded comparison, `tokens` selects positions on axis one.
+- [Expert parallelism](../../../../../tests/test_parallel_experts.py)
+  uses globally numbered experts. Represent flattened rows as `[1, R, H]`
+  and pass `tokens=slice(start, stop)` for the local source rows, including
+  an empty interval. Each owned expert's gradient covers all source rows.
+  Sum the candidate router gradients across replicas before comparing them.
+  With replicated inputs, omit `tokens` to check the complete output.
+
+Projection runs outside timing and never enters a collective. The caller
+owns every group, communication step and synchronization boundary.
+
+## Parallel and encoded variants
+
+`tensor_parallel_gelu` and `tensor_parallel_swiglu` require nonempty
+`[B, T, H]` inputs. They shard up/gate rows and down columns over a native
+TP group of size `P`, replacing `I` with `I/P` in the table. Tokens and output
+activations remain replicated (`parallel_token_layout="replicated"`). SP and
+CP are unsupported.
 The down bias is added once after output SUM. Backward sums input-gradient
 contributions while preserving independent parameter shard gradients, with the
 same output cotangent supplied on every rank. Existing communication bindings
@@ -57,6 +148,19 @@ once per leased model version; routing and activation preparation remain per-cal
 The [MoE backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-moe)
 records the supported subset and library-managed workspace. These implementations
 do not add training or EP inference support.
+
+`flashinfer_{fp8,nvfp4}_quantized_moe` stores all experts together.
+[`_flashinfer_moe`](moe.py) builds `w13_weight` in up-then-gate order and
+`w2_weight` for the down projections. Both `H` and `I` must be multiples of
+128. The router remains BF16. NVFP4 packs two values per byte along the last axis.
+
+| Key | FP8 | NVFP4 |
+| --- | --- | --- |
+| `w13_weight` | E4M3 `[E, 2I, H]` | uint8 `[E, 2I, H/2]` |
+| `w2_weight` | E4M3 `[E, H, I]` | uint8 `[E, H, I/2]` |
+| `w13_scale` | FP32 `[E, 2I/128, H/128]` | E4M3 `[E, 2I, H/16]` |
+| `w2_scale` | FP32 `[E, H/128, I/128]` | E4M3 `[E, H, I/16]` |
+| `w13_global_scale`, `w2_global_scale` | — | FP32 `[E, 2]` and `[E]` |
 
 Local grouped-compute implementations and EP implementations have different
 communication requirements. Consult their registrations before comparing them.

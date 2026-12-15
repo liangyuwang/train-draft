@@ -27,8 +27,8 @@ Only constructing a selected implementation loads its dependencies.
 
 from ..config import ComponentFactory
 from .registry import (
-    COMPONENT_MODES, ComponentInfo, get_component_info, list_components, register_component, resolve_components,
-    use_components, bind_component_contract, get_component_binding,
+    COMPONENT_MODES, ComponentBenchmark, ComponentInfo, get_component_info, list_components,
+    register_component, resolve_components, use_components, bind_component_contract, get_component_binding,
 )
 from .contracts import ComponentContract, ComponentCommunication, BoundComponentContract
 from .attention import (
@@ -55,7 +55,8 @@ from .ffn import (
 from .norm import liger_rms_norm, rms_norm, torch_rms_norm
 
 
-__all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentInfo", "register_component", "use_components",
+__all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentBenchmark", "ComponentInfo",
+           "register_component", "use_components",
            "ComponentContract", "ComponentCommunication", "BoundComponentContract",
            "bind_component_contract", "get_component_binding",
            "get_component_info", "list_components", "resolve_components", "learned_embedding",

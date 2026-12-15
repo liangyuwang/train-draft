@@ -1,5 +1,6 @@
 """Capability metadata must remain inert and survive component construction."""
-from dataclasses import FrozenInstanceError
+from copy import deepcopy
+from dataclasses import FrozenInstanceError, replace
 from functools import partial
 import importlib.util
 import json
@@ -8,9 +9,10 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from unittest.mock import patch
 
 from tierweave.modeling.gpt import (
-    ComponentInfo, GPTComponents, GPTConfig, build_gpt, get_component_info,
+    ComponentBenchmark, ComponentInfo, GPTComponents, GPTConfig, build_gpt, get_component_info,
     list_components, register_component,
 )
 
@@ -97,6 +99,77 @@ class ComponentRegistryTests(unittest.TestCase):
                 register_component("norm", "invalid_metadata", **kwargs)
         with self.assertRaises(ValueError):
             get_component_info("norm", "invalid_metadata")
+
+    def test_operation_benchmark_is_shared_by_registered_backends(self):
+        from tierweave.modeling.gpt.components import registry
+
+        info = get_component_info("attention", "sdpa")
+        declaration = info.benchmark
+        self.assertEqual(declaration, get_component_info("attention", "eager").benchmark)
+        self.assertEqual(declaration.modes, ("training",))
+        self.assertEqual(json.loads(json.dumps(info.to_dict()))["benchmark"], {
+            "name": "causal_attention_training", "workload": "attention.causal.training",
+            "reference": "eager", "reference_kind": "registered", "local_candidates": [], "modes": ["training"],
+            "reference_modes": ["training", "prefill", "decode"],
+            "parameters": ["batch_size", "sequence_length", "hidden_size", "num_heads", "dtype"],
+            "defaults": {"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "num_heads": 4, "dtype": "float32"},
+        })
+        with self.assertRaises(FrozenInstanceError):
+            declaration.reference = "sdpa"
+        self.assertIsNone(get_component_info("attention", "auto").benchmark)
+        with patch.dict(registry._REGISTRY["attention"]):
+            register_component("attention", "extra", operation=info.operation)(lambda config: None)
+            self.assertEqual(get_component_info("attention", "extra").benchmark, declaration)
+            with self.assertRaisesRegex(ValueError, "Conflicting benchmark"):
+                register_component("attention", "conflict", operation=info.operation,
+                                   benchmark=replace(declaration, reference="sdpa"))(lambda config: None)
+            with self.assertRaisesRegex(ValueError, "Unknown GPT"):
+                get_component_info("attention", "conflict")
+
+    def test_benchmark_defaults_survive_copying_without_executing_or_exporting_the_factory(self):
+        from tierweave.modeling.gpt.components import registry
+
+        def inputs(shape):
+            self.fail("Metadata queries must not execute the input factory")
+
+        defaults = {"width": 8, "bias": False, "dtype": "float32"}
+        declaration = ComponentBenchmark("example", "test.example", "example", ("training",), defaults, inputs)
+        defaults["width"] = 4
+        with patch.dict(registry._REGISTRY["norm"]):
+            register_component("norm", "example", operation="example.v1", benchmark=declaration)(lambda config: None)
+            info = deepcopy(get_component_info("norm", "example"))
+            self.assertEqual(info.benchmark, declaration)
+            self.assertIs(info.benchmark.inputs, inputs)
+            exported = json.loads(json.dumps(info.to_dict()))["benchmark"]
+            self.assertNotIn("inputs", exported)
+            self.assertEqual(exported["defaults"]["width"], 8)
+            with self.assertRaises(TypeError):
+                info.benchmark.defaults["width"] = 16
+
+    def test_invalid_benchmark_declarations_are_rejected(self):
+        declaration = get_component_info("norm", "rms_norm").benchmark
+        for kwargs in ({"name": ""}, {"modes": ()}, {"modes": ("invalid",)}, {"reference": ""},
+                       {"workload": " "}, {"inputs": "module.run"}, {"inputs": None},
+                       {"reference_kind": "unknown"}, {"local_candidates": "candidate"},
+                       {"local_candidates": (declaration.reference,)}, {"local_candidates": ("a", "a")},
+                       {"defaults": "dtype"}, {"defaults": {"mode": "invalid"}}, {"defaults": {"": 8}},
+                       {"defaults": {"width": 1.5}}, {"defaults": {"width": [8]}}, {"defaults": {"f": lambda: 1}}):
+            with self.subTest(kwargs=kwargs), self.assertRaises((TypeError, ValueError)):
+                replace(declaration, **kwargs)
+        with self.assertRaises(ValueError):
+            register_component("norm", "invalid", benchmark=declaration)
+        with self.assertRaises(TypeError):
+            register_component("norm", "invalid", operation="test", benchmark="norm.rms")
+
+    def test_functional_reference_and_local_candidates_survive_copying(self):
+        original = get_component_info("mlp", "sonicmoe").benchmark
+        declaration = deepcopy(original)
+        self.assertEqual(original, declaration)
+        exported = json.loads(json.dumps(declaration.to_dict()))
+        self.assertEqual(exported["reference_kind"], "functional")
+        self.assertEqual(exported["reference"], "all_experts")
+        self.assertEqual(exported["local_candidates"], ["routed"])
+        self.assertNotIn("inputs", exported)
 
     def test_registration_keeps_callable_identity_and_bound_metadata(self):
         calls = []

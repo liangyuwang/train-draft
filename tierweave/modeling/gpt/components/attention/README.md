@@ -11,19 +11,139 @@ matching configurations, weights and logical input layouts.
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
 | [__init__.py](__init__.py) | Public attention factories |
 
-Softmax attention projects Q/K/V, applies causal attention and projects the
-output. Parallel implementations declare parameter and activation layouts;
-callers provide process groups and partition CP/SP inputs. Local FlashAttention
-factories do not provide CP. Consult the file's implementation index and each
-registration for the selected mode, precision and group requirements.
+## Tensor and parameter formats
+
+Both local families map floating `hidden [B, T, H]` to `[B, T, H]`. Here
+`T` counts tokens in the current call and `N` is the number of heads.
+The table gives module-relative `state_dict` keys for unsharded floating
+parameters. Each linear layer also has a `.bias` vector of length equal to its
+output width when `config.bias=True`.
+
+| Family | Key | Shape | Meaning |
+| --- | --- | --- | --- |
+| Causal softmax | `qkv.weight` | `[3H, H]` | Q, K and V in three consecutive row ranges |
+| Causal softmax | `projection.weight` | `[H, H]` | Concatenated heads to hidden width |
+| Gated DeltaNet | `q_proj.weight`, `k_proj.weight` | `[N*D, H]` | Query and key projections |
+| Gated DeltaNet | `v_proj.weight`, `g_proj.weight` | `[N*D_v, H]` | Value and output gate projections |
+| Gated DeltaNet | `a_proj.weight`, `b_proj.weight` | `[N, H]` | Decay and update gate projections |
+| Gated DeltaNet | `A_log`, `dt_bias` | `[N]` | Learned per-head decay parameters, present even with `bias=False` |
+| Gated DeltaNet | `o_norm.weight` | `[D_v]` | RMS scale shared across heads |
+| Gated DeltaNet | `o_proj.weight` | `[H, N*D_v]` | Gated heads to hidden width |
+
+**Softmax.** The head width is `D = H / N`. The floating projections use
+schema `attention.qkv_projection.v1`. For cached calls, pass
+`module(hidden, positions=positions, cache=state)` in evaluation mode with
+gradients disabled. Absolute `int64` positions `[B, T]` must match
+`state.positions`. The [AttentionState](../../../../core/model_state.py)
+protocol accepts K and V shaped `[B, T, N, D]` on append. A read returns K
+and V shaped `[B, S, N, D]` and a boolean validity mask `[B, S]`, where
+`S` is the history width. TP uses the rank-local head count. The caller
+owns the state.
+
+**Gated DeltaNet.** Both backends use schema
+`gated_delta.qkv_decay_beta_gated_rms_projection.v1`.
+Call `module(hidden)` with zero dropout and matching
+input/parameter dtype and device, with autocast disabled. The factory
+arguments `head_dim` and `value_head_dim` set `D` and `D_v`, defaulting to
+`H / N` and `D` respectively. Both implementations start from zero state
+`[B, N, D, D_v]` for each training or prefill call. They expose no decode
+cache.
 
 ## Compare attention training implementations
 
-Eager and SDPA register `causal_softmax_attention.v1`. Match the causal
-mask, sequence, head count, projection layout, bias and upstream gradient
-when comparing full-sequence training with zero dropout. See the
+The [built-in declaration](../README.md#declare-a-built-in-comparison) on
+`eager` defines `causal_attention_training` for workload
+`attention.causal.training`. The candidates `sdpa`, `flash_attn` and
+`flash_attn4` inherit it through
+`causal_softmax_attention.v1`. The default uses FP32 `[2, 8, 64]`, four
+heads and both biases. The manifest accepts `batch_size`, `sequence_length`,
+`hidden_size`, `num_heads` and `dtype`. Use `case(bias=False)` in Python
+to omit both biases.
+
+The FlashAttention candidates require FP16/BF16, a compatible NVIDIA
+device and a supported head width. Their factories and the comparison
+share these shape limits. They do not accept cached decode. The `auto`
+selector uses SDPA for this uncached call and adds no separate kernel.
+
+The comparison measures a full causal training sequence with zero dropout
+and no cache. `attention_state_shapes` defines the direct projection layout
+and `attention_formula` checks the reference with explicit FP32 scores.
+The runner compares the output, input gradient and each parameter gradient
+using the same upstream gradient. See the
 [attention comparison guide](../../../../../docs/benchmarking.md#compare-attention-training-implementations)
-for output and gradient checks.
+for a complete call.
+
+### Check a parallel implementation against eager
+
+Use the same `attention.causal.training` declaration for a logical reference
+with training, prefill or decode operands. Timed module comparisons still
+cover full-sequence training. Eager projects the complete QKV and applies a
+single global causal mask. Its score and softmax arithmetic is FP32 even
+when the projections and result use FP64.
+
+For a distributed training check, follow the
+[four-rank CPU example](../../../../../tests/test_attention_parallel_reference.py).
+
+1. Call `get_benchmark(gpt, "attention.causal.training").reference_outputs`
+   on the complete hidden states and global weights with the full
+   `output_gradient`, `num_heads`, `bias` and reference `dtype`. Compute the
+   full backward before selecting any tokens. Earlier positions receive
+   gradient contributions from later queries on other ranks.
+2. Use [`project_parameters(module, weights)`](../../../../benchmarking/projection.py)
+   for the candidate's local state. Its sharding declaration maps the three
+   QKV row intervals, output projection columns and replicated bias.
+3. Use [`attention_reference_tokens`](softmax.py) with group-local coordinates
+   for the local input, cotangent and `project_reference(module, full, tokens=tokens)`.
+   The resulting mapping contains the local output, input gradient and
+   expected parameter gradients.
+4. Sum candidate parameter gradients once across CP replicas. With SP, also
+   sum the projection bias gradient across the TP row. Compare after those
+   reductions. The projection helpers perform no communication.
+
+TP alone replicates tokens. CP divides them into contiguous chunks and SP
+subdivides each CP chunk along the TP row. For example, the first tensor
+rank in the second context chunk owns tokens 6 through 8 of 12.
+
+```python
+from tierweave.modeling.gpt.components.attention.softmax import attention_reference_tokens
+
+tokens = attention_reference_tokens(12, tp_size=2, tp_rank=0, cp_size=2, cp_rank=1, sequence_parallel=True)
+assert tokens == slice(6, 9)
+```
+
+For Transformer Engine's `layout="dual_chunk_swap"`, the helper returns
+explicit indices for the two mirrored chunks on each CP rank. This layout
+requires an even local length and disables SP. For other layouts, pass a
+slice or tuple of distinct global indices directly to `project_reference`.
+This supports unequal local row counts in the reference. Native CP and SP
+still require equal chunks. Keep full logical evaluation and projection
+outside the timing of a distributed implementation.
+
+For cached TP with replicated tokens, pass the complete history including
+the latest query to `reference_outputs`. The `prefill` mode returns every
+position and `decode` returns only the last position. Compare the latter
+with the one-token result from the candidate's head-sharded cache. Replaying
+the full prefix leaves the candidate's state untouched.
+
+## Compare Gated DeltaNet implementations
+
+The declaration on `gated_delta` defines `gated_delta_training` for workload
+`attention.gated_delta`. Both `gated_delta` and `fla_gated_delta` share
+`gated_delta.v1` and compare against the `functional` reference. The
+default is FP32 training with shape `[2, 8, 64]`, four heads and biases.
+Set `batch_size`, `sequence_length`, `hidden_size`, `num_heads`, `bias`,
+`mode` and `dtype` in a manifest. The default is `D = D_v = H / N`.
+In Python, `case` and `reference_outputs` also accept `head_dim`,
+`value_head_dim`, `qk_norm_eps`, `scale` and `norm_eps`. Both reference
+equations support rectangular state matrices when the two widths differ.
+FLA requires FP16 or BF16, both widths in 16, 32, 64 or 128 and NVIDIA CUDA
+with compute capability 8.0 or newer.
+
+Each call starts from zero state and measures all projections, gates,
+recurrence and output normalization. Training checks the output, input
+gradient and every parameter gradient. Prefill checks the output alone.
+Timed verification checks the reference against an independent CPU formula
+that uses transposed state matrices.
 
 ## Attention execution
 
@@ -39,9 +159,8 @@ reduce-scatters the output back to those intervals. Inputs must have the same
 nonempty local shape on every participant. Parameter gradients accumulate
 across CP replicas through the caller's replica declarations.
 
-SDPA/eager accept explicit `positions` and the shared `AttentionState` computation
-protocol in eval/no-grad calls. They append K/V, read valid history and compute
-the causal mask; storage need not be paged. Full-sequence training is unchanged.
+SDPA and eager append K/V, read valid history and apply the causal mask.
+The state may use paged or contiguous storage.
 The default `auto` component uses the same SDPA training calculation and parameter
 layout. In cached calls it consumes an integrated kernel only when the explicit
 state advertises `supports_attention`; otherwise it uses the SDPA append/read
@@ -79,9 +198,12 @@ whose ordinary parameter slots hold encoded payloads and explicit scales,
 as described in the [shared component guide](../README.md). Their factory
 arguments `input_dtype` and `output_dtype` independently choose FP16 or BF16;
 attention does not accept encoded activations. Hidden width must be divisible
-by 128. The QKV/output projection scales belong to the physical checkpoint schema,
-and native projection preparation stays in that modeling backend. This does not add
-quantized KV storage or quantize the softmax core.
+by 128. For each projection with output width `O` (`3H` or `H`), FP8 stores
+an E4M3 `weight [O, H]` and FP32 `weight_scale [1]`. NVFP4 stores a packed
+`uint8` `weight [O, H/2]`, E4M3 `weight_scale [O, H/16]` and FP32
+`weight_global_scale [1]`. The projection prefix is `qkv.` or `projection.`.
+See [physical projection slots](../utils.py). These formats leave KV
+storage and softmax arithmetic unchanged.
 
 Native and official PyTorch TP accept the same explicit cache protocol with
 `sequence_parallel=False`. Tokens and output activations remain replicated;
@@ -91,9 +213,8 @@ identify their global interval. `parallel_token_layout` declares the activation
 layout. Cached calls reject SP before communication or cache writes; CP remains
 unsupported. Complete-sequence TP/SP training retains its original behavior.
 
-FA2/FA4, CP and TE wrappers still have no historical cache argument. Gated
-DeltaNet uses its own recurrence, gates and per-head normalization; the reference
-and FLA paths start each call at zero state and do not yet expose persistent state.
+FA2/FA4, CP and TE wrappers have no historical cache argument. The local
+FlashAttention factories do not provide CP.
 
 TE CP keeps its QKV/output parameters, `core_attention` child and DualChunkSwap
 layout declaration in the component. The

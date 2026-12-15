@@ -51,7 +51,7 @@ def _settings(record):
         _identifier(key)
         if type(value) not in (str, int, bool):
             raise ValueError(f"Expected a string, integer or boolean for {key}")
-    return MappingProxyType(record)
+    return MappingProxyType(dict(record))
 
 
 def _definition(item):
@@ -94,7 +94,7 @@ def _definition(item):
     return BenchmarkDefinition(name, workload, parameters, base, candidates, fixed, key)
 
 
-def _override(items, name, overrides):
+def _override(items, name, overrides, optional_parameters):
     if type(name) is not str or not name:
         raise ValueError("Overrides require a single experiment name")
     patch = json.loads(overrides, object_pairs_hook=_object) if isinstance(overrides, str) else overrides
@@ -108,18 +108,25 @@ def _override(items, name, overrides):
             raise ValueError(f"Cannot override field {key!r}")
         original = target[key]
         if isinstance(original, dict):
-            if not isinstance(value, Mapping) or not value or set(value) - set(original):
+            types = {k: type(v) for k, v in original.items()}
+            if key == "parameters" and optional_parameters:
+                for field, kind in optional_parameters.get(target["workload"], {}).items():
+                    types.setdefault(field, kind)
+            if not isinstance(value, Mapping) or not value or set(value) - types.keys():
                 raise ValueError(f"Expected existing settings in {key!r}")
-            if any(type(v) is not type(original[k]) for k, v in value.items()):
+            if any(type(v) is not types[k] for k, v in value.items()):
                 raise ValueError(f"Overrides must preserve the types in {key!r}")
             target[key] = {**original, **value}
         else:
             target[key] = value
 
 
-def parse_manifest(text: str, *, name: str | None = None, overrides=None) -> tuple[BenchmarkDefinition, ...]:
-    """Parse all declarations. A named override may replace existing fields but cannot rename a workload."""
-    data = json.loads(text, object_pairs_hook=_object)
+def parse_manifest(
+    text: str | dict, *, name: str | None = None, overrides=None,
+    optional_parameters: Mapping[str, Mapping[str, type]] | None = None,
+) -> tuple[BenchmarkDefinition, ...]:
+    """Validate JSON text or an in-memory document without changing the caller's declarations."""
+    data = text if isinstance(text, dict) else json.loads(text, object_pairs_hook=_object)
     _fields(data, {"schema_version", "benchmarks"}, "Manifest")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("Expected benchmark schema_version 1")
@@ -129,6 +136,7 @@ def parse_manifest(text: str, *, name: str | None = None, overrides=None) -> tup
     if len({item.name for item in definitions}) != len(definitions):
         raise ValueError("Duplicate benchmark name")
     if overrides is not None:
-        _override(data["benchmarks"], name, overrides)
-        definitions = tuple(_definition(item) for item in data["benchmarks"])
+        items = [dict(item) for item in data["benchmarks"]]
+        _override(items, name, overrides, optional_parameters)
+        definitions = tuple(_definition(item) for item in items)
     return definitions

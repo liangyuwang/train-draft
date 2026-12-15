@@ -22,7 +22,7 @@ CPU-only checkpointing remains supported; see the
 
 ## Runtime execution and memory
 
-The [local attention and RMSNorm workloads](../examples/benchmarking/workloads/_component.py)
+The [local module comparisons](../tierweave/benchmarking/modules.py)
 share target availability checks and synchronize the selected CUDA device
 around each sample. The shared runner delegates completion to the prepared case.
 

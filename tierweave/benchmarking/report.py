@@ -21,6 +21,7 @@ def format_report(report: BenchmarkReport) -> str:
         f"Case  {data['case']}",
         f"Reference  {data['reference']}    Variable  {data['variable']}"
         f"    Warmup  {data['warmup']}    Repeats  {data['repeats']}",
+        f"Performance baseline  {data['performance_baseline'] or '-'}",
         f"Timing scope  {data['timing_scope']}",
         "",
     ]

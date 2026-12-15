@@ -9,8 +9,8 @@ The broader ownership boundary is in [modeling](../README.md).
 | --- | --- |
 | [config.py](config.py) | `GPTConfig` architecture dimensions and `GPTComponents` factory selections |
 | [composition.py](composition.py) | `GPTBuilder`, scoped component choices, fresh construction and `ExecutionPart` declarations |
-| [model.py](model.py) | `build_gpt`, default pre-norm residual blocks, sequential construction and explicit stage-local `build_pipeline_gpt` |
-| [components/](components/README.md) | Functional families, implementation registration and capability contracts |
+| [model.py](model.py) | `component_builder` for one named selection, `build_gpt`, default pre-norm residual blocks, sequential construction and explicit stage-local `build_pipeline_gpt` |
+| [components/](components/README.md) | [Tensor and parameter formats](components/README.md#tensor-and-parameter-formats), [factory registration](components/README.md#register-a-factory) and [built-in comparisons](components/README.md#declare-a-built-in-comparison) |
 | [__init__.py](__init__.py) | Public construction and capability-query exports |
 
 `GPTComponents` selects the `embedding`, `attention`, `mlp`, `norm` and `head`

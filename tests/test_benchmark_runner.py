@@ -22,6 +22,99 @@ def workload(prepare, compare=exact):
 
 
 class BenchmarkRunnerTests(unittest.TestCase):
+    def test_untimed_reference_checked_once_and_timed_implementations_share_a_baseline(self):
+        for verify in (False, True):
+            calls = []
+            snapshots = []
+            reference_check = Mock(side_effect=lambda anchor, _: exact(4, anchor))
+
+            @contextmanager
+            def reference():
+                buffer = [4]
+                try:
+                    yield PreparedBenchmark(lambda: calls.append("reference") or buffer,
+                                            snapshot=lambda v: snapshots.append(v[0]) or v[0],
+                                            metadata={"dtype": "float64"},
+                                            validate_sample=lambda v: self.assertEqual(v, [4]),
+                                            measure_peak_bytes=lambda: self.fail("Untimed reference measured"))
+                finally:
+                    buffer.clear()
+                    calls.append("closed")
+
+            @contextmanager
+            def prepare(name):
+                self.assertEqual(calls[:2], ["reference", "closed"])
+                yield PreparedBenchmark(lambda: calls.append(name) or 4, validate_sample=lambda v: None)
+
+            case = replace(workload(prepare), reference="eager.float64", prepare_reference=reference,
+                           compare_reference=reference_check, performance_baseline="sdpa")
+            with self.subTest(verify=verify), patch("tierweave.benchmarking.runner.perf_counter",
+                                                   side_effect=[0, 1, 2, 3, 4, 6, 7, 9]):
+                report = run_benchmark(case, ["eager", "sdpa"], warmup=1, repeats=2, verify_timed=verify)
+            anchor, eager, sdpa = report.results
+            count = 3 if verify else 4
+            self.assertEqual(calls, ["reference", "closed"] + ["eager"] * count + ["sdpa"] * count)
+            self.assertEqual(snapshots, [4])
+            reference_check.assert_called_once_with(4, 4)
+            self.assertEqual((anchor.status, eager.status, sdpa.status), ("reference", "passed", "passed"))
+            self.assertEqual((anchor.seconds, anchor.metadata), ((), {"dtype": "float64"}))
+            self.assertTrue(anchor.checks[0].passed)
+            self.assertEqual(report.performance_baseline, "sdpa")
+            self.assertEqual([r["median_speedup"] for r in report.to_dict()["results"]], [None, 2.0, None])
+
+    def test_bad_untimed_reference_blocks_every_timed_candidate_in_both_modes(self):
+        for failure in ("validation", "numerical", "missing"):
+            @contextmanager
+            def reference():
+                if failure == "missing":
+                    raise BenchmarkUnavailable("missing runtime")
+
+                def validate(value):
+                    if failure == "validation":
+                        raise ValueError("invalid reference tensor")
+
+                yield PreparedBenchmark(lambda: 2, validate_sample=validate)
+
+            case = replace(workload(self.fail), prepare_reference=reference,
+                           compare_reference=lambda anchor, _: exact(1, anchor))
+            for verify in (False, True):
+                with self.subTest(failure=failure, verify=verify):
+                    report = run_benchmark(case, ["other"], verify_timed=verify)
+                    anchor, candidate = report.results
+                    self.assertEqual(anchor.status, "unavailable" if failure == "missing" else "mismatch")
+                    self.assertEqual(candidate.status, "not_run")
+                    self.assertEqual((anchor.seconds, candidate.seconds), ((), ()))
+                    self.assertIn({"numerical": "output", "validation": "invalid reference tensor",
+                                   "missing": "missing runtime"}[failure], anchor.reason)
+
+    def test_separate_reference_requires_validation_and_known_timing_baseline(self):
+        @contextmanager
+        def reference():
+            yield PreparedBenchmark(self.fail)
+
+        case = replace(workload(self.fail), prepare_reference=reference, compare_reference=exact)
+        with self.assertRaisesRegex(ValueError, "compare_reference"):
+            run_benchmark(replace(case, compare_reference=None), ["other"])
+        with self.assertRaisesRegex(ValueError, "validate_sample"):
+            run_benchmark(case, ["other"])
+        for name in ("baseline", "unknown", " "):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "performance_baseline"):
+                run_benchmark(replace(case, performance_baseline=name), ["other"])
+
+    def test_failed_performance_baseline_cannot_rank_or_block_other_candidates(self):
+        @contextmanager
+        def prepare(name):
+            if name == "missing":
+                raise BenchmarkUnavailable("missing runtime")
+            yield PreparedBenchmark(lambda: int(name == "wrong"))
+
+        for name in ("missing", "wrong"):
+            with self.subTest(name=name):
+                report = run_benchmark(replace(workload(prepare), performance_baseline=name),
+                                       [name, "valid"], warmup=0, repeats=1)
+                self.assertEqual(report.results[-1].status, "passed")
+                self.assertTrue(all(item["median_speedup"] is None for item in report.to_dict()["results"]))
+
     def test_excluded_report_requires_an_explicit_preparation_exclusion(self):
         options = dict(case="sum", reference="loop", variable="implementation", candidates=["loop", "builtin"],
                        conditions={"seed": 7}, warmup=0, repeats=1)
@@ -328,6 +421,28 @@ class BenchmarkRunnerTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "requires PyTorch")
 class TensorComparisonTests(unittest.TestCase):
+    def test_mixed_dtype_comparison_preserves_reference_precision_and_original_dtypes(self):
+        import torch
+
+        reference = torch.tensor([1 + 2 ** -12, 2], dtype=torch.float64)
+        actual = reference.bfloat16()
+        options = dict(rtol=0., atol=0., allow_mixed_dtype=True)
+        check = compare_tensors("gradient", reference, actual, **options)
+        self.assertFalse(check.passed)
+        self.assertEqual(check.metrics["mismatched"], 1)
+        self.assertEqual(check.metrics["reference_dtype"], "torch.float64")
+        self.assertEqual(check.metrics["actual_dtype"], "torch.bfloat16")
+        self.assertEqual(check.metrics["max_abs_error"], 2 ** -12)
+        self.assertTrue(compare_tensors("gradient", reference, actual, **dict(options, atol=2 ** -12)).passed)
+        self.assertFalse(compare_tensors("gradient", reference, actual[:1], **options).passed)
+        nan = torch.full_like(actual, float("nan"))
+        self.assertFalse(compare_tensors("gradient", reference, nan, **options).passed)
+        for left, right in ((reference, actual.long()), (reference.long(), actual), (reference, actual.cfloat())):
+            with self.subTest(left=left.dtype, right=right.dtype), self.assertRaises(TypeError):
+                compare_tensors("gradient", left, right, **options)
+        with self.assertRaisesRegex(TypeError, "allow_mixed_dtype"):
+            compare_tensors("gradient", reference, actual, rtol=0., atol=0., allow_mixed_dtype=1)
+
     def test_records_nonfinite_and_checks_relative_to_reference(self):
         import torch
 

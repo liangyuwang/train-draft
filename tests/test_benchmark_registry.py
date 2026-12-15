@@ -89,6 +89,22 @@ class BenchmarkRegistryTests(unittest.TestCase):
                 else:
                     self.assertEqual(candidate["candidate"], "reverse")
 
+    def test_optional_overrides_are_scoped_to_the_declaring_workload(self):
+        entry = dict(NAMED, parameters={"dtype": "float32"})
+        other = dict(entry, name="other", workload="other.sum")
+        manifest = {"schema_version": 1, "benchmarks": [entry, other]}
+        optional = {"reference_dtype": str, "performance_baseline": str}
+        self.registry.register("other.sum", sum_case, candidates=["reverse"], optional_parameters=optional)
+        for key, value in (("reference_dtype", "float64"), ("performance_baseline", "reverse")):
+            patch = {"parameters": {key: value}}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "existing settings"):
+                self.registry.resolve(manifest, name="order", overrides=patch)
+            point, = self.registry.resolve(manifest, name="other", overrides=patch)
+            self.assertEqual(point.definition.parameters[key], value)
+            with self.assertRaisesRegex(ValueError, "preserve the types"):
+                self.registry.resolve(manifest, name="other", overrides={"parameters": {key: True}})
+        self.assertEqual(entry["parameters"], {"dtype": "float32"})
+
     def test_named_overrides_merge_existing_settings_for_one_run(self):
         suite = run_manifest(self.path, registry=self.registry, name="blocks", seeds=[3],
                              overrides={"parameters": {"count": 2}, "variable": {"size": [1, 3]}})
@@ -98,6 +114,48 @@ class BenchmarkRegistryTests(unittest.TestCase):
         points = self.registry.resolve(self.path, name="blocks")
         self.assertEqual([p.value for p in points], [4, 2])
         self.assertEqual(points[0].definition.parameters, NAMED["parameters"])
+
+    def test_memory_manifest_uses_the_same_schema_and_isolated_settings_as_a_file(self):
+        document = json.loads(self.path.read_text(encoding="utf-8"))
+        points = self.registry.resolve(document)
+        self.assertEqual(points, self.registry.resolve(self.path))
+        report, = run_manifest(document, registry=self.registry, name="blocks", verify_timed=True,
+                               overrides={"parameters": {"count": 2}, "variable": {"size": [1, 3]}}).reports
+        self.assertEqual(report.conditions["parameters"], {"count": 2, "step": 2})
+        self.assertEqual(document["benchmarks"], [NAMED, SWEEP])
+        document["benchmarks"][0]["parameters"]["step"] = 8
+        document["benchmarks"][1]["fixed"]["offset"] = 9
+        self.assertEqual(points[0].definition.parameters["step"], 2)
+        self.assertEqual(points[1].definition.fixed["offset"], 3)
+
+    def test_invalid_memory_manifest_rejects_every_entry_before_selection(self):
+        for item in (NAMED, {**SWEEP, "unexpected": False}, {**SWEEP, "parameters": {"count": 3.0}},
+                     {**SWEEP, "variable": {"size": (1, 2)}}, {**SWEEP, "workload": "unknown"}):
+            document = {"schema_version": 1, "benchmarks": [NAMED, item]}
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                self.registry.resolve(document, name="order")
+
+    def test_workload_filter_keeps_sweep_order_and_only_builds_selected_points_once(self):
+        sweep = {**SWEEP, "workload": "integer.blocks"}
+        self.path.write_text(json.dumps({"schema_version": 1, "benchmarks": [NAMED, sweep]}), encoding="utf-8")
+        registry = BenchmarkRegistry()
+        registry.register("integer.sum", lambda *args, **kw: self.fail("Built excluded case"), candidates=["reverse"])
+        registry.register("integer.blocks", sum_case)
+        suite = run_manifest(self.path, registry=registry, workloads=iter(["integer.blocks"] * 2), seeds=[2, 7])
+        self.assertEqual([(r.conditions["seed"], r.conditions["comparison"]["candidate"]["size"])
+                          for r in suite.reports], [(2, 4), (2, 2), (7, 4), (7, 2)])
+        with self.assertRaisesRegex(ValueError, "No matching workloads.*order"):
+            registry.resolve(self.path, name="order", workloads=["integer.blocks"])
+
+    def test_invalid_or_unmatched_workload_filter_does_not_run_the_full_suite(self):
+        self.registry.register("integer.other", sum_case)
+        for workloads, error, message in (("integer.sum", TypeError, "iterable"),
+                                          ([], ValueError, "nonempty"),
+                                          ([1], ValueError, "identifier"),
+                                          (["integer.sum", "missing"], ValueError, "Unknown workloads.*missing"),
+                                          (["integer.other"], ValueError, "No matching workloads")):
+            with self.subTest(workloads=workloads), self.assertRaisesRegex(error, message):
+                run_manifest(self.path, registry=self.registry, workloads=workloads)
 
     def test_factory_exclusions_preserve_other_points_and_declared_comparisons(self):
         def factory(point, *, seed, device):
@@ -214,6 +272,11 @@ class BenchmarkRegistryTests(unittest.TestCase):
         registry.register("integer.sum", factory, validate=validate, candidates=["reverse"])
         with self.assertRaisesRegex(ValueError, "blocks.*unsupported size"):
             run_manifest(self.path, registry=registry, name="order")
+        registry.register("other", factory, candidates=["reverse"])
+        self.path.write_text(json.dumps({"schema_version": 1, "benchmarks": [{**NAMED, "workload": "other"}, SWEEP]}),
+                             encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "blocks.*unsupported size"):
+            run_manifest(self.path, registry=registry, workloads=["other"])
 
     def test_a_sweep_cannot_silently_drop_the_candidate(self):
         def factory(point, *, seed, device):

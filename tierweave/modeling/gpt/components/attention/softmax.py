@@ -46,7 +46,8 @@ Implementation index (slot: attention; names are registry selections):
         training only; explicit group/handle and TE training adapter;
         p2p/all_gather/a2a; dropout=0; no FP8.
 
-Helpers: _attention shares auto/SDPA/eager construction; _check_flash_attention_input
+Helpers: attention_reference_tokens maps global eager results to CP/SP token rows.
+_attention shares auto/SDPA/eager construction; _check_flash_attention_input
 and _check_flash_attention_tensor guard FA inputs; _check_flash_attention4_tensor
 adds FA4 checks. _causal_context_attention exchanges K/V for CP and joint TP × CP;
 _AttentionMesh validates and binds the TP rows and CP columns. Native TE preparation and
@@ -80,7 +81,7 @@ from .....communication.binding import BoundCommunication, bind_communication
 from .....communication.backends.torch_distributed import group_device
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
-from ..registry import register_component
+from ..registry import ComponentBenchmark, register_component
 from ..utils import (
     _validate_process_group,
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
@@ -88,6 +89,119 @@ from ..utils import (
 
 
 CAUSAL_SOFTMAX_OPERATION = "causal_softmax_attention.v1"
+_FA2_CAPABILITY_MAJORS = (8, 9)
+_FA4_CAPABILITY_MAJORS = (9, 10)
+
+
+def _flash_config_issue(name: str, config: GPTConfig) -> str | None:
+    head_size = config.hidden_size // config.num_heads
+    if name == "flash_attn":
+        if head_size > 256 or (head_size > 192 and config.dropout != 0):
+            return "flash_attn requires head dimension <= 256 and dropout=0 for dimensions > 192"
+    elif name == "flash_attn4":
+        if not 8 <= head_size <= 128 or head_size % 8:
+            return "flash_attn4 requires head dimension 8..128 divisible by 8"
+        if config.dropout != 0:
+            return "flash_attn4 requires dropout=0; its public training API has no dropout argument"
+    return None
+
+
+def check_attention_candidate(name: str, torch: Any, *, config: GPTConfig) -> tuple[str, str] | None:
+    """Check optional local kernels on the target device before constructing a module or block."""
+    if name not in ("flash_attn", "flash_attn4"):
+        return None
+    issue = _flash_config_issue(name, config)
+    if issue is not None:
+        return "not_applicable", issue
+    majors = _FA2_CAPABILITY_MAJORS if name == "flash_attn" else _FA4_CAPABILITY_MAJORS
+    if torch.version.hip is not None or torch.cuda.get_device_capability()[0] not in majors:
+        return "unavailable", f"{name} requires NVIDIA CUDA with compute capability major in {majors}"
+    return None
+
+
+def attention_state_shapes(config: GPTConfig) -> dict[str, tuple[int, ...]]:
+    """Canonical direct QKV and output projection parameters."""
+    width = config.hidden_size
+    shapes = {}
+    for projection, outputs in (("qkv", 3 * width), ("projection", width)):
+        shapes[f"{projection}.weight"] = (outputs, width)
+        if config.bias:
+            shapes[f"{projection}.bias"] = (outputs,)
+    return shapes
+
+
+def attention_reference_tokens(
+    sequence_length: int, *, tp_size: int = 1, tp_rank: int = 0, cp_size: int = 1, cp_rank: int = 0,
+    sequence_parallel: bool = False, layout: str = "contiguous",
+) -> slice | tuple[int, ...]:
+    """Map global sequence positions to one local call using group-local ranks.
+
+    TP alone replicates tokens. CP splits the sequence first, then SP splits
+    each CP chunk across its TP row. DualChunkSwap pairs two mirrored chunks
+    per CP rank. Apply this selection *after* full causal attention and its
+    backward so every rank observes all required history and contributions.
+    """
+    if type(sequence_length) is not int or sequence_length < 1:
+        raise ValueError("sequence_length must be a positive integer")
+    for axis, size, rank in (("tp", tp_size, tp_rank), ("cp", cp_size, cp_rank)):
+        if type(size) is not int or type(rank) is not int or not 0 <= rank < size:
+            raise ValueError(f"Expected 0 <= {axis}_rank < {axis}_size with integer coordinates")
+    if type(sequence_parallel) is not bool:
+        raise TypeError("sequence_parallel must be a bool")
+    if layout == "dual_chunk_swap":
+        if sequence_parallel:
+            raise ValueError("DualChunkSwap requires CP without sequence parallelism")
+        width, remainder = divmod(sequence_length, 2 * cp_size)
+        if remainder:
+            raise ValueError("DualChunkSwap requires sequence_length divisible by twice the CP size")
+        start = cp_rank * width
+        stop = sequence_length - start
+        return (*range(start, start + width), *range(stop - width, stop))
+    if layout != "contiguous":
+        raise ValueError("layout must be contiguous or dual_chunk_swap")
+    parts = tp_size if sequence_parallel else 1
+    width, remainder = divmod(sequence_length, cp_size * parts)
+    if remainder:
+        raise ValueError("Contiguous attention requires equal CP and SP sequence chunks")
+    start = (cp_rank * parts + (tp_rank if sequence_parallel else 0)) * width
+    return slice(start, start + width)
+
+
+def attention_formula(hidden, weights, *, num_heads):
+    """Uncached, dropout-free causal attention with explicit FP32 scores."""
+    import torch
+    from torch.nn.functional import linear
+
+    projected = linear(hidden, weights["qkv.weight"], weights.get("qkv.bias"))
+    q, k, v = (part.unflatten(-1, (num_heads, -1)).transpose(1, 2)
+               for part in projected.chunk(3, dim=-1))
+    scores = (q.float() @ k.float().transpose(-1, -2)) * (q.shape[-1] ** -0.5)
+    length = hidden.shape[1]
+    future = torch.ones((length, length), device=scores.device, dtype=torch.bool).triu(1)
+    probabilities = scores.masked_fill(future, -float("inf")).softmax(-1)
+    attended = (probabilities.to(v.dtype) @ v).transpose(1, 2).flatten(2)
+    return linear(attended, weights["projection.weight"], weights.get("projection.bias"))
+
+
+def _causal_inputs(shape, *, num_heads=4, bias=True):
+    _, length, width = shape
+    config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, hidden_size=width,
+                       num_heads=num_heads, bias=bias, dropout=0.0)
+    return dict(config=config, state_shapes=attention_state_shapes(config), weight_scale=width ** -0.5,
+                formula=partial(attention_formula, num_heads=num_heads),
+                check_candidate=partial(check_attention_candidate, config=config),
+                parameter_schema="attention.qkv_projection.v1",
+                parameter_layout_recipe="attention.qkv_projection.direct.v1",
+                conditions={"num_heads": num_heads, "bias": bias, "dropout": config.dropout,
+                            "causal": True, "cache": False},
+                timing_scope="completed local full-sequence causal attention")
+
+
+_CAUSAL_BENCHMARK = ComponentBenchmark(
+    name="causal_attention_training", workload="attention.causal.training", reference="eager",
+    modes=("training",), reference_modes=("training", "prefill", "decode"), inputs=_causal_inputs,
+    defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "num_heads": 4, "dtype": "float32"},
+)
 
 
 def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: AttentionState,
@@ -208,7 +322,7 @@ def sdpa_attention(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "eager", modes=("training", "prefill", "decode"), backend="torch",
-    operation=CAUSAL_SOFTMAX_OPERATION,
+    operation=CAUSAL_SOFTMAX_OPERATION, benchmark=_CAUSAL_BENCHMARK,
     contracts=_matching_contracts(
         "tierweave.attention.eager", modes=("training", "prefill", "decode"),
         forward_guarantees=lambda dtype: {
@@ -387,12 +501,13 @@ def _check_flash_attention_tensor(qkv: Any) -> None:
         raise ValueError("flash_attn attention requires NVIDIA CUDA tensors")
     if qkv.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("flash_attn attention requires FP16/BF16 QKV; use matching weights or autocast")
-    if torch.cuda.get_device_capability(qkv.device)[0] not in (8, 9):
+    if torch.cuda.get_device_capability(qkv.device)[0] not in _FA2_CAPABILITY_MAJORS:
         raise ValueError("flash_attn attention currently supports CUDA-capable NVIDIA GPUs")
 
 
 @register_component(
     "attention", "flash_attn", modes=("training", "prefill"), backend="flash_attn",
+    operation=CAUSAL_SOFTMAX_OPERATION,
     contracts=_matching_contracts(
         "tierweave.attention.flash_attn2", modes=("training", "prefill"), dtypes=("float16", "bfloat16"),
         forward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"},
@@ -417,8 +532,9 @@ def flash_attention(config: GPTConfig) -> Any:
     if not isinstance(config, GPTConfig):
         raise TypeError("config must be a GPTConfig")
     head_size = config.hidden_size // config.num_heads
-    if head_size > 256 or (head_size > 192 and config.dropout != 0):
-        raise ValueError("flash_attn requires head dimension <= 256 and dropout=0 for dimensions > 192")
+    issue = _flash_config_issue("flash_attn", config)
+    if issue is not None:
+        raise ValueError(issue)
 
     try:
         from flash_attn import flash_attn_qkvpacked_func
@@ -1078,7 +1194,7 @@ def _check_flash_attention4_tensor(qkv: Any) -> None:
         raise ValueError("flash_attn4 attention requires NVIDIA CUDA tensors")
     if qkv.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("flash_attn4 attention requires FP16/BF16 QKV; use matching weights or autocast")
-    if torch.cuda.get_device_capability(qkv.device)[0] not in (9, 10):
+    if torch.cuda.get_device_capability(qkv.device)[0] not in _FA4_CAPABILITY_MAJORS:
         raise ValueError("flash_attn4 attention currently supports CUDA-capable NVIDIA GPUs")
     if qkv.device.index != torch.cuda.current_device():
         raise ValueError("flash_attn4 attention requires the input device to be the current CUDA device")
@@ -1086,6 +1202,7 @@ def _check_flash_attention4_tensor(qkv: Any) -> None:
 
 @register_component(
     "attention", "flash_attn4", modes=("training", "prefill"), backend="flash_attn4",
+    operation=CAUSAL_SOFTMAX_OPERATION,
     contracts=_matching_contracts(
         "tierweave.attention.flash_attn4", modes=("training", "prefill"), dtypes=("float16", "bfloat16"),
         forward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"},
@@ -1112,10 +1229,9 @@ def flash_attention4(config: GPTConfig) -> Any:
     if not isinstance(config, GPTConfig):
         raise TypeError("config must be a GPTConfig")
     head_size = config.hidden_size // config.num_heads
-    if not 8 <= head_size <= 128 or head_size % 8:
-        raise ValueError("flash_attn4 requires head dimension 8..128 divisible by 8")
-    if config.dropout != 0:
-        raise ValueError("flash_attn4 requires dropout=0; its public training API has no dropout argument")
+    issue = _flash_config_issue("flash_attn4", config)
+    if issue is not None:
+        raise ValueError(issue)
 
     try:
         from flash_attn.cute import flash_attn_func
@@ -1260,4 +1376,5 @@ __all__ = ("auto_attention", "sdpa_attention", "eager_attention", "flash_attenti
            "flashinfer_fp8_attention", "flashinfer_nvfp4_attention",
            "flashinfer_fp8_quantized_attention", "flashinfer_nvfp4_quantized_attention",
            "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",
-           "build_torch_tensor_parallel_attention")
+           "build_torch_tensor_parallel_attention", "attention_formula", "attention_state_shapes",
+           "check_attention_candidate", "attention_reference_tokens")

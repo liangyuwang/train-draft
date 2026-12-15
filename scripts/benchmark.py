@@ -1,6 +1,7 @@
 """Compare numerical accuracy and wall time. Select a declaration or an interactive case.
 
     python scripts/benchmark.py list
+    python scripts/benchmark.py run --builtin --format text
     python scripts/benchmark.py run --name nanogpt_training --format text
     python scripts/benchmark.py run --name weight_prefetch --override '{"variable":{"engine.prefetch_depth":[1,3]}}'
     python scripts/benchmark.py rms-norm --shape 2 8 64
@@ -30,15 +31,18 @@ def arguments(argv=None):
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="case", required=True)
-    listing = commands.add_parser("list", help="Validate and list example experiments or a custom file")
+    builtin_help = "Use component defaults or select built-in workloads from a supplied manifest"
+    manifest_help = "Defaults to component declarations with --builtin, otherwise examples/benchmarking/defaults.json"
+    listing = commands.add_parser("list", help="Validate and list built-in, example or custom experiments")
+    listing.add_argument("--builtin", action="store_true", help=builtin_help)
     listing.add_argument("--format", choices=("text", "json"), default="text")
-    listing.add_argument("manifest", nargs="?", type=Path, help="Defaults to examples/benchmarking/defaults.json")
+    listing.add_argument("manifest", nargs="?", type=Path, help=manifest_help)
     options = commands.add_parser("options", help="Inspect training options or compare two JSON configurations")
     options.add_argument("registry", choices=("training", "offload", "precision"))
     options.add_argument("--reference", help="Reference JSON object, defaults to registry defaults")
     options.add_argument("--candidate", help="Candidate JSON object, omit to print the registry schema")
     for name, description in (
-        ("run", "Run example experiments or a custom file"),
+        ("run", "Run built-in, example or custom experiments"),
         ("rms-norm", "Compare registered RMSNorm implementations"),
         ("attention-training", "Compare causal attention forward and backward"),
         ("prefix-reuse", "Compare independent prefill and explicit KV fork on a small FP32 GPT"),
@@ -53,7 +57,8 @@ def arguments(argv=None):
         command.add_argument("--seed", type=int, default=2026, help="Seed for weights and inputs")
         command.add_argument("--format", choices=("text", "json"), default="json")
         if name == "run":
-            command.add_argument("manifest", nargs="?", type=Path, help="Defaults to examples/benchmarking/defaults.json")
+            command.add_argument("--builtin", action="store_true", help=builtin_help)
+            command.add_argument("manifest", nargs="?", type=Path, help=manifest_help)
             command.add_argument("--override", help="JSON replacements for fields of a single named experiment")
             command.add_argument("--name", help="Run one named experiment, including every sweep value")
             continue
@@ -80,6 +85,9 @@ def arguments(argv=None):
         else:
             command.add_argument("--shape", type=int, nargs=3, metavar=("B", "Q", "H"), default=(2, 8, 64))
             command.add_argument("--dtype", choices=("float16", "bfloat16", "float32", "float64"), default="float32")
+            command.add_argument("--reference-dtype", choices=("float16", "bfloat16", "float32", "float64"),
+                                 help="Default to FP32 for half precision, otherwise the measured dtype")
+            command.add_argument("--performance-baseline", help="Timed implementation for relative speeds")
             if name == "rms-norm":
                 command.add_argument("--mode", choices=("training", "prefill", "decode"), default="training")
             else:
@@ -130,7 +138,6 @@ def source_metadata(root: Path):
 
 
 def _interactive(args):
-    from examples.benchmarking import catalog
     from tierweave.benchmarking import BenchmarkNotApplicable, BenchmarkReport, BenchmarkUnavailable, run_benchmark
 
     def measure(case, candidates):
@@ -139,6 +146,21 @@ def _interactive(args):
 
     options = {"device": args.device, "seed": args.seed}
     options.update({k: getattr(args, k) for k in ("rtol", "atol") if getattr(args, k) is not None})
+    if args.case in ("rms-norm", "attention-training"):
+        from tierweave.benchmarking import get_benchmark
+        from tierweave.modeling import gpt
+
+        if args.case == "rms-norm":
+            bench = get_benchmark(gpt, "norm.rms")
+            options["mode"] = args.mode
+        else:
+            bench = get_benchmark(gpt, "attention.causal.training")
+            options["num_heads"] = args.heads
+        return measure(bench.case(shape=tuple(args.shape), dtype=args.dtype, reference_dtype=args.reference_dtype,
+                                  performance_baseline=args.performance_baseline, **options), bench.candidates)
+
+    from examples.benchmarking import catalog
+
     if args.case == "training-step":
         case = catalog.training_step_case(workload=args.workload, option=args.option, reference=args.reference,
                                           candidate=args.candidate, microbatches=args.microbatches,
@@ -160,30 +182,44 @@ def _interactive(args):
                 )
             return measure(case, ("fork",))
         raise RuntimeError("Prefix workload suppressed an execution error")
-    if args.case == "rms-norm":
-        case = catalog.rms_norm_case(shape=tuple(args.shape), dtype=args.dtype, mode=args.mode, **options)
-        return measure(case, catalog.rms_norm_candidates())
-    case = catalog.attention_training_case(shape=tuple(args.shape), dtype=args.dtype, num_heads=args.heads, **options)
-    return measure(case, catalog.attention_training_candidates())
+    raise ValueError(f"Unknown interactive benchmark {args.case!r}")
 
 
 def _experiments(args):
-    from examples.benchmarking.catalog import DEFAULTS, build_registry
-    from tierweave.benchmarking import run_manifest
+    from tierweave.benchmarking import BenchmarkRegistry, list_benchmarks, register_benchmarks, run_manifest
+    from tierweave.modeling import gpt
 
-    registry = build_registry()
-    path = args.manifest or DEFAULTS
-    if args.case == "list":
+    if args.builtin and args.manifest is None:
+        registry = BenchmarkRegistry()
+        benchmarks = register_benchmarks(registry, gpt)
+        manifest = {"schema_version": 1, "benchmarks": [bench.default_experiment() for bench in benchmarks]}
+        label = "builtin"
+    else:
+        from examples.benchmarking.catalog import DEFAULTS, build_registry
+
+        registry = build_registry()
+        manifest = args.manifest or DEFAULTS
         label = str(args.manifest) if args.manifest else DEFAULTS.relative_to(ROOT).as_posix()
-        items = [{"manifest": label, "name": point.definition.name,
-                  "workload": point.definition.workload, "label": point.label}
-                 for point in registry.resolve(path)]
+        benchmarks = list_benchmarks(gpt) if args.builtin else ()
+    workloads = {bench.workload: bench for bench in benchmarks} if args.builtin else None
+    if args.case == "list":
+        items = []
+        for point in registry.resolve(manifest, workloads=workloads):
+            spec = point.definition
+            row = {"manifest": label, "name": spec.name, "workload": spec.workload, "label": point.label}
+            if workloads is not None:
+                bench = workloads[spec.workload]
+                row.update(operation=bench.operation, reference=bench.reference, candidates=list(spec.candidates))
+            items.append(row)
         if args.format == "json":
             return True, items
+        if args.builtin:
+            return True, "\n".join(f"{row['manifest']}  {row['label']}  {row['workload']}  "
+                                   f"{row['reference']} -> {', '.join(row['candidates'])}" for row in items)
         return True, "\n".join(f"{row['manifest']}  {row['label']}" for row in items)
 
     source = source_metadata(ROOT)
-    result = run_manifest(path, registry=registry, name=args.name, overrides=args.override,
+    result = run_manifest(manifest, registry=registry, name=args.name, overrides=args.override, workloads=workloads,
                           seeds=(args.seed,), device=args.device, warmup=args.warmup,
                           repeats=args.repeats, verify_timed=True)
     if args.format == "text":
@@ -223,7 +259,9 @@ def main(argv=None) -> int:
             report = _interactive(args)
         body = report.to_dict()
         if args.min_speedup is not None:
-            ratios = [r["median_speedup"] for r in body["results"] if r["status"] in ("passed", "mismatch")]
+            ratios = [r["median_speedup"] for r in body["results"]
+                      if r["candidate"] != body["performance_baseline"] and r["seconds"]
+                      and r["status"] in ("reference", "passed", "mismatch")]
             body["min_speedup"] = args.min_speedup
             body["performance_passed"] = bool(ratios) and all(
                 ratio is not None and ratio >= args.min_speedup for ratio in ratios)

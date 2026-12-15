@@ -56,7 +56,8 @@ with implementations of the same mathematical family together; see the
 | Generic graph certification and inert execution descriptions | `compiler` |
 | Configuration schemas and declared capability metadata | `configuration` |
 | Editable sample experiments | [`examples/benchmarking/defaults.json`](../../examples/benchmarking/defaults.json) |
-| Workload factories, inputs, reference calculations and operation-specific checks | Caller code or [`examples/benchmarking/`](../../examples/benchmarking/README.md) |
+| Built-in comparison declarations, input setup and independent equations | The operation's own [component registration](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison) |
+| Composed workloads, workflow-specific inputs and reference calculations | Caller code or [`examples/benchmarking/`](../../examples/benchmarking/README.md) |
 | Benchmark schema, workload registration, suite execution, timing, scoring and structured reports | [`tierweave.benchmarking`](../../tierweave/benchmarking/README.md) |
 | Model computation and kernel input/layout requirements | `modeling` |
 | Reusable native computation, quantization and operand-layout implementations | `modeling/backends` |
@@ -541,7 +542,9 @@ Framework source and package READMEs must not link to or direct readers to
 `examples/`. Model examples and documentation should link to the framework APIs
 and source maps they explain.
 
-Keep benchmark declarations and workload code outside production packages.
+Keep experiment files and benchmark execution outside production packages.
+Component registrations may declare comparison defaults and a trusted input
+factory. Keep the factory dormant during import and ordinary model execution.
 Document maintained comparisons in the [coverage inventory](../benchmarking.md)
 and link their settings and reference calculations from the
 [benchmark examples](../../examples/benchmarking/README.md).

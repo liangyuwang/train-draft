@@ -1,4 +1,38 @@
-# Benchmark the nanoGPT examples
+# Benchmark components and nanoGPT
+
+## Run the built-in comparisons
+
+From the repository root, list or run all configured built-in comparisons.
+Listing works without PyTorch. Measurement uses PyTorch on CPU by default.
+
+```sh
+python scripts/benchmark.py list --builtin
+python scripts/benchmark.py run --builtin --format text
+python scripts/benchmark.py run --builtin --name moe_swiglu --override '{"parameters":{"num_experts":8,"top_k":2}}' --format text
+python scripts/benchmark.py run --builtin --name rms_norm_training --override '{"parameters":{"mode":"decode","sequence_length":1}}' --format text
+python scripts/benchmark.py run --builtin --name causal_attention_training --override '{"parameters":{"dtype":"bfloat16","reference_dtype":"float32","performance_baseline":"sdpa"}}' --format text
+```
+
+With no file, `--builtin` discovers all nine [GPT component comparisons](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
+directly from their registrations. These cover learned embeddings, causal
+attention, Gated DeltaNet, GELU and SwiGLU in dense and routed FFNs,
+RMSNorm and the vocabulary head. Adding a declared operation and a candidate
+requires no catalog or JSON changes. With a file, `--builtin` validates the
+entire manifest before selecting its built-in entries. The baseline must match
+the declaration. The mixed [default suite](defaults.json) retains its editable
+sample settings for these comparisons.
+The [Transformer block](workloads/transformer_block.py) composes several
+operations here and runs with `--name transformer_block_training`.
+
+The last command checks each BF16 implementation against an untimed FP32
+eager result, then compares passing BF16 timings against SDPA. Eager itself
+also participates in the BF16 timing group. See the
+[comparison rules](../../docs/benchmarking.md#numerical-references-and-performance-baselines)
+for default precision, ranking and parallel references. This is an accuracy
+check and can exit with a mismatch, as in the
+[BF16 CPU record](../../docs/validation.md#logical-references-and-mixed-precision).
+
+## Run nanoGPT experiments
 
 Start with the same [nanoGPT model](../model/nanogpt/README.md) used by
 [training](../training/README.md) and [generation](../inference/README.md).
@@ -67,7 +101,7 @@ Use the same hardware and software stack when interpreting speedups.
 | `dense_ffn_gelu`, `dense_ffn_swiglu` | Local projections and activation, comparing implementations of each FFN separately |
 | `moe_gelu`, `moe_swiglu` | All-expert evaluation versus sparse dispatch using the same top-k router, expert weights and activation |
 | `lm_head_training` | Untied, bias-free projection to the full vocabulary before loss or sampling |
-| `transformer_block_training` | Eager versus SDPA in one complete pre-norm block with a fixed FFN and both residual paths |
+| `transformer_block_training` | Eager versus eligible local attention kernels in one complete pre-norm block with a fixed FFN and both residual paths |
 | `gradient_storage` | FP32 and BF16 gradient accumulation and rounding |
 | `adamw_update` | One CPU AdamW group update from nonzero moments, compared with unfused PyTorch |
 | `activation_recomputation` | A complete GPT AdamW step with retained activations versus recomputation |

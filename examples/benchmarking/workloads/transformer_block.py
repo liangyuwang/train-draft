@@ -1,13 +1,17 @@
 """Compare causal attention backends inside a complete local GPT training block."""
 from __future__ import annotations
 
-from ._component import _local_contract, activation_shape, local_module_case
-from .attention import attention_formula, attention_state_shapes
-from .dense_ffn import dense_formula, dense_state_shapes
-from .rms_norm import rms_norm_formula
+from functools import partial
+
 from tierweave.benchmarking import BenchmarkCase
+from tierweave.benchmarking.modules import activation_shape, local_contract, local_module_case
+from tierweave.modeling import gpt
 from tierweave.modeling.gpt import GPTConfig, bind_component_contract, get_component_info, use_components
-from tierweave.modeling.gpt.components.attention.softmax import CAUSAL_SOFTMAX_OPERATION
+from tierweave.modeling.gpt.components.attention.softmax import (
+    CAUSAL_SOFTMAX_OPERATION, attention_formula, attention_state_shapes, check_attention_candidate,
+)
+from tierweave.modeling.gpt.components.ffn.dense import dense_formula, dense_state_shapes
+from tierweave.modeling.gpt.components.norm.rms import rms_norm_formula
 
 
 def transformer_block_case(*, shape: tuple[int, int, int] = (2, 8, 64), num_heads: int = 4,
@@ -34,8 +38,8 @@ def transformer_block_case(*, shape: tuple[int, int, int] = (2, 8, 64), num_head
     @use_components(mlp=activation, norm="rms_norm")
     def build_module(builder):
         block = builder.block(0)
-        norm_contract = _local_contract(get_component_info("norm", "rms_norm"), "training", dtype)
-        mlp_contract = _local_contract(get_component_info("mlp", activation), "training", dtype)
+        norm_contract = local_contract(get_component_info("norm", "rms_norm"), "training", dtype)
+        mlp_contract = local_contract(get_component_info("mlp", activation), "training", dtype)
         for norm in (block.attention_norm, block.mlp_norm):
             bind_component_contract(norm, norm_contract.name)
         bind_component_contract(block.mlp, mlp_contract.name)
@@ -50,7 +54,9 @@ def transformer_block_case(*, shape: tuple[int, int, int] = (2, 8, 64), num_head
         return residual + dense_formula(normalized, {key: weights[f"mlp.{key}"] for key in mlp}, activation)
 
     return local_module_case(
+        gpt,
         case_name="transformer_block.training", variable="attention", build_module=build_module,
+        check_candidate=partial(check_attention_candidate, config=config),
         kind="attention", operation=CAUSAL_SOFTMAX_OPERATION, reference="eager",
         config=config, shape=shape, dtype=dtype, device=device, mode="training",
         seed=seed, rtol=rtol, atol=atol, parameter_schema="attention.qkv_projection.v1",

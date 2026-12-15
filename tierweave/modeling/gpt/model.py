@@ -19,6 +19,11 @@ class PagedDecodeGraph(NamedTuple):
     cache_checks: tuple[tuple[str, str, Any], ...]
 
 
+def component_builder(config: GPTConfig, kind: str, name: str) -> GPTBuilder:
+    """Select one registered implementation while keeping the other block defaults."""
+    return GPTBuilder(config, GPTComponents(**{kind: name}), build_transformer_block)
+
+
 def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
     """Default pre-norm residual block; other factories own their connections."""
     from torch import nn
@@ -347,4 +352,5 @@ def build_gpt(
     return model
 
 
-__all__ = ("build_gpt", "build_transformer_block", "build_sequential_gpt", "build_pipeline_gpt", "PagedDecodeGraph")
+__all__ = ("build_gpt", "build_transformer_block", "build_sequential_gpt", "build_pipeline_gpt",
+           "component_builder", "PagedDecodeGraph")

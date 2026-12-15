@@ -24,6 +24,7 @@ class InferenceStageDeclarationTests(unittest.TestCase):
     def test_discover_registered_attention_and_report_missing_dependency(self):
         with patch.dict("sys.modules", {"torch": None}):
             self.assertTrue({"eager", "sdpa"}.issubset(stages.decode_candidates()))
+            self.assertTrue({"flash_attn", "flash_attn4"}.isdisjoint(stages.decode_candidates()))
             case = stages.decode_case(batch_size=2, prompt_length=5, page_size=4, steps=2)
             report = run_benchmark(case, ["sdpa"], repeats=1, verify_timed=True)
         self.assertEqual([r.status for r in report.results], ["unavailable", "not_run"])

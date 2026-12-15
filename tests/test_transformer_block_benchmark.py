@@ -4,9 +4,9 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
-from examples.benchmarking.workloads.attention import attention_training_candidates
 from examples.benchmarking.workloads.transformer_block import transformer_block_case
-from tierweave.benchmarking import run_benchmark
+from tierweave.benchmarking import get_benchmark, run_benchmark
+from tierweave.modeling import gpt
 from tierweave.modeling.gpt import GPTBuilder
 
 
@@ -21,11 +21,12 @@ class TransformerBlockBenchmarkTests(unittest.TestCase):
         import torch
 
         rng = torch.get_rng_state()
+        candidates = get_benchmark(gpt, "attention.causal.training").candidates
         for activation, bias in (("gelu", True), ("swiglu", False)):
             with self.subTest(activation=activation, bias=bias):
                 case = transformer_block_case(shape=(2, 4, 12), num_heads=3, intermediate_size=17,
                                               activation=activation, bias=bias)
-                report = run_benchmark(case, attention_training_candidates(), warmup=1, repeats=2, verify_timed=True)
+                report = run_benchmark(case, candidates, warmup=1, repeats=2, verify_timed=True)
                 self.assertEqual(report.variable, "attention")
                 self.assertEqual(report.conditions["activation"], activation)
                 self.assertEqual(report.conditions["intermediate_size"], 17)

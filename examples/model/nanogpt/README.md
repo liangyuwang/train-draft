@@ -24,8 +24,8 @@ selected-top-k softmax. The [GPT-2-sized MoE configuration](configs/gpt2-moe.jso
 keeps the 12-layer, 12-head, 768-wide decoder and routes each token to two of
 four experts in every layer.
 
-`build_local_moe(config, num_experts=..., top_k=...)` also builds that routed
-layer on its own from a `GPTConfig`. Choose a positive expert count and
+Import `build_local_moe` from [`tierweave.modeling.gpt.components.ffn`](../../../tierweave/modeling/gpt/components/ffn/README.md#compare-dense-and-routed-ffns)
+to build the same routed layer from a `GPTConfig`. Choose a positive expert count and
 `1 <= top_k <= num_experts`. The default expert factory builds a GELU MLP.
 An optional `expert_factory` receives the same config and must return a fresh
 module preserving the hidden width for each expert, including empty token

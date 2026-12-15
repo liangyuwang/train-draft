@@ -25,15 +25,37 @@ from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
-from ..registry import register_component
+from ..registry import ComponentBenchmark, register_component
 from ..utils import _validate_liger_tensors
 
 
 RMS_NORM_OPERATION = "rms_norm.v1"
 
 
+def rms_norm_formula(hidden, weight, eps):
+    """Independent scale-vector equation with an explicit FP32 reduction."""
+    values = hidden.float()
+    inverse_rms = (values.square().mean(-1, keepdim=True) + eps).rsqrt()
+    return (values * inverse_rms).to(hidden.dtype) * weight
+
+
+def _rms_inputs(shape, *, eps=1e-5):
+    config = GPTConfig(vocab_size=1, hidden_size=shape[-1], num_heads=1, norm_eps=eps)
+    return dict(config=config, state_shapes={"weight": (config.hidden_size,)},
+                formula=lambda hidden, weights: rms_norm_formula(hidden, weights["weight"], eps),
+                parameter_schema="rms_norm.weight.v1", conditions={"eps": eps},
+                timing_scope="completed local RMSNorm")
+
+
+_RMS_BENCHMARK = ComponentBenchmark(
+    name="rms_norm_training", workload="norm.rms", reference="rms_norm",
+    modes=("training", "prefill", "decode"), inputs=_rms_inputs,
+    defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "mode": "training", "dtype": "float32"},
+)
+
+
 @register_component("norm", "rms_norm", backend="torch", dependencies=("torch",),
-                    operation=RMS_NORM_OPERATION,
+                    operation=RMS_NORM_OPERATION, benchmark=_RMS_BENCHMARK,
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.norm.rms_reference",
@@ -125,4 +147,4 @@ def liger_rms_norm(config: GPTConfig) -> Any:
                                     "norm.rms.direct.v1")
 
 
-__all__ = ("rms_norm", "torch_rms_norm", "liger_rms_norm")
+__all__ = ("rms_norm", "torch_rms_norm", "liger_rms_norm", "rms_norm_formula")

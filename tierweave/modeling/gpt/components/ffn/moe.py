@@ -6,6 +6,9 @@ top-k, expert definitions and parameters, mapping EP shards by global expert ID.
 Dispatch and grouped computation change execution, not that global function.
 
 Implementation index (slot: mlp; training/prefill/decode unless noted):
+    build_local_moe (unregistered)
+        Local PyTorch routing with complete dense experts for composition
+        and the routed candidate in both built-in comparisons.
     expert_parallel -> build_expert_parallel_moe
         PyTorch reference; all-to-all dispatch/combine and per-expert compute;
         CPU/Gloo or CUDA/NCCL; explicit EP group/handle and num_experts;
@@ -48,22 +51,156 @@ Exact dependencies, dtypes and constraints are in each register_component record
 """
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, Callable, Mapping
 
-from ...config import GPTConfig
-from .dense import gelu_mlp, swiglu_mlp
+from ...config import ComponentFactory, GPTConfig
+from .dense import dense_formula, dense_functional, dense_state_shapes, gelu_mlp, swiglu_mlp
 from ..contracts import ComponentCommunication, ComponentContract
 from ..precision_recipes import _channel, _matching_contracts
-from ..registry import register_component
+from ..registry import ComponentBenchmark, register_component, resolve_components, use_components
 from .....communication.binding import bind_communication
 from ..utils import _get_component_kernel, _named_parameter_checks, _parameter_check_values, _validate_process_group
 from .....core.communication import GroupSpec
+from .....core.module_effects import declare_composed_forward_rng
 from .....core.parameter_layout import ParameterPack, declare_parameter_layout, get_parameter_view
 from .....core.precision import AdapterComputePrecision
 
 
 GELU_MOE_OPERATION = "gelu_moe.v1"
 SWIGLU_MOE_OPERATION = "swiglu_moe.v1"
+
+
+def _validate_local_routing(num_experts: int, top_k: int) -> None:
+    if type(num_experts) is not int or num_experts < 1:
+        raise ValueError("num_experts must be a positive integer")
+    if type(top_k) is not int or not 1 <= top_k <= num_experts:
+        raise ValueError("top_k must be between one and num_experts")
+
+
+def build_local_moe(config: GPTConfig, *, num_experts: int, top_k: int,
+                    expert_factory: ComponentFactory = gelu_mlp) -> Any:
+    """Build local selected-softmax routing with a fresh dense module per expert."""
+    if not isinstance(config, GPTConfig) or not callable(expert_factory):
+        raise TypeError("Expected a GPTConfig and an expert factory")
+    _validate_local_routing(num_experts, top_k)
+
+    import torch
+    from torch import nn
+
+    class LocalExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
+            self.experts = nn.ModuleDict({str(i): expert_factory(config) for i in range(num_experts)})
+            if len({id(expert) for expert in self.experts.values()}) != num_experts:
+                raise ValueError("Each expert factory call must return a fresh module")
+
+        def forward(self, hidden):
+            rows = hidden.reshape(-1, config.hidden_size)
+            scores, indices = self.router(rows).float().topk(top_k, dim=-1)
+            gates = scores.softmax(dim=-1).to(hidden.dtype)
+            result = torch.zeros_like(rows)
+            for index, expert in self.experts.items():
+                tokens, slots = torch.where(indices == int(index))
+                values = expert(rows.index_select(0, tokens))
+                result = result.index_add(0, tokens, values * gates[tokens, slots, None])
+            return result.reshape_as(hidden)
+
+    module = LocalExperts()
+    return declare_composed_forward_rng(module, module.experts.values())
+
+
+def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
+    """Compare sparse dispatch with all-expert evaluation and an independent dense gate formula."""
+    batch, length, width = shape
+    _validate_local_routing(num_experts, top_k)
+    config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, num_heads=1, hidden_size=width,
+                       intermediate_size=intermediate_size, bias=bias)
+    expert = dense_state_shapes(config, activation)
+
+    def state_shapes():
+        shapes = {"router.weight": (num_experts, width)}
+        for i in range(num_experts):
+            shapes.update({f"experts.{i}.{key}": size for key, size in expert.items()})
+        return shapes
+
+    def expert_weights(weights, i):
+        return {key: weights[f"experts.{i}.{key}"] for key in expert}
+
+    def functional(torch, hidden, weights):
+        flat = hidden.reshape(-1, width)
+        logits = torch.nn.functional.linear(flat, weights["router.weight"])
+        selected, ids = logits.float().topk(top_k, dim=-1)
+        gates = selected.softmax(-1).to(flat.dtype)
+        outputs = torch.stack([dense_functional(torch, flat, expert_weights(weights, i), activation)
+                               for i in range(num_experts)], dim=1)
+        routed = outputs.gather(1, ids.unsqueeze(-1).expand(-1, -1, width))
+        return (routed * gates.unsqueeze(-1)).sum(1).reshape(shape)
+
+    def formula(hidden, weights):
+        # Independently differentiate the dense gate matrix. The softmax is
+        # over selected logits only, so a single selected expert has gate one.
+        logits = (hidden @ weights["router.weight"].T).float()
+        selected, ids = logits.topk(top_k, dim=-1)
+        gates = logits.new_zeros(logits.shape).scatter(-1, ids, selected.softmax(-1)).to(hidden.dtype)
+        return sum(gates[..., i:i + 1] * dense_formula(hidden, expert_weights(weights, i), activation)
+                   for i in range(num_experts))
+
+    def routed(config, build_component):
+        return build_local_moe(config, num_experts=num_experts, top_k=top_k,
+                               expert_factory=lambda _: build_component("mlp", activation))
+
+    def check_candidate(name, torch):
+        if name == "sonicmoe" and (
+                torch.version.hip is not None or torch.cuda.get_device_capability() not in ((9, 0), (10, 0))
+                or width % 16 or config.intermediate_size % 16 or num_experts > 32768
+                or batch * length * top_k >= 2**31):
+            return "not_applicable", "SonicMoE requires a compatible NVIDIA device and expert dimensions"
+        return None
+
+    def build_module(builder):
+        factory = resolve_components(builder.components)["mlp"]
+
+        @use_components(mlp=partial(factory, num_experts=num_experts, top_k=top_k))
+        def construct(scoped):
+            module = scoped.component("mlp")
+            return module, module
+
+        return construct(builder)
+
+    return dict(
+        config=config, functional=functional, formula=formula, local_modules={"routed": routed},
+        build_module=build_module, check_candidate=check_candidate,
+        parameter_schema=("moe.router_global_swiglu_experts.v1" if activation == "swiglu"
+                          else "moe.router_global_experts.v1"),
+        parameter_layout_kind="packed", parameter_layout_recipe=f"moe.{activation}_expert_major.v1",
+        state_shapes=state_shapes,
+        weight_scale=lambda key: (config.intermediate_size if ".down." in key else width) ** -0.5,
+        conditions={"activation": activation, "num_experts": num_experts, "top_k": top_k,
+                    "intermediate_size": config.intermediate_size, "bias": bias, "routing": "selected_softmax",
+                    "expert_parallel": False, "token_dropping": False, "auxiliary_loss": False},
+        timing_scope="completed local MoE",
+        timing_suffix=" including routing, expert computation, combination and any standalone packing",
+    )
+
+
+def _gelu_moe_inputs(shape, *, intermediate_size, num_experts, top_k, bias):
+    return _moe_inputs(shape, "gelu", intermediate_size, num_experts, top_k, bias)
+
+
+def _swiglu_moe_inputs(shape, *, intermediate_size, num_experts, top_k, bias):
+    return _moe_inputs(shape, "swiglu", intermediate_size, num_experts, top_k, bias)
+
+
+def _moe_benchmark(activation, inputs):
+    return ComponentBenchmark(
+        name=f"moe_{activation}", workload=f"ffn.moe.{activation}", reference="all_experts",
+        reference_kind="functional", local_candidates=("routed",),
+        modes=("training", "prefill", "decode"), inputs=inputs,
+        defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "intermediate_size": 128,
+                  "num_experts": 4, "top_k": 2, "bias": True, "mode": "training", "dtype": "float32"},
+    )
 
 
 def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, top_k: int,
@@ -534,7 +671,7 @@ def _build_expert_parallel_moe(
 
 @register_component(
     "mlp", "scattermoe", modes=("training", "prefill", "decode"), backend="scattermoe",
-    operation=GELU_MOE_OPERATION,
+    operation=GELU_MOE_OPERATION, benchmark=_moe_benchmark("gelu", _gelu_moe_inputs),
     dependencies=("torch", "scattermoe>=0.3,<0.4"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "float32"),
     contracts=_matching_contracts(
@@ -658,7 +795,7 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
 
 @register_component(
     "mlp", "sonicmoe", modes=("training", "prefill", "decode"), backend="sonicmoe",
-    operation=SWIGLU_MOE_OPERATION,
+    operation=SWIGLU_MOE_OPERATION, benchmark=_moe_benchmark("swiglu", _swiglu_moe_inputs),
     dependencies=("torch", "sonic-moe>=0.1.2,<0.2"), devices=("cuda",),
     dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts(
@@ -792,7 +929,7 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
     return declare_parameter_layout(module, "moe.swiglu_expert_major.v1", packs=module.parameter_layouts())
 
 
-__all__ = ("build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
+__all__ = ("build_local_moe", "build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
            "build_deep_ep_deepgemm_moe", "build_flash_comm_moe", "flashinfer_fp8_moe", "flashinfer_nvfp4_moe",
            "flashinfer_fp8_quantized_moe", "flashinfer_nvfp4_quantized_moe")
 

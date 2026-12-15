@@ -123,7 +123,9 @@ def _check_mlp(rank, group, handle):
     from unittest.mock import patch
     import torch
     import torch.distributed as dist
+    from tierweave.benchmarking import get_benchmark, project_parameters, project_reference
     from tierweave.core.parameter_sharding import collect_parameter_sharding
+    from tierweave.modeling import gpt
     from tierweave.modeling.gpt.config import GPTConfig
     from tierweave.modeling.gpt.components.ffn.dense import (
         gelu_mlp, swiglu_mlp, tensor_parallel_gelu_mlp, tensor_parallel_swiglu_mlp,
@@ -134,15 +136,19 @@ def _check_mlp(rank, group, handle):
             return value.clone()
         return value.chunk(2, dim=1 if name == "down.weight" else 0)[rank].contiguous()
 
-    for factory, reference in ((tensor_parallel_gelu_mlp, gelu_mlp),
-                               (tensor_parallel_swiglu_mlp, swiglu_mlp)):
+    for activation, factory, reference in (("gelu", tensor_parallel_gelu_mlp, gelu_mlp),
+                                           ("swiglu", tensor_parallel_swiglu_mlp, swiglu_mlp)):
+        comparison = get_benchmark(gpt, f"ffn.dense.{activation}")
         for bias in (True, False):
             config = GPTConfig(19, hidden_size=16, num_heads=4, intermediate_size=24, bias=bias)
             torch.manual_seed(834)
             full = reference(config).double()
             local = factory(config, group, handle).double()
-            local.load_state_dict({name: slice_parameter(name, value)
-                                   for name, value in full.state_dict().items()})
+            weights = full.state_dict()
+            projected = project_parameters(local, weights)
+            for name, value in projected.items():
+                torch.testing.assert_close(value, slice_parameter(name, weights[name]), rtol=0, atol=0)
+            local.load_state_dict(projected)
             declarations = collect_parameter_sharding(local)
             assert declarations.keys() == dict(local.named_parameters()).keys()
             assert declarations["up.weight"][1].global_shape == (24, 16)
@@ -162,10 +168,18 @@ def _check_mlp(rank, group, handle):
                     (expected * cotangent).sum().backward()
                     (actual * cotangent).sum().backward()
                 torch.testing.assert_close(local_input.grad, expected_input.grad, rtol=1e-10, atol=1e-10)
+                logical = comparison.reference_outputs(
+                    hidden, weights, output_gradient=cotangent, dtype="float64",
+                    intermediate_size=config.intermediate_size, bias=bias,
+                )
+                checks = project_reference(local, logical)
+                torch.testing.assert_close(actual, checks["output"], rtol=1e-10, atol=1e-10)
+                torch.testing.assert_close(local_input.grad, checks["input_gradient"], rtol=1e-10, atol=1e-10)
                 parameters = dict(full.named_parameters())
                 for name, parameter in local.named_parameters():
                     torch.testing.assert_close(parameter.grad, slice_parameter(name, parameters[name].grad),
                                                rtol=1e-10, atol=1e-10)
+                    torch.testing.assert_close(parameter.grad, checks[f"{name}_gradient"], rtol=1e-10, atol=1e-10)
             with torch.inference_mode(), \
                     patch.object(dist, "get_process_group_ranks", side_effect=AssertionError("Warm member scan")):
                 inferred = local(hidden)

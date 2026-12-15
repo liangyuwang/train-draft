@@ -150,14 +150,14 @@ tierweave/
     torch_support.py       Case setup helpers for caller-supplied Torch devices and environment metadata
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
+    discovery.py           Discover module comparisons from a caller-supplied registry
+    modules.py             Shared local module preparation and gradient observations
 examples/benchmarking/
   defaults.json            Editable experiments, baselines, settings and sweep values
   catalog.py               Bind sample workloads to the public registry
   workloads/
     nanogpt.py             Training and cached generation with the nanoGPT smoke model
-    _component.py          Shared local module preparation and gradient observations
-    attention.py           Causal attention training comparison
-    rms_norm.py            RMSNorm forward and gradient comparisons
+    transformer_block.py   Compose attention, normalization, residuals and FFN in one comparison
     inference.py           Prefix reuse, decode traces and greedy serving
     gradient_accumulation.py  FP32 and BF16 accumulation on identical inputs
     _training_config.py    Training configuration validation and effective workload settings
@@ -200,12 +200,13 @@ the feature-level rules below. Standard-library imports are omitted.
 
 Production packages declare capabilities through their own APIs and
 registries. They contain no benchmark files and cannot import benchmarking
-or repository tools. The [benchmarking package](../tierweave/benchmarking/README.md)
-depends only on `core` within TierWeave. Callers register workload factories
-and supply data-only experiment definitions. The
-[example catalog](../examples/benchmarking/catalog.py) demonstrates that
-boundary. Each workload prepares the operation and checks results against
-its reference. Torch helpers receive the module from case preparation.
+or repository tools. The [generic runner](../tierweave/benchmarking/README.md)
+depends only on `core` within TierWeave. Callers pass a component registry
+to [discovery](../tierweave/benchmarking/discovery.py). Each operation owns
+its defaults, input setup and independent equation. The
+[example catalog](../examples/benchmarking/catalog.py) combines these built-ins
+with caller-defined workflows. Each workload prepares the operation and
+checks results against its reference.
 
 Within inference, only `adapters` discover models and admit components.
 `backends.computation` may import native implementations from `modeling/backends`

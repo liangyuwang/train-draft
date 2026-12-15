@@ -26,16 +26,46 @@ from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
-from ..registry import register_component
+from ..registry import ComponentBenchmark, register_component
 from ..utils import _get_component_kernel, _prepared_linear, _quantized_contracts, _quantized_linear
 
 
 LINEAR_HEAD_OPERATION = "linear_head.v1"
 
 
+def _linear_head_inputs(shape, *, vocab_size):
+    """Compare the full bias-free vocabulary projection with an independent weight."""
+    batch, length, width = shape
+    config = GPTConfig(vocab_size=vocab_size, max_seq_len=length, hidden_size=width, num_heads=1, bias=False)
+
+    def functional(torch, hidden, weights):
+        return torch.matmul(hidden, weights["weight"].T)
+
+    def formula(hidden, weights):
+        from torch.nn.functional import linear
+
+        return linear(hidden, weights["weight"])
+
+    return dict(
+        config=config, functional=functional, formula=formula, output_shape=(batch, length, vocab_size),
+        parameter_schema="head.linear_weight.v1", parameter_layout_recipe="head.linear.direct.v1",
+        state_shapes={"weight": (vocab_size, width)}, weight_scale=width ** -0.5,
+        conditions={"vocab_size": vocab_size, "bias": False},
+        timing_scope="completed local vocabulary projection",
+    )
+
+
+_LINEAR_HEAD_BENCHMARK = ComponentBenchmark(
+    name="lm_head_training", workload="head.linear", reference="functional", reference_kind="functional",
+    modes=("training", "prefill", "decode"), inputs=_linear_head_inputs,
+    defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "vocab_size": 128,
+              "mode": "training", "dtype": "float32"},
+)
+
+
 @register_component(
     "head", "linear", modes=("training", "prefill", "decode"), backend="torch",
-    operation=LINEAR_HEAD_OPERATION,
+    operation=LINEAR_HEAD_OPERATION, benchmark=_LINEAR_HEAD_BENCHMARK,
     dependencies=("torch",), devices=("cpu", "cuda"), parameter_schema="head.linear_weight.v1",
     parameter_layout_kind="direct", parameter_layout_recipe="head.linear.direct.v1",
     contracts=_matching_contracts(

@@ -1,5 +1,109 @@
 # Validation boundaries
 
+## Logical references and mixed precision
+
+On 2026-12-15 the nine [built-in module comparisons](benchmarking.md#numerical-references-and-performance-baselines)
+passed their default FP32 CPU runs on macOS 26.5.1 arm64, Python 3.11.10,
+PyTorch 2.5.1 and one CPU thread. The 23-point mixed suite also passed.
+Each run used seed 2026, one warmup and two verified samples.
+Full CPU/Gloo discovery passed 2,840 of 2,891 tests with the same
+51 skips as before the component migration.
+The focused suite passed 405 of 412 tests with seven skips.
+Without site packages, 147 passed and 114 skipped.
+
+The [four-rank Gloo test](../tests/test_attention_parallel_reference.py)
+checked TP, TP with SP, CP, TP × CP and TP × CP with SP for both bias
+settings. It compared full eager reference outputs, input gradients and
+every parameter gradient after projection and replica reductions. TP
+prefill and two cached decode appends were compared with full-prefix eager
+results. [Dense TP](../tests/test_tensor_parallel_cached_components.py)
+and [expert parallelism](../tests/test_parallel_experts.py) exercised
+GELU and SwiGLU. These are correctness checks. No GPU ran.
+
+With the same default geometry and seed, zero warmups and one verified
+sample, FP16 against FP32 and FP32 against FP64 passed for the available
+CPU implementations. BF16 against BF16 passed. With BF16 against FP32,
+all outputs passed but the following gradient elements exceeded the
+unchanged `rtol=atol=0.03` limits. Each row reports counts per
+implementation and the relative L2 error over the concatenated input and
+parameter gradients of the measured module against FP32.
+
+| Workload | BF16 implementations | Outside / total | Relative L2 | Affected gradients |
+| --- | --- | ---: | ---: | --- |
+| `attention.causal.training` | `eager` | 1 / 17,664 | 0.351% | `projection.weight` |
+| `attention.gated_delta` | `functional`, `gated_delta` | 253 / 22,368 | 0.824% | Input and seven parameter tensors |
+| `ffn.dense.gelu` | `functional`, `gelu` | 1 / 34,112 | 0.322% | `down.weight` |
+| `ffn.dense.swiglu` | `functional`, `swiglu` | 2 / 50,752 | 0.371% | `down.weight` |
+| `ffn.moe.gelu` | `all_experts`, `routed` | 2 / 67,584 | 0.405% | `router.weight` |
+
+### BF16 gradient review
+
+The evidence points to intermediate rounding. The checks used the same
+BF16 inputs, weights and upstream gradients for both precisions. Switching
+the reference boundary to FP64 preserved every failing index. Rounding only
+the final FP32 outputs and gradients to BF16 produced zero failures.
+Some operations [retain FP32 arithmetic](benchmarking.md#numerical-references-and-performance-baselines)
+at an FP64 boundary.
+
+- For attention and dense FFNs, recomputing the final weight gradient as
+  `upstream.T @ activation` after rounding intermediate projections and
+  activations reproduced every failing index. For MoE, differentiating
+  selected softmax explicitly reproduced both router errors. All 16 tokens
+  selected the same ordered experts at BF16 and FP32.
+- For Gated DeltaNet, 111 errors came from Q projection weights and 102
+  from K projection weights. A separate transposed-state recurrence with
+  explicit BF16 rounding reproduced the measured output and all gradients
+  bit for bit. Keeping Q and K in FP32 reduced the count to 21. In FP64,
+  four central differences of the independent equation along joint input
+  and parameter directions agreed with autograd to within `4.6e-9` after
+  dividing by `max(1, abs(analytic derivative))`.
+- Across seeds 0 through 15, 42, 99, 2026 and 2^63−1, the independent
+  calculations reproduced the exact sets of failing indices for the eager
+  output projection, both dense down projections and the GELU MoE router.
+  At seed 8, two MoE scores for one token
+  rounded to a tie and changed the second expert. This changed 56 output
+  and 16,593 gradient elements beyond tolerance. Both BF16 dispatch paths
+  still agreed within tolerance.
+
+SDPA passed the FP32 eager check in the attention example. The failed
+BF16 eager row kept its timings and had no speedup. The higher-precision
+reference had no timing. Passing the same-precision check alone would
+have missed these differences. Results depend on operands and arithmetic.
+For `[2, 16, 32]` with seed 42, Gated DeltaNet had eight FP16 and 358 BF16
+gradient elements outside tolerance against FP32, with matching outputs.
+The [recurrence](../tests/test_gated_delta_benchmark.py) and
+[SwiGLU](../tests/test_dense_ffn_benchmark.py) regressions compare the
+reported counts with elementwise checks on the actual samples.
+
+## Built-in GPT comparisons
+
+The [standalone CLI](../scripts/benchmark.py) ran all nine
+[component comparisons](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
+without the example, training or inference trees. Without PyTorch, listing
+returned all nine entries and execution reported each reference as
+unavailable. The [discovery tests](../tests/test_gpt_benchmark_discovery.py)
+cover import isolation, registration order, backend discovery and manifest
+checks. A test-only projection ran directly and via `--builtin` from its
+declaration alone.
+
+The same-precision replay against `9bc746a` preserved the CPU RNG state
+and reproduced all 1,632 output and gradient tensors byte for byte.
+For learned embedding, linear head, Gated DeltaNet and both activations
+of dense FFN and local MoE, 160 configurations accounted for 1,272
+tensors. All 2,544 reference and candidate checks passed on both
+revisions. The comparison covered FP16, BF16, FP32 and FP64, seeds 0 and
+2026, default and custom shapes, training and prefill, and one-token
+decode where supported.
+
+RMSNorm and attention accounted for the remaining 60 configurations
+and 360 tensors. The runs used FP16, BF16, FP32 and FP64,
+seeds 0, 2026 and 2^63−1, all three RMSNorm modes and causal attention
+training with and without bias. Both revisions reported the same two
+BF16 SDPA gradient mismatches against eager for shape `(2, 8, 64)` with
+four heads and bias. Across the QKV weight, QKV bias and output projection
+weight gradients, four elements exceeded tolerance at seed 0 and six at
+seed 2^63−1. The `rtol` and `atol` limits remain 0.03.
+
 ## Local routing, recurrence, training and inference
 
 On 2026-12-15, the [default suite](../examples/benchmarking/defaults.json)
@@ -858,7 +962,7 @@ gradient, and exclusions for incompatible backward contracts or layouts.
 
 ## Framework benchmarking (2026-12-13)
 
-The [RMSNorm case](../examples/benchmarking/workloads/rms_norm.py)
+The [RMSNorm case](../tierweave/modeling/gpt/components/norm/rms.py)
 ran in training mode on CPU with PyTorch 2.5.1, FP32, shape `(2, 16, 128)`,
 seed 2026, two warmup calls and five completed timing samples per implementation.
 For these operands, PyTorch RMSNorm matched the reference with zero maximum

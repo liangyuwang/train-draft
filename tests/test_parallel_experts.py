@@ -9,6 +9,54 @@ import tempfile
 import unittest
 
 
+def _check_logical_reference(config, group, process_group, rank, inputs):
+    import torch
+    import torch.distributed as dist
+    from tierweave.benchmarking import get_benchmark, project_parameters, project_reference
+    from tierweave.modeling import gpt
+    from tierweave.modeling.gpt.components.ffn import (
+        build_expert_parallel_moe, build_local_moe, build_replicated_expert_parallel_moe, gelu_mlp, swiglu_mlp,
+    )
+
+    hidden = inputs.unsqueeze(0)
+    cotangent = torch.arange(hidden.numel()).float().cos().reshape_as(hidden)
+    routing = dict(num_experts=4, top_k=2)
+    for activation, expert in (("gelu", gelu_mlp), ("swiglu", swiglu_mlp)):
+        torch.manual_seed(73)
+        weights = build_local_moe(config, expert_factory=expert, **routing).state_dict()
+        local = build_expert_parallel_moe(config, group, process_group, expert_factory=expert,
+                                          expert_signature=activation, **routing)
+        local.load_state_dict(project_parameters(local, weights))
+        comparison = get_benchmark(gpt, f"ffn.moe.{activation}")
+        logical = comparison.reference_outputs(hidden, weights, output_gradient=cotangent,
+                                               intermediate_size=config.intermediate_size, **routing)
+        if activation == "gelu":
+            replicated = build_replicated_expert_parallel_moe(config, group, process_group, **routing).eval()
+            replicated.load_state_dict(project_parameters(replicated, weights))
+            for mode, rows in (("prefill", hidden), ("decode", hidden[:, -1:])):
+                full = comparison.reference_outputs(rows, weights, mode=mode,
+                                                    intermediate_size=config.intermediate_size, **routing)
+                with torch.no_grad():
+                    torch.testing.assert_close(replicated(rows), project_reference(replicated, full)["output"])
+        # A rank without source tokens can still own experts that receive rows from other ranks.
+        for split in (3, 0):
+            tokens = slice(0, split) if rank == 0 else slice(split, hidden.shape[1])
+            expected = project_reference(local, logical, tokens=tokens)
+            local.zero_grad(set_to_none=True)
+            rows = hidden[:, tokens].clone().requires_grad_()
+            output = local(rows)
+            output.backward(cotangent[:, tokens])
+            torch.testing.assert_close(output, expected["output"])
+            torch.testing.assert_close(rows.grad, expected["input_gradient"])
+            gradients = {f"{k}_gradient" for k, _ in local.named_parameters()}
+            assert set(expected) == {"output", "input_gradient", *gradients}
+            for key, parameter in local.named_parameters():
+                gradient = torch.zeros_like(parameter) if parameter.grad is None else parameter.grad
+                if key == "router.weight":
+                    dist.all_reduce(gradient, group=process_group)
+                torch.testing.assert_close(gradient, expected[f"{key}_gradient"], rtol=2e-5, atol=2e-6)
+
+
 def _expert_worker(rank: int, rendezvous: str) -> None:
     import hashlib
     import torch
@@ -45,6 +93,7 @@ def _expert_worker(rank: int, rendezvous: str) -> None:
         base = torch.tensor([[2.0, 0.2, -0.5, 0.7], [-1.0, 0.5, 0.2, 0.1],
                              [0.6, -0.2, 0.8, 0.4], [-2.0, 0.3, -0.3, 0.6],
                              [1.1, 0.7, 0.1, -0.8]])
+        _check_logical_reference(config, group, process_group, rank, base)
         cases = (
             ("uneven", (3, 2), base, True),
             ("empty_destination", (3, 2), base.abs(), True),

@@ -1,26 +1,30 @@
 """Local dense FFN comparisons keep GELU and SwiGLU independent."""
+from dataclasses import replace
 import importlib.util
 import unittest
 from unittest.mock import patch
 
-from examples.benchmarking.workloads.dense_ffn import dense_ffn_candidates, dense_ffn_case
-from tierweave.benchmarking import run_benchmark
+from tierweave.benchmarking import get_benchmark, run_benchmark
+from tierweave.modeling import gpt
 from tierweave.modeling.gpt.components import registry
 from tierweave.modeling.gpt.components.ffn.dense import swiglu_mlp
 
 
 class DenseFFNDeclarationTests(unittest.TestCase):
     def test_discovery_separates_operations_and_rejects_invalid_configuration(self):
-        gelu, swiglu = dense_ffn_candidates("gelu"), dense_ffn_candidates("swiglu")
-        self.assertIn("gelu", gelu)
-        self.assertTrue({"swiglu", "liger_swiglu"}.issubset(swiglu))
-        self.assertTrue(set(gelu).isdisjoint(swiglu))
-        self.assertNotIn("tensor_parallel_gelu", gelu)
-        self.assertNotIn("flashinfer_fp8_swiglu", swiglu)
-        for settings in ({"activation": "unknown"}, {"intermediate_size": 0}, {"intermediate_size": True},
+        gelu = get_benchmark(gpt, "ffn.dense.gelu")
+        swiglu = get_benchmark(gpt, "ffn.dense.swiglu")
+        self.assertIn("gelu", gelu.candidates)
+        self.assertTrue({"swiglu", "liger_swiglu"}.issubset(swiglu.candidates))
+        self.assertTrue(set(gelu.candidates).isdisjoint(swiglu.candidates))
+        self.assertNotIn("tensor_parallel_gelu", gelu.candidates)
+        self.assertNotIn("flashinfer_fp8_swiglu", swiglu.candidates)
+        with self.assertRaises(ValueError):
+            get_benchmark(gpt, "ffn.dense.unknown")
+        for settings in ({"activation": "swiglu"}, {"intermediate_size": 0}, {"intermediate_size": True},
                          {"bias": 1}, {"mode": "decode", "shape": (1, 2, 3)}):
             with self.subTest(settings=settings), self.assertRaises((ValueError, TypeError)):
-                dense_ffn_case(**settings)
+                gelu.case(**settings)
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")
@@ -30,10 +34,10 @@ class DenseFFNBenchmarkTests(unittest.TestCase):
 
         rng = torch.get_rng_state()
         for activation in ("gelu", "swiglu"):
+            benchmark = get_benchmark(gpt, f"ffn.dense.{activation}")
             for bias in (False, True):
                 with self.subTest(activation=activation, bias=bias):
-                    case = dense_ffn_case(shape=(2, 3, 7), activation=activation, intermediate_size=11,
-                                          bias=bias, seed=3)
+                    case = benchmark.case(shape=(2, 3, 7), intermediate_size=11, bias=bias, seed=3)
                     report = run_benchmark(case, [activation], warmup=1, repeats=2, verify_timed=True)
                     reference, candidate = report.results
                     self.assertEqual((reference.status, candidate.status), ("reference", "passed"))
@@ -54,14 +58,39 @@ class DenseFFNBenchmarkTests(unittest.TestCase):
     def test_bfloat16_formula_matches_biased_projections_and_gradients(self):
         for activation in ("gelu", "swiglu"):
             with self.subTest(activation=activation):
-                case = dense_ffn_case(shape=(2, 16, 32), activation=activation, dtype="bfloat16")
+                benchmark = get_benchmark(gpt, f"ffn.dense.{activation}")
+                case = benchmark.case(shape=(2, 16, 32), intermediate_size=128, dtype="bfloat16",
+                                      reference_dtype="bfloat16")
                 report = run_benchmark(case, [activation], warmup=0, repeats=1, verify_timed=True)
                 self.assertEqual([r.status for r in report.results], ["reference", "passed"])
 
+    def test_bfloat16_swiglu_checks_every_gradient_against_the_unrounded_fp32_result(self):
+        import torch
+
+        benchmark = get_benchmark(gpt, "ffn.dense.swiglu")
+        case = benchmark.case(shape=(2, 16, 32), intermediate_size=128, dtype="bfloat16")
+        counts = []
+
+        def compare(expected, actual):
+            for left, right in zip(expected, actual, strict=True):
+                self.assertEqual((left.dtype, right.dtype), (torch.float32, torch.bfloat16))
+                close = torch.isclose(right.double(), left.double(), rtol=0.03, atol=0.03)
+                counts.append(int((~close).sum()))
+            return case.compare(expected, actual)
+
+        report = run_benchmark(replace(case, compare=compare), ["swiglu"], warmup=0, repeats=1, verify_timed=True)
+        reference, candidate = report.results
+        self.assertEqual((reference.status, reference.seconds), ("reference", ()))
+        self.assertEqual(len(counts), 8)
+        self.assertEqual([check.metrics["mismatched"] for check in candidate.checks], counts)
+        self.assertEqual(candidate.status, "mismatch" if any(counts) else "passed")
+        self.assertIsNone(report.to_dict()["results"][1]["median_speedup"])
+
     def test_forward_only_modes_and_cpu_exclusion(self):
+        benchmark = get_benchmark(gpt, "ffn.dense.swiglu")
         for mode, length in (("prefill", 4), ("decode", 1)):
             with self.subTest(mode=mode):
-                case = dense_ffn_case(shape=(2, length, 8), activation="swiglu", mode=mode, dtype="float64")
+                case = benchmark.case(shape=(2, length, 8), mode=mode, dtype="float64")
                 report = run_benchmark(case, ["swiglu", "gelu", "liger_swiglu"], warmup=0, repeats=1,
                                        verify_timed=True)
                 self.assertEqual([r.status for r in report.results],
@@ -69,7 +98,7 @@ class DenseFFNBenchmarkTests(unittest.TestCase):
                 self.assertEqual([c.name for c in report.results[1].checks], ["output"])
 
     def test_independent_formula_rejects_an_incorrect_functional_baseline(self):
-        case = dense_ffn_case(shape=(1, 3, 8))
+        case = get_benchmark(gpt, "ffn.dense.gelu").case(shape=(1, 3, 8))
         with patch("torch.nn.functional.gelu", side_effect=lambda value: value):
             report = run_benchmark(case, ["gelu"], warmup=0, repeats=1, verify_timed=True)
         self.assertEqual([r.status for r in report.results], ["mismatch", "not_run"])
@@ -88,8 +117,9 @@ class DenseFFNBenchmarkTests(unittest.TestCase):
                 module.gate.weight.register_hook(lambda grad: -grad)
                 return module
 
-            self.assertIn("test_gate_gradient", dense_ffn_candidates("swiglu"))
-            case = dense_ffn_case(shape=(2, 2, 8), activation="swiglu")
+            benchmark = get_benchmark(gpt, "ffn.dense.swiglu")
+            self.assertIn("test_gate_gradient", benchmark.candidates)
+            case = benchmark.case(shape=(2, 2, 8))
             report = run_benchmark(case, ["test_gate_gradient"], warmup=0, repeats=1, verify_timed=True)
             result = report.results[-1]
             self.assertEqual(result.status, "mismatch")

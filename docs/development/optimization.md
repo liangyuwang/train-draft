@@ -108,14 +108,19 @@ the original failure and report unconfirmed cleanup.
 
 ## Benchmark comparison rules
 
-Callers own experiment settings, workloads and reference calculations.
+Callers own experiment settings and the composition of workflows.
 The [benchmark examples](../../examples/benchmarking/README.md) demonstrate
 the public API. Run `python scripts/benchmark.py list` from the repository root
 to find the supplied experiments. Runtime profiling supplies optional diagnostics.
 
 - **Declaration.** Keep benchmark files outside production directories.
   Reuse component registrations, configuration constraints and declared
-  effects. Put sample settings in [defaults.json](../../examples/benchmarking/defaults.json).
+  effects. For built-in operations, declare the reference, input setup and
+  independent equation with the [component](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison).
+  The [runner](../../tierweave/benchmarking/README.md#compare-registered-modules)
+  discovers declarations through a caller-supplied registry. Keep compositions
+  such as Transformer blocks or parallel strategies with their callers.
+  Put sample settings in [defaults.json](../../examples/benchmarking/defaults.json).
   Give each experiment a name and choose a registered workload. Declare the
   baseline and candidates or vary one setting with its baseline included.
   Keep Python imports, callables and scoring policy out of JSON.
@@ -146,6 +151,12 @@ to find the supplied experiments. Runtime profiling supplies optional diagnostic
   Record the actual implementation, device, software versions and workload
   dimensions needed to reproduce the comparison. Separate fresh or reset state
   for each trial when the operation mutates inputs, gradients, weights or a cache.
+- **Reference design.** Follow the [numerical reference and timing rules](../benchmarking.md#numerical-references-and-performance-baselines).
+  Prioritize correctness across all supported logical layouts and modes.
+  A reference can use full tensors and higher precision without implementing
+  every low-precision backend. It has no speed target. Include it in timing
+  whenever it meets the same measurement conditions as the other implementations.
+  Choose the speed baseline independently and only rank passing measurements.
 - **Configuration effects.** When a registered control varies, record both
   validated inputs, their declared effects and the actual resolved settings.
   Use [registry comparisons](../public_interfaces.md#compare-declared-effects)

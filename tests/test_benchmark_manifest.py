@@ -142,29 +142,27 @@ print(json.dumps([listing, "torch" in sys.modules]))
             self.load(SWEEP, name="unknown")
 
     def test_registered_components_come_from_the_correct_operation(self):
-        from examples.benchmarking.workloads.attention import attention_training_candidates
-        from examples.benchmarking.workloads.dense_ffn import dense_ffn_candidates
-        from examples.benchmarking.workloads.embedding import embedding_candidates
-        from examples.benchmarking.workloads.gated_delta import gated_delta_candidates
         from examples.benchmarking.workloads.inference_stages import decode_candidates
-        from examples.benchmarking.workloads.lm_head import lm_head_candidates
-        from examples.benchmarking.workloads.moe import moe_candidates
-        from examples.benchmarking.workloads.rms_norm import rms_norm_candidates
+        from tierweave.benchmarking import get_benchmark, list_benchmarks
+        from tierweave.modeling import gpt
 
-        for name, candidates, baseline in (("rms_norm_training", rms_norm_candidates, "rms_norm"),
-                                           ("dense_ffn_gelu", dense_ffn_candidates, "functional"),
-                                           ("dense_ffn_swiglu", lambda: dense_ffn_candidates("swiglu"), "functional"),
-                                           ("moe_gelu", moe_candidates, "all_experts"),
-                                           ("moe_swiglu", lambda: moe_candidates("swiglu"), "all_experts"),
-                                           ("gated_delta_training", gated_delta_candidates, "functional"),
-                                           ("decode", decode_candidates, "eager"),
-                                           ("embedding_training", embedding_candidates, "functional"),
-                                           ("lm_head_training", lm_head_candidates, "functional"),
-                                           ("transformer_block_training", attention_training_candidates, "eager"),
-                                           ("causal_attention_training", attention_training_candidates, "eager")):
-            point, = build_registry().resolve(DEFAULTS, name=name)
-            self.assertEqual(point.definition.baseline, baseline)
-            self.assertEqual(point.definition.candidates, tuple(n for n in candidates() if n != baseline))
+        entries = {item["workload"]: item for item in json.loads(DEFAULTS.read_text(encoding="utf-8"))["benchmarks"]}
+        registry = build_registry()
+        benchmarks = {item.workload: item for item in list_benchmarks(gpt)}
+        for workload in entries.keys() & benchmarks.keys():
+            with self.subTest(workload=workload):
+                entry = entries[workload]
+                benchmark = benchmarks[workload]
+                self.assertEqual(benchmark.default_experiment(), entry)
+                point, = registry.resolve(DEFAULTS, name=entry["name"])
+                self.assertEqual(point.definition.baseline, benchmark.reference)
+                self.assertEqual(point.definition.candidates,
+                                 tuple(n for n in benchmark.candidates if n != benchmark.reference))
+        attention = get_benchmark(gpt, "attention.causal.training")
+        for name, candidates in (("decode", decode_candidates()), ("transformer_block_training", attention.candidates)):
+            point, = registry.resolve(DEFAULTS, name=name)
+            self.assertEqual(point.definition.baseline, "eager")
+            self.assertEqual(point.definition.candidates, tuple(n for n in candidates if n != "eager"))
         explicit, = self.load(NAMED)
         self.assertEqual(explicit.definition.candidates, ("torch_rms_norm",))
         self.assertEqual(explicit.definition.parameters, NAMED["parameters"])

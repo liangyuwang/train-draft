@@ -43,6 +43,8 @@ further directory levels.
 
 For source navigation, start with the file map at the top of
 [`components/__init__.py`](../tierweave/modeling/gpt/components/__init__.py).
+The [component format guide](../tierweave/modeling/gpt/components/README.md#tensor-and-parameter-formats)
+links each family's forward signature, logical shapes and local state keys.
 Each functional package maps its family files, and each implementation file opens
 with a compact implementation index: registered name, factory symbol, backend,
 modes and integration-critical limits such as communication or input layout.
@@ -60,10 +62,15 @@ their configuration, parameters and input/output layout mappings agree. Differen
 floating-point arithmetic, reduction orders and casting recipes can still produce
 different results; mathematical equivalence does not promise bitwise equality.
 GELU and SwiGLU remain distinct configured operations within the dense FFN family.
-The [benchmark examples](../examples/benchmarking/README.md) use the registered operation to
-discover candidates and measure their alignment for a selected workload.
+The [built-in comparisons](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
+come from the operation's registration. The [benchmark examples](../examples/benchmarking/README.md)
+also use operation IDs to select candidates for composed workloads.
+[Embedding](../tierweave/modeling/gpt/components/embedding/README.md#compare-learned-embeddings) ·
 [Attention training](../tierweave/modeling/gpt/components/attention/README.md#compare-attention-training-implementations) ·
-[RMSNorm](../tierweave/modeling/gpt/components/norm/README.md#compare-rmsnorm-implementations)
+[Gated DeltaNet](../tierweave/modeling/gpt/components/attention/README.md#compare-gated-deltanet-implementations) ·
+[Dense FFN and MoE](../tierweave/modeling/gpt/components/ffn/README.md#compare-dense-and-routed-ffns) ·
+[RMSNorm](../tierweave/modeling/gpt/components/norm/README.md#compare-rmsnorm-implementations) ·
+[Vocabulary head](../tierweave/modeling/gpt/components/head/README.md#compare-vocabulary-projections)
 
 The defaults are learned embeddings, `auto` Attention, GELU MLP, RMSNorm and a
 linear head. Auto Attention retains the SDPA training calculation; its optional
@@ -80,6 +87,7 @@ below use existing community kernels.
 | `kind` | `embedding`, `attention`, `mlp`, `norm` or `head`. MoE occupies the MLP slot. |
 | `name` | Registered implementation name, usable in `GPTComponents`. |
 | `operation` | Optional mathematical operation identifier used to discover comparable implementations. The workload fixes configuration, logical operands and acceptance criteria. |
+| `benchmark` | Optional `ComponentBenchmark` shared by registrations with the same kind and operation. Its `name` selects the default experiment, `workload` identifies the comparison and `reference` names the registered or functional baseline. `to_dict()` exports the settings without the input factory. |
 | `modes` | One or more of `training`, `prefill`, `decode`. |
 | `backend` | Implementation provider, such as `torch`, `flash_attn`, `liger` or `scattermoe`. |
 | `dependencies` | Distribution requirements, such as `flash-attn>=2.5.5,<3`; these are not import-module names. |

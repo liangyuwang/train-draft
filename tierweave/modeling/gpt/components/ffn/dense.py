@@ -44,7 +44,7 @@ from .....core.communication import GroupSpec
 from .....communication.binding import bind_communication
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
-from ..registry import register_component
+from ..registry import ComponentBenchmark, register_component
 from ..utils import (
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
     _validate_liger_tensors, _validate_process_group,
@@ -55,8 +55,105 @@ GELU_FFN_OPERATION = "gelu_ffn.v1"
 SWIGLU_FFN_OPERATION = "swiglu_ffn.v1"
 
 
+def _gated(activation: str) -> bool:
+    if activation not in ("gelu", "swiglu"):
+        raise ValueError("activation must be gelu or swiglu")
+    return activation == "swiglu"
+
+
+def dense_state_shapes(config: GPTConfig, activation: str) -> dict[str, tuple[int, ...]]:
+    """Return canonical projection shapes relative to the MLP module."""
+    gated = _gated(activation)
+    width, intermediate = config.hidden_size, config.intermediate_size
+    projections = {"up": (intermediate, width)}
+    if gated:
+        projections["gate"] = (intermediate, width)
+    projections["down"] = (width, intermediate)
+    shapes = {}
+    for name, shape in projections.items():
+        shapes[f"{name}.weight"] = shape
+        if config.bias:
+            shapes[f"{name}.bias"] = (shape[0],)
+    return shapes
+
+
+def dense_formula(hidden, weights, activation: str):
+    """Differentiate explicit affine maps and activation equations on CPU."""
+    import torch
+
+    def project(value, name):
+        matrix = weights[f"{name}.weight"].T
+        bias = weights.get(f"{name}.bias")
+        if bias is None:
+            return value @ matrix
+        # Keep one rounding boundary for the biased projection.
+        return torch.addmm(bias, value.flatten(0, -2), matrix).unflatten(0, value.shape[:-1])
+
+    up = project(hidden, "up")
+    gated = _gated(activation)
+    value = project(hidden, "gate") if gated else up
+    # Evaluate each activation in at least FP32 before rounding its output.
+    x = value if value.dtype == torch.float64 else value.float()
+    if gated:
+        activated = (x * x.sigmoid()).to(up.dtype) * up
+    else:
+        activated = (0.5 * x * (1 + (x * (2 ** -0.5)).erf())).to(up.dtype)
+    return project(activated, "down")
+
+
+def dense_functional(torch, hidden, weights, activation: str):
+    """Evaluate one dense FFN or MoE expert with functional PyTorch projections."""
+    F = torch.nn.functional
+    up = F.linear(hidden, weights["up.weight"], weights.get("up.bias"))
+    if _gated(activation):
+        gate = F.linear(hidden, weights["gate.weight"], weights.get("gate.bias"))
+        activated = F.silu(gate) * up
+    else:
+        activated = F.gelu(up)
+    return F.linear(activated, weights["down.weight"], weights.get("down.bias"))
+
+
+def _dense_inputs(shape, activation, intermediate_size, bias):
+    _, length, width = shape
+    config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, num_heads=1, hidden_size=width,
+                       intermediate_size=intermediate_size, bias=bias)
+
+    def weight_scale(key):
+        return (config.intermediate_size if key.startswith("down.") else width) ** -0.5
+
+    def functional(torch, hidden, weights):
+        return dense_functional(torch, hidden, weights, activation)
+
+    return dict(
+        config=config, functional=functional, formula=lambda hidden, weights: dense_formula(hidden, weights, activation),
+        parameter_schema="swiglu.gate_up_down.v1" if _gated(activation) else "gelu.up_down.v1",
+        parameter_layout_recipe=f"ffn.{activation}.direct.v1",
+        state_shapes=dense_state_shapes(config, activation), weight_scale=weight_scale,
+        conditions={"activation": activation, "intermediate_size": config.intermediate_size, "bias": bias},
+        timing_scope="completed local dense FFN",
+    )
+
+
+def _gelu_inputs(shape, *, intermediate_size, bias):
+    return _dense_inputs(shape, "gelu", intermediate_size, bias)
+
+
+def _swiglu_inputs(shape, *, intermediate_size, bias):
+    return _dense_inputs(shape, "swiglu", intermediate_size, bias)
+
+
+def _dense_benchmark(activation, inputs):
+    return ComponentBenchmark(
+        name=f"dense_ffn_{activation}", workload=f"ffn.dense.{activation}",
+        reference="functional", reference_kind="functional",
+        modes=("training", "prefill", "decode"), inputs=inputs,
+        defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "intermediate_size": 256,
+                  "bias": True, "mode": "training", "dtype": "float32"},
+    )
+
+
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),
-                    operation=GELU_FFN_OPERATION,
+                    operation=GELU_FFN_OPERATION, benchmark=_dense_benchmark("gelu", _gelu_inputs),
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.ffn.gelu", forward_guarantees={"arithmetic": "backend_defined"},
@@ -76,7 +173,7 @@ def gelu_mlp(config: GPTConfig) -> Any:
 
 
 @register_component("mlp", "swiglu", backend="torch", dependencies=("torch",),
-                    operation=SWIGLU_FFN_OPERATION,
+                    operation=SWIGLU_FFN_OPERATION, benchmark=_dense_benchmark("swiglu", _swiglu_inputs),
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.ffn.swiglu", forward_guarantees={"arithmetic": "backend_defined"},
@@ -501,4 +598,5 @@ def flashinfer_nvfp4_swiglu_mlp(config: GPTConfig) -> Any:
 __all__ = ("gelu_mlp", "swiglu_mlp", "liger_swiglu_mlp", "flashinfer_fp8_gelu_mlp", "flashinfer_fp8_swiglu_mlp",
            "flashinfer_nvfp4_gelu_mlp", "flashinfer_nvfp4_swiglu_mlp",
            "flashinfer_fp8_quantized_gelu_mlp", "flashinfer_fp8_quantized_swiglu_mlp",
-           "flashinfer_nvfp4_quantized_gelu_mlp", "flashinfer_nvfp4_quantized_swiglu_mlp")
+           "flashinfer_nvfp4_quantized_gelu_mlp", "flashinfer_nvfp4_quantized_swiglu_mlp",
+           "dense_formula", "dense_functional", "dense_state_shapes")

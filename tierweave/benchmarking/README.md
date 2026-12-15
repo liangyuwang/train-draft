@@ -2,14 +2,18 @@
 
 Use `run_benchmark` for a single `BenchmarkCase` or `run_manifest` for
 a collection of comparisons. Both work with the installed package and the
-Python standard library. Each caller supplies its own workloads, reference
-calculations and numerical criteria.
+Python standard library. Callers can supply their own workloads or pass a
+component registry to [discover built-in comparisons](#compare-registered-modules).
+The runner imports no model code.
 
 | Task | Public entry points | Source |
 | --- | --- | --- |
 | Read an experiment document | `parse_manifest`, `BenchmarkDefinition` | [schema.py](schema.py) |
 | Bind workload IDs and expand sweeps | `BenchmarkRegistry`, `BenchmarkPoint` | [registry.py](registry.py) |
-| Run a file across seeds | `run_manifest`, `BenchmarkSuiteReport` | [suite.py](suite.py) |
+| Discover module comparisons | `list_benchmarks`, `get_benchmark`, `register_benchmarks`, `ModuleBenchmark` | [discovery.py](discovery.py) |
+| Prepare local modules with common weights, inputs and gradients | `ModuleSource`, `local_module_case`, `local_contract` | [modules.py](modules.py) |
+| Select a module's local coordinates from complete logical tensors | `project_parameters`, `project_reference` | [projection.py](projection.py) |
+| Run a file or an in-memory manifest across seeds | `run_manifest`, `BenchmarkSuiteReport` | [suite.py](suite.py) |
 | Time an implementation and check its results | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
 | Format a single report | `format_report` | [report.py](report.py) |
 | Validate CPU/CUDA targets and record a supplied Torch environment | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
@@ -78,25 +82,109 @@ print(result.format_text())
 assert result.passed
 ```
 
+## Compare registered modules
+
+Pass an owner implementing [`ModuleSource`](modules.py) to `list_benchmarks`.
+Discovery reads each operation's declaration and groups implementations
+by kind and operation. It skips operations without a declaration or a
+candidate. No factory, device probe or optional dependency is needed.
+
+To run all comparisons with their owners' defaults, supply the source
+explicitly. This example uses the [GPT component registry](../modeling/gpt/components/README.md).
+
+```python
+from tierweave.benchmarking import BenchmarkRegistry, register_benchmarks, run_manifest
+from tierweave.modeling import gpt
+
+registry = BenchmarkRegistry()
+comparisons = register_benchmarks(registry, gpt)
+manifest = {"schema_version": 1, "benchmarks": [b.default_experiment() for b in comparisons]}
+report = run_manifest(manifest, registry=registry, verify_timed=True)
+print(report.format_text())
+```
+
+`get_benchmark(source, workload)` returns one comparison. Its `case()`
+uses the declared input factory to configure operands and an independent
+equation. The shared local module code checks device, schema, layout and
+precision, generates canonical operands and compares named outputs and
+gradients. The `candidates` tuple lists local and registered modules.
+A registered reference appears there and is excluded from the alternatives
+automatically. A functional reference is supplied by the operation and runs
+as the baseline even when only one module is registered. In both cases the
+independent CPU equation checks the baseline when timed verification is on.
+Take a new snapshot after registering additional backends.
+
+### Choose how to check and time implementations
+
+See [numerical references and performance baselines](../../docs/benchmarking.md#numerical-references-and-performance-baselines).
+Use `case(dtype=..., reference_dtype=..., performance_baseline=...)` or the
+same keys in a named module experiment's `parameters`. FP16/BF16 trials
+default to FP32 verification. Other trials default to the measured dtype.
+
+- For a shared dtype, the reference is timed and is the default speed
+  baseline. Select any measured backend as the basis for speed ratios.
+- For a higher-precision reference, the runner checks a separate untimed
+  observation, labelled with its precision. Choose a measured implementation
+  for ratios. Without that choice the report shows absolute timings.
+  A manifest includes the ordinary reference implementation in the timing
+  group. In Python include its name in the candidates to time it.
+  A backend can decline the measured precision without losing its ability
+  to provide the higher-precision reference.
+
+```python
+from tierweave.benchmarking import get_benchmark, run_benchmark
+from tierweave.modeling import gpt
+
+attention = get_benchmark(gpt, "attention.causal.training")
+case = attention.case(dtype="bfloat16", reference_dtype="float32", performance_baseline="sdpa")
+report = run_benchmark(case, ["eager", "sdpa"], verify_timed=True)
+print([(r.candidate, r.status) for r in report.results])
+```
+
+### Use complete logical operands
+
+`comparison.reference_outputs(inputs, weights, output_gradient=..., dtype="float32", **options)`
+computes a CPU reference with caller-supplied tensors. Pass the matching
+family options and a complete module-relative state dictionary. The result
+maps `output`, optional `input_gradient` and each `<parameter>_gradient` to
+detached tensors. Integer inputs have no gradient. Providing a cotangent
+selects training. Otherwise the default is prefill. For a supported
+`mode="decode"` pass the complete prefix through the current query to
+obtain the last output. Use FP32 or FP64. The reference validates the
+logical keys, shapes, index ranges, finite values and independent equation.
+
+Use `project_parameters(module, weights)` to prepare an individual shard.
+Then `project_reference(module, results, tokens=...)` selects local
+observables from the complete result. Pass a slice or a tuple of global
+sequence indices for the local token order. The module declares parameter
+coordinates. The caller completes communication and replica reductions
+before comparison. See the [attention example](../modeling/gpt/components/attention/README.md#check-a-parallel-implementation-against-eager).
+
 ## Binding and configuration
 
 - Each registry belongs to its caller. A document can select only an explicitly
   registered workload. Arbitrary module names and executable expressions have
   no role in resolution. Use trusted Python factories and validators.
 - `registry.resolve(path)` expands experiments in declaration order, running
-  the optional validator on every point before selecting by name. Keep the
-  validator free of model allocation. A factory receives a point plus
+  the optional validator on every point before filtering. Both `resolve`
+  and `run_manifest` accept `name` and an optional collection of registered
+  workload IDs in `workloads`. Both filters must match. Keep validation
+  free of model allocation. A factory receives a point plus
   `seed` and `device` and returns a case or a context manager yielding one.
 - A named comparison declares a string baseline and a list of candidates.
   Supply `candidates=` at registration to constrain that list and enable
-  `"registered"` discovery. The actual case reference must match the baseline.
+  `"registered"` discovery. The declared reference implementation must match the baseline.
 - A sweep replaces `candidates` with a single `variable`, for example
   `{"depth":[1,2,4]}`, and sets `baseline` to `{"depth":1}`. Use `fixed`
   for the unchanged settings. The factory calls `point.settings()` to get two
   independent dictionaries. Its case uses `case.reference` and `case.variable`
   as the two implementation names. The runner measures a fresh pair per point.
 - With a named experiment, `overrides` accepts a mapping or JSON string.
-  Use existing fields and parameter types. Invalid axes, unknown fields,
+  Preserve existing fields and parameter types. A workload can opt into
+  additional override keys with `register(..., optional_parameters=...)`.
+  Named component comparisons declare two optional strings,
+  `reference_dtype` and `performance_baseline`.
+  Invalid axes, unknown fields,
   duplicate JSON keys and changes to the workload ID are rejected.
 - `result.to_dict()` records parameters, selected implementations or both
   settings, seed and device alongside case conditions. A workload should add
@@ -112,10 +200,18 @@ numerical comparison uses a separate untimed observation. With
 to check every timed result against an untimed baseline observation.
 Use independent formulas when both implementations might share an error.
 
+To supply an independent accuracy-only observation, set
+`BenchmarkCase.prepare_reference` and give `case.reference` a distinct name.
+The runner calls it once, validates its output and invokes
+`compare_reference(snapshot, snapshot)` even without timed verification.
+The callback must check an independent expected result. A named manifest
+can also measure the implementation under `case.timed_reference`.
+
 A failed reference blocks its candidates. Mismatches retain timings and have
 no speedup. Each point needs at least one passing candidate and no mismatches
 to pass. Optional exclusions retain their reasons. The median speedup is the
-reference median divided by the candidate median. A passing result establishes
+selected performance baseline median divided by the candidate median.
+Both must be passing timings from the same case. A passing result establishes
 only the declared checks. See the [coverage inventory](../../docs/benchmarking.md).
 
 Raise `BenchmarkUnavailable` or `BenchmarkNotApplicable` with a nonempty reason

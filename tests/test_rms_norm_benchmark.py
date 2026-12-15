@@ -4,8 +4,8 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
-from examples.benchmarking.workloads.rms_norm import rms_norm_candidates, rms_norm_case
-from tierweave.benchmarking import run_benchmark
+from tierweave.benchmarking import get_benchmark, run_benchmark
+from tierweave.modeling import gpt
 from tierweave.modeling.gpt import GPTBuilder
 from tierweave.modeling.gpt.components import registry
 from tierweave.modeling.gpt.components.norm.rms import rms_norm
@@ -16,9 +16,10 @@ class RMSNormBenchmarkTests(unittest.TestCase):
     def test_training_compares_outputs_and_both_gradients_at_same_scale(self):
         import torch
 
-        case = rms_norm_case(shape=(2, 5, 13), seed=31)
+        benchmark = get_benchmark(gpt, "norm.rms")
+        case = benchmark.case(shape=(2, 5, 13), seed=31)
         rng = torch.get_rng_state()
-        report = run_benchmark(case, rms_norm_candidates(), warmup=1, repeats=2)
+        report = run_benchmark(case, benchmark.candidates, warmup=1, repeats=2)
         results = {item.candidate: item for item in report.results}
         self.assertEqual(results["rms_norm"].status, "reference")
         native = results["torch_rms_norm"]
@@ -37,7 +38,7 @@ class RMSNormBenchmarkTests(unittest.TestCase):
             module.forward = lambda hidden: hidden * module.weight
             return module
 
-        case = rms_norm_case(shape=(2, 3, 11), eps=0.01)
+        case = get_benchmark(gpt, "norm.rms").case(shape=(2, 3, 11), eps=0.01)
         with patch.object(GPTBuilder, "component", unnormalized):
             # Two identical faulty modules still agree with each other.
             dev = run_benchmark(case, ["torch_rms_norm"], warmup=0, repeats=1)
@@ -54,7 +55,7 @@ class RMSNormBenchmarkTests(unittest.TestCase):
     def test_verified_formula_covers_training_and_forward_only(self):
         for mode, query in (("training", 3), ("prefill", 3), ("decode", 1)):
             with self.subTest(mode=mode):
-                case = rms_norm_case(shape=(2, query, 7), mode=mode, eps=0.01)
+                case = get_benchmark(gpt, "norm.rms").case(shape=(2, query, 7), mode=mode, eps=0.01)
                 report = run_benchmark(case, ["torch_rms_norm"], warmup=0, repeats=1, verify_timed=True)
                 self.assertEqual([item.status for item in report.results], ["reference", "passed"])
                 self.assertIn("formula.output", {check.name for check in report.results[0].checks})
@@ -62,12 +63,12 @@ class RMSNormBenchmarkTests(unittest.TestCase):
     def test_inference_cases_measure_forward_and_validate_query_shape(self):
         for mode, query in (("prefill", 3), ("decode", 1)):
             with self.subTest(mode=mode):
-                case = rms_norm_case(shape=(2, query, 7), mode=mode)
+                case = get_benchmark(gpt, "norm.rms").case(shape=(2, query, 7), mode=mode)
                 result = run_benchmark(case, ["torch_rms_norm"], warmup=0, repeats=1).results[-1]
                 self.assertEqual(result.status, "passed")
                 self.assertEqual([check.name for check in result.checks], ["output"])
         with self.assertRaisesRegex(ValueError, "query length one"):
-            rms_norm_case(shape=(1, 3, 7), mode="decode")
+            get_benchmark(gpt, "norm.rms").case(shape=(1, 3, 7), mode="decode")
 
     def test_inference_can_load_a_frozen_scale_from_a_buffer(self):
         import torch
@@ -90,13 +91,13 @@ class RMSNormBenchmarkTests(unittest.TestCase):
 
             for mode, length in (("prefill", 3), ("decode", 1)):
                 with self.subTest(mode=mode):
-                    case = rms_norm_case(shape=(2, length, 7), mode=mode)
+                    case = get_benchmark(gpt, "norm.rms").case(shape=(2, length, 7), mode=mode)
                     report = run_benchmark(case, ["frozen_scale"], warmup=0, repeats=1, verify_timed=True)
                     self.assertEqual(report.results[1].status, "passed")
                     self.assertEqual(report.results[1].metadata["tensor_bytes"]["parameters"], 0)
 
     def test_forward_sample_requires_finite_output_with_the_declared_shape_and_dtype(self):
-        case = rms_norm_case(shape=(1, 1, 8), mode="decode")
+        case = get_benchmark(gpt, "norm.rms").case(shape=(1, 1, 8), mode="decode")
         with case.prepare("rms_norm") as prepared:
             output, = prepared.run()
             prepared.validate_sample((output,))
@@ -123,9 +124,10 @@ class RMSNormBenchmarkTests(unittest.TestCase):
                 return module
 
             rng = torch.get_rng_state()
-            self.assertIn("test_bad_gradient", rms_norm_candidates())
-            self.assertNotIn("test_other_operation", rms_norm_candidates())
-            case = rms_norm_case(shape=(2, 3, 11))
+            benchmark = get_benchmark(gpt, "norm.rms")
+            self.assertIn("test_bad_gradient", benchmark.candidates)
+            self.assertNotIn("test_other_operation", benchmark.candidates)
+            case = benchmark.case(shape=(2, 3, 11))
             report = run_benchmark(case, ["test_bad_gradient", "test_other_operation"], warmup=0, repeats=1)
             results = {item.candidate: item for item in report.results}
             self.assertEqual(results["test_other_operation"].status, "not_applicable")
@@ -145,7 +147,8 @@ class RMSNormBenchmarkTests(unittest.TestCase):
             def wrong_dtype(config):
                 raise AssertionError("An inapplicable implementation was constructed")
 
-            result = run_benchmark(rms_norm_case(), ["test_fp64_grad"], warmup=0, repeats=1).results[-1]
+            case = get_benchmark(gpt, "norm.rms").case()
+            result = run_benchmark(case, ["test_fp64_grad"], warmup=0, repeats=1).results[-1]
             self.assertEqual(result.status, "not_applicable")
 
     def test_large_cuda_ordinal_cannot_alias_a_different_device(self):
@@ -156,7 +159,8 @@ class RMSNormBenchmarkTests(unittest.TestCase):
                 patch.object(torch.cuda, "device", side_effect=AssertionError("Entered a different GPU")):
             for device in ("cuda:255", "cuda:256"):
                 with self.subTest(device=device):
-                    report = run_benchmark(rms_norm_case(device=device), [], warmup=0, repeats=1)
+                    case = get_benchmark(gpt, "norm.rms").case(device=device)
+                    report = run_benchmark(case, [], warmup=0, repeats=1)
                     self.assertEqual(report.results[0].status, "unavailable")
                     self.assertIn(device, report.results[0].reason)
 

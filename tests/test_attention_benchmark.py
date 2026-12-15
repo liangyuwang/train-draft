@@ -1,17 +1,45 @@
 """Full-sequence local causal attention comparisons with real forward and backward."""
 from dataclasses import replace
 import importlib.util
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from examples.benchmarking.workloads.attention import (
-    attention_training_candidates, attention_training_case,
-)
-from tierweave.benchmarking import run_benchmark
+from tierweave.benchmarking import BenchmarkNotApplicable, get_benchmark, run_benchmark
 from tierweave.core.parameter_layout import declare_parameter_layout
+from tierweave.modeling import gpt
 from tierweave.modeling.gpt import GPTBuilder
 from tierweave.modeling.gpt.components import registry
 from tierweave.modeling.gpt.components.attention.softmax import eager_attention
+
+
+class AttentionDeclarationTests(unittest.TestCase):
+    def test_flash_attention_requires_a_local_cuda_half_precision_contract(self):
+        benchmark = get_benchmark(gpt, "attention.causal.training")
+        for name in ("flash_attn", "flash_attn4"):
+            self.assertIn(name, benchmark.candidates)
+            for device, reason in (("cpu", "cpu"), ("cuda", "precision contract")):
+                case = benchmark.case(device=device, dtype="float32")
+                with self.subTest(name=name, device=device), self.assertRaisesRegex(BenchmarkNotApplicable, reason):
+                    with case.prepare(name):
+                        self.fail("Incompatible implementation reached execution")
+
+    def test_flash_attention_checks_geometry_and_target_before_loading_the_kernel(self):
+        inputs = get_benchmark(gpt, "attention.causal.training").declaration.inputs
+        check = inputs((1, 8, 64), num_heads=4)["check_candidate"]
+        self.assertIsNone(check("sdpa", None))
+        self.assertIsNone(check("eager", None))
+        for name, width, supported, unsupported in (("flash_attn", 257, 8, 10), ("flash_attn4", 12, 10, 8)):
+            with self.subTest(name=name):
+                invalid = inputs((1, 8, width), num_heads=1)["check_candidate"]
+                self.assertEqual(invalid(name, None)[0], "not_applicable")
+                torch = SimpleNamespace(version=SimpleNamespace(hip="6.0"))
+                self.assertEqual(check(name, torch)[0], "unavailable")
+                torch.version.hip = None
+                torch.cuda = SimpleNamespace(get_device_capability=lambda: (unsupported, 0))
+                self.assertEqual(check(name, torch)[0], "unavailable")
+                torch.cuda.get_device_capability = lambda: (supported, 0)
+                self.assertIsNone(check(name, torch))
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")
@@ -20,9 +48,10 @@ class AttentionBenchmarkTests(unittest.TestCase):
         import torch
 
         rng = torch.get_rng_state()
+        benchmark = get_benchmark(gpt, "attention.causal.training")
         for bias in (False, True):
             with self.subTest(bias=bias):
-                case = attention_training_case(shape=(2, 4, 8), num_heads=2, bias=bias, seed=31)
+                case = benchmark.case(shape=(2, 4, 8), num_heads=2, bias=bias, seed=31)
                 report = run_benchmark(case, ["sdpa"], warmup=1, repeats=2)
                 reference, candidate = report.results
                 self.assertEqual((reference.candidate, reference.status), ("eager", "reference"))
@@ -62,7 +91,7 @@ class AttentionBenchmarkTests(unittest.TestCase):
             module.projection.weight.register_hook(lambda gradient: -gradient)
             return module
 
-        case = attention_training_case(shape=(2, 4, 8), num_heads=2)
+        case = get_benchmark(gpt, "attention.causal.training").case(shape=(2, 4, 8), num_heads=2)
         with patch.object(GPTBuilder, "component", wrong_gradient):
             dev = run_benchmark(case, ["sdpa"], warmup=0, repeats=1)
             self.assertEqual(dev.results[-1].status, "passed")
@@ -75,9 +104,10 @@ class AttentionBenchmarkTests(unittest.TestCase):
         self.assertIsNone(report.to_dict()["results"][-1]["median_speedup"])
 
     def test_verified_formula_checks_input_and_every_parameter_with_and_without_bias(self):
+        benchmark = get_benchmark(gpt, "attention.causal.training")
         for bias in (False, True):
             with self.subTest(bias=bias):
-                case = attention_training_case(shape=(2, 4, 12), num_heads=3, bias=bias)
+                case = benchmark.case(shape=(2, 4, 12), num_heads=3, bias=bias)
                 report = run_benchmark(case, ["sdpa"], warmup=0, repeats=1, verify_timed=True)
                 self.assertEqual([item.status for item in report.results], ["reference", "passed"])
                 expected = {"formula.output", "formula.input_gradient",
@@ -90,7 +120,7 @@ class AttentionBenchmarkTests(unittest.TestCase):
     def test_incomplete_timed_backward_disqualifies_an_otherwise_correct_reference(self):
         import torch
 
-        case = attention_training_case(shape=(2, 4, 8), num_heads=2)
+        case = get_benchmark(gpt, "attention.causal.training").case(shape=(2, 4, 8), num_heads=2)
         grad = torch.autograd.grad
         calls = 0
 
@@ -127,10 +157,11 @@ class AttentionBenchmarkTests(unittest.TestCase):
                 module.projection.weight.register_hook(lambda grad: -grad)
                 return module
 
-            names = attention_training_candidates()
+            benchmark = get_benchmark(gpt, "attention.causal.training")
+            names = benchmark.candidates
             self.assertTrue({"test_registered_eager", "test_projection_gradient", "eager", "sdpa"}.issubset(names))
             self.assertNotIn("flashinfer", names)
-            case = attention_training_case(shape=(2, 4, 8), num_heads=2, bias=True)
+            case = benchmark.case(shape=(2, 4, 8), num_heads=2, bias=True)
             report = run_benchmark(case, ["test_registered_eager", "test_projection_gradient"], warmup=0, repeats=1)
             _, registered, result = report.results
             self.assertEqual(registered.status, "passed")
@@ -160,7 +191,7 @@ class AttentionBenchmarkTests(unittest.TestCase):
             def unknown_layout(config):
                 return declare_parameter_layout(eager_attention(config), None)
 
-            case = attention_training_case(shape=(2, 4, 8), num_heads=2)
+            case = get_benchmark(gpt, "attention.causal.training").case(shape=(2, 4, 8), num_heads=2)
             names = ["test_wrong_cotangent", "test_packed", "test_unknown_layout"]
             for result in run_benchmark(case, names, warmup=0, repeats=1).results[1:]:
                 with self.subTest(candidate=result.candidate):
