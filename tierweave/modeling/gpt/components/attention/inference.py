@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..registry import ComponentComparison, ComponentTrial
+from ..utils import comparison_operands
 
 
 def _inference_inputs(*, logical, resources, batch_size, sequence_length, hidden_size, num_heads,
@@ -22,13 +23,7 @@ def _inference_inputs(*, logical, resources, batch_size, sequence_length, hidden
         import torch
 
         measured = getattr(torch, dtype)
-        rng = torch.Generator(device="cpu").manual_seed(seed)
-
-        def draw(dims, scale=1.0):
-            return torch.randn(dims, dtype=torch.float32, device="cpu", generator=rng).mul_(scale).to(measured)
-
-        inputs = draw(shape)
-        weights = {key: draw(dims, recipe["weight_scale"]) for key, dims in recipe["state_shapes"].items()}
+        inputs, weights, _ = comparison_operands(torch, shape, recipe, measured, seed)
         if precision is not None:
             # Replay the entire prefix on CPU. Only the measured call needs a paged cache.
             hidden = inputs.to(getattr(torch, precision))

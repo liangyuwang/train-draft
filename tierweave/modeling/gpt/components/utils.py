@@ -4,6 +4,7 @@ Symbol index (private helpers, not registered components):
     _validate_liger_tensors   Local CUDA shape/layout/dtype checks for norm/ffn.
     _validate_process_group  Explicit group membership/order for attention/ffn.
     _parameter_check_values  Current logical or certified physical weight views.
+    comparison_operands      Seeded logical activations, weights and output gradients.
     bind_component_kernels  Call-scoped external component implementations.
     _prepared_linear        Ordinary Linear slots with an adapted projection.
     _quantized_linear       Physical payload/scale slots and explicit input scales.
@@ -27,6 +28,20 @@ from ....communication.backends.torch_distributed import describe_group_backend
 
 _component_kernels: ContextVar[Mapping[int, Callable[..., Any]] | None] = ContextVar(
     "tierweave_component_kernels", default=None)
+
+
+def comparison_operands(torch, shape, setup, dtype, seed, *, training=False):
+    """Draw complete logical tensors on CPU before promotion, packing or sharding."""
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+
+    def draw(size, scale=1.0):
+        return torch.randn(size, device="cpu", dtype=torch.float32, generator=generator).mul_(scale).to(dtype)
+
+    hidden = draw(shape)
+    shapes, scale = setup["state_shapes"], setup["weight_scale"]
+    shapes = shapes() if callable(shapes) else shapes
+    weights = {key: draw(size, scale(key) if callable(scale) else scale) for key, size in shapes.items()}
+    return hidden, weights, draw(setup.get("output_shape", shape)) if training else None
 
 
 @contextmanager

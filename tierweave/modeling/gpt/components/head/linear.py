@@ -23,6 +23,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...config import GPTConfig
+from ..low_precision import low_precision_comparison
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
@@ -95,8 +96,12 @@ def linear_head(config: GPTConfig) -> Any:
     return declare_forward_rng(module, False)
 
 
+_LOW_PRECISION = low_precision_comparison(_LINEAR_HEAD_BENCHMARK, "lm_head")
+
+
 @register_component(
     "head", "flashinfer_fp8", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts("tierweave.head.flashinfer_fp8", modes=("prefill", "decode"),
                                   dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={},
@@ -114,6 +119,7 @@ def flashinfer_fp8_head(config: GPTConfig) -> Any:
 
 @register_component(
     "head", "flashinfer_nvfp4", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts("tierweave.head.flashinfer_nvfp4", modes=("prefill", "decode"),
                                   dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={},
@@ -140,6 +146,7 @@ def _quantized_head(config, backend, output_dtype, input_dtype):
 
 @register_component(
     "head", "flashinfer_fp8_quantized", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "float8_e4m3fn"),
     contracts=_quantized_contracts("tierweave.head.flashinfer_fp8_quantized", "flashinfer_fp8", bias=False,
@@ -156,6 +163,7 @@ def flashinfer_fp8_quantized_head(config: GPTConfig, *, output_dtype: str = "bfl
 
 @register_component(
     "head", "flashinfer_nvfp4_quantized", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "uint8"),
     contracts=_quantized_contracts("tierweave.head.flashinfer_nvfp4_quantized", "flashinfer_nvfp4", bias=False,

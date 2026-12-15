@@ -71,6 +71,7 @@ from functools import partial
 from typing import Any, Callable, Mapping
 
 from ...config import GPTConfig
+from ..low_precision import low_precision_comparison
 from ....backends.transformer_engine import TransformerEngineCPBackend
 from .....core.model_state import AttentionState, KVCacheSpec
 from .....core.parameter_layout import declare_parameter_layout
@@ -437,8 +438,14 @@ def _quantized_attention(config, implementation, attention_backend, output_dtype
     return declare_parameter_layout(module, f"attention.{implementation}.quantized.direct.v1")
 
 
+_LOW_PRECISION = low_precision_comparison(
+    _CAUSAL_BENCHMARK, "attention", workload="attention.causal", bias=True,
+)
+
+
 @register_component(
     "attention", "flashinfer_fp8_quantized", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_quantized_contracts("tierweave.attention.flashinfer_fp8_quantized", "flashinfer_fp8", encoded_inputs=False),
     parameter_schema="attention.fp8_qkv_projection_weight_scale.v1", parameter_layout_kind="direct",
@@ -453,6 +460,7 @@ def flashinfer_fp8_quantized_attention(config: GPTConfig, *, attention_backend: 
 
 @register_component(
     "attention", "flashinfer_nvfp4_quantized", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_quantized_contracts("tierweave.attention.flashinfer_nvfp4_quantized", "flashinfer_nvfp4", encoded_inputs=False),
     parameter_schema="attention.nvfp4_qkv_projection_weight_scales.v1", parameter_layout_kind="direct",
@@ -467,6 +475,7 @@ def flashinfer_nvfp4_quantized_attention(config: GPTConfig, *, attention_backend
 
 @register_component(
     "attention", "flashinfer_fp8", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts("tierweave.attention.flashinfer_fp8", modes=("prefill", "decode"),
                                   dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={}),
@@ -482,6 +491,7 @@ def flashinfer_fp8_attention(config: GPTConfig, *, attention_backend: str = "sdp
 
 @register_component(
     "attention", "flashinfer_nvfp4", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts("tierweave.attention.flashinfer_nvfp4", modes=("prefill", "decode"),
                                   dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={}),

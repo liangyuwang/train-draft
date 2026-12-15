@@ -66,6 +66,7 @@ from .....core.communication import GroupSpec
 from .....core.module_effects import declare_composed_forward_rng
 from .....core.parameter_layout import ParameterPack, declare_parameter_layout, get_parameter_view
 from .....core.precision import AdapterComputePrecision
+from ..low_precision import low_precision_comparison
 
 
 GELU_MOE_OPERATION = "gelu_moe.v1"
@@ -291,8 +292,13 @@ def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, to
     return declare_parameter_layout(FlashInferMoE(), layout)
 
 
+_SWIGLU_BENCHMARK = _moe_benchmark("swiglu", _swiglu_moe_inputs)
+_LOW_PRECISION = low_precision_comparison(_SWIGLU_BENCHMARK, "moe_swiglu", bias=False)
+
+
 @register_component(
     "mlp", "flashinfer_fp8_moe", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
     contracts=_matching_contracts("tierweave.ffn.flashinfer_fp8_moe", modes=("prefill", "decode"),
                                   dtypes=("bfloat16",), forward_guarantees={}, backward_guarantees={},
@@ -309,6 +315,7 @@ def flashinfer_fp8_moe(config: GPTConfig, *, num_experts: int = 8, top_k: int = 
 
 @register_component(
     "mlp", "flashinfer_nvfp4_moe", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
     contracts=_matching_contracts("tierweave.ffn.flashinfer_nvfp4_moe", modes=("prefill", "decode"),
                                   dtypes=("bfloat16",), forward_guarantees={}, backward_guarantees={},
@@ -337,6 +344,7 @@ def _quantized_moe_contract(fp8: bool) -> tuple[ComponentContract, ...]:
 
 @register_component(
     "mlp", "flashinfer_fp8_quantized_moe", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
     contracts=_quantized_moe_contract(True), parameter_schema="moe.fp8_grouped_swiglu.v1",
     parameter_layout_kind="direct", parameter_layout_recipe="moe.flashinfer_fp8_moe.quantized.direct.v1",
@@ -350,6 +358,7 @@ def flashinfer_fp8_quantized_moe(config: GPTConfig, *, num_experts: int = 8, top
 
 @register_component(
     "mlp", "flashinfer_nvfp4_quantized_moe", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(_LOW_PRECISION,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
     contracts=_quantized_moe_contract(False), parameter_schema="moe.nvfp4_grouped_swiglu.v1",
     parameter_layout_kind="direct", parameter_layout_recipe="moe.flashinfer_nvfp4_moe.quantized.direct.v1",
@@ -816,7 +825,7 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
 
 @register_component(
     "mlp", "sonicmoe", modes=("training", "prefill", "decode"), backend="sonicmoe",
-    operation=SWIGLU_MOE_OPERATION, benchmark=_moe_benchmark("swiglu", _swiglu_moe_inputs),
+    operation=SWIGLU_MOE_OPERATION, benchmark=_SWIGLU_BENCHMARK,
     dependencies=("torch", "sonic-moe>=0.1.2,<0.2"), devices=("cuda",),
     dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts(

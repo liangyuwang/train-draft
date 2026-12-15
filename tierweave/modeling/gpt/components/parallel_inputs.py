@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from ....communication.binding import bind_communication
 from ..config import GPTComponents
 from .registry import ComponentTrial, bind_component_contract, get_component_info, resolve_components
+from .utils import comparison_operands
 
 
 @dataclass(frozen=True)
@@ -84,21 +85,13 @@ def _partition(config, shape, weights, rank, size, layout, sequence_parallel, tp
 
 
 def _operands(torch, shape, setup, dtype, seed, training, routing):
-    generator = torch.Generator(device="cpu").manual_seed(seed)
-
-    def draw(size, scale=1.0):
-        return torch.randn(size, device="cpu", dtype=torch.float32, generator=generator).mul_(scale).to(dtype)
-
-    hidden = draw(shape)
-    shapes, scale = setup["state_shapes"], setup["weight_scale"]
-    shapes = shapes() if callable(shapes) else shapes
-    weights = {key: draw(size, scale(key) if callable(scale) else scale) for key, size in shapes.items()}
+    hidden, weights, gradient = comparison_operands(torch, shape, setup, dtype, seed, training=training)
     if routing == "hot":
         # Force the same top-k set on every rank without changing the routing algorithm.
         hidden[..., 0] = 1
         k = setup["conditions"]["top_k"]
         weights["router.weight"].zero_()[:k, 0] = torch.linspace(1.5, 0.5, k, device="cpu", dtype=dtype)
-    return hidden, weights, draw(shape) if training else None
+    return hidden, weights, gradient
 
 
 def _evaluate(torch, forward, hidden, weights, gradient):

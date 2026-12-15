@@ -38,6 +38,7 @@ from functools import partial
 from typing import Any, Mapping
 
 from ...config import GPTConfig
+from ..low_precision import low_precision_comparison
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
@@ -153,8 +154,12 @@ def _dense_benchmark(activation, inputs):
     )
 
 
+_GELU_BENCHMARK = _dense_benchmark("gelu", _gelu_inputs)
+_SWIGLU_BENCHMARK = _dense_benchmark("swiglu", _swiglu_inputs)
+
+
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),
-                    operation=GELU_FFN_OPERATION, benchmark=_dense_benchmark("gelu", _gelu_inputs),
+                    operation=GELU_FFN_OPERATION, benchmark=_GELU_BENCHMARK,
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.ffn.gelu", forward_guarantees={"arithmetic": "backend_defined"},
@@ -174,7 +179,7 @@ def gelu_mlp(config: GPTConfig) -> Any:
 
 
 @register_component("mlp", "swiglu", backend="torch", dependencies=("torch",),
-                    operation=SWIGLU_FFN_OPERATION, benchmark=_dense_benchmark("swiglu", _swiglu_inputs),
+                    operation=SWIGLU_FFN_OPERATION, benchmark=_SWIGLU_BENCHMARK,
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.ffn.swiglu", forward_guarantees={"arithmetic": "backend_defined"},
@@ -490,8 +495,13 @@ def _quantized_mlp(config: GPTConfig, backend: str, *, gated: bool,
     return declare_parameter_layout(module, layout)
 
 
+_LOW_PRECISION_GELU = low_precision_comparison(_GELU_BENCHMARK, "dense_ffn_gelu")
+_LOW_PRECISION_SWIGLU = low_precision_comparison(_SWIGLU_BENCHMARK, "dense_ffn_swiglu")
+
+
 @register_component(
     "mlp", "flashinfer_fp8_quantized_gelu", backend="flashinfer", modes=("prefill", "decode"),
+    comparisons=(_LOW_PRECISION_GELU,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "float8_e4m3fn"),
     contracts=_quantized_contracts("tierweave.ffn.flashinfer_fp8_quantized_gelu", "flashinfer_fp8",
@@ -507,6 +517,7 @@ def flashinfer_fp8_quantized_gelu_mlp(config: GPTConfig, *, output_dtype: str = 
 
 @register_component(
     "mlp", "flashinfer_fp8_quantized_swiglu", backend="flashinfer", modes=("prefill", "decode"),
+    comparisons=(_LOW_PRECISION_SWIGLU,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "float8_e4m3fn"),
     contracts=_quantized_contracts("tierweave.ffn.flashinfer_fp8_quantized_swiglu", "flashinfer_fp8",
@@ -522,6 +533,7 @@ def flashinfer_fp8_quantized_swiglu_mlp(config: GPTConfig, *, output_dtype: str 
 
 @register_component(
     "mlp", "flashinfer_nvfp4_quantized_gelu", backend="flashinfer", modes=("prefill", "decode"),
+    comparisons=(_LOW_PRECISION_GELU,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "uint8"),
     contracts=_quantized_contracts("tierweave.ffn.flashinfer_nvfp4_quantized_gelu", "flashinfer_nvfp4",
@@ -537,6 +549,7 @@ def flashinfer_nvfp4_quantized_gelu_mlp(config: GPTConfig, *, output_dtype: str 
 
 @register_component(
     "mlp", "flashinfer_nvfp4_quantized_swiglu", backend="flashinfer", modes=("prefill", "decode"),
+    comparisons=(_LOW_PRECISION_SWIGLU,),
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "uint8"),
     contracts=_quantized_contracts("tierweave.ffn.flashinfer_nvfp4_quantized_swiglu", "flashinfer_nvfp4",
@@ -552,6 +565,7 @@ def flashinfer_nvfp4_quantized_swiglu_mlp(config: GPTConfig, *, output_dtype: st
 
 @register_component(
     "mlp", "flashinfer_fp8_gelu", backend="flashinfer", dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"),
+    comparisons=(_LOW_PRECISION_GELU,),
     modes=("prefill", "decode"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts("tierweave.ffn.flashinfer_fp8_gelu", modes=("prefill", "decode"),
                                   dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={},
@@ -566,6 +580,7 @@ def flashinfer_fp8_gelu_mlp(config: GPTConfig) -> Any:
 
 @register_component(
     "mlp", "flashinfer_fp8_swiglu", backend="flashinfer", dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"),
+    comparisons=(_LOW_PRECISION_SWIGLU,),
     modes=("prefill", "decode"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts("tierweave.ffn.flashinfer_fp8_swiglu", modes=("prefill", "decode"),
                                   dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={},
@@ -581,6 +596,7 @@ def flashinfer_fp8_swiglu_mlp(config: GPTConfig) -> Any:
 
 @register_component(
     "mlp", "flashinfer_nvfp4_gelu", backend="flashinfer", dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"),
+    comparisons=(_LOW_PRECISION_GELU,),
     modes=("prefill", "decode"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts("tierweave.ffn.flashinfer_nvfp4_gelu", modes=("prefill", "decode"),
                                   dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={},
@@ -595,6 +611,7 @@ def flashinfer_nvfp4_gelu_mlp(config: GPTConfig) -> Any:
 
 @register_component(
     "mlp", "flashinfer_nvfp4_swiglu", backend="flashinfer", dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"),
+    comparisons=(_LOW_PRECISION_SWIGLU,),
     modes=("prefill", "decode"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts("tierweave.ffn.flashinfer_nvfp4_swiglu", modes=("prefill", "decode"),
                                   dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={},

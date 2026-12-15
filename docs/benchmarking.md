@@ -506,6 +506,16 @@ outside the chosen `rtol` and `atol`.
 See the [validation record](validation.md#local-attention-training-benchmark)
 for a measured CPU comparison.
 
+### Compare low-precision components
+
+The [five FP8 and NVFP4 comparisons](../tierweave/modeling/gpt/components/README.md#prepared-fp8-and-nvfp4-inference)
+measure whole local components, including activation quantization. The
+reference uses the same inputs and logical weights before packing.
+For example, on a compatible device, run
+`python scripts/benchmark.py run --builtin --name attention_low_precision --device cuda --format text`.
+This uses SDPA with low-precision projections. The paged FlashInfer attention
+kernel is covered separately below.
+
 ### Compare attention inference
 
 The built-in `causal_attention_inference` measures one module call, including

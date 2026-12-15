@@ -202,6 +202,29 @@ and [distributed FFN](ffn/README.md#distributed-comparisons) examples.
 The caller supplies external resources. Cross-module schedules and training
 recipes belong in example workloads.
 
+### Prepared FP8 and NVFP4 inference
+
+The owners share [low_precision.py](low_precision.py) across five local
+comparisons. Each includes the complete component, its timed logical
+baseline and four FlashInfer variants with floating or prequantized weights.
+
+| Workload | Timed baseline | Boundary |
+|---|---|---|
+| `attention.causal.low_precision` | `eager` | QKV projection, uncached causal SDPA and output projection during prefill |
+| `ffn.dense.gelu.low_precision` | `functional` | GELU FFN |
+| `ffn.dense.swiglu.low_precision` | `functional` | SwiGLU FFN |
+| `ffn.moe.swiglu.low_precision` | `all_experts` | BF16 bias-free routing, local experts and combination |
+| `head.linear.low_precision` | `functional` | Full vocabulary logits |
+
+All use the same seeded FP16 or BF16 activations and logical weights. The
+CPU reference promotes those values before quantization and checks the
+owner's independent formula. Elementwise deviations include quantization
+error. A mismatch remains visible under the standard 16-bit tolerances.
+Native execution requires NVIDIA SM100 and FlashInfer 0.7.6.x. Prequantized
+input widths and both MoE widths must be multiples of 128. The timed call
+includes activation quantization. An untimed call completes weight preparation
+even with zero warmup. FFN, MoE and head also accept single-token decode.
+
 ### Inspect a declaration
 
 This read-only query works without PyTorch. It shows how the selected
