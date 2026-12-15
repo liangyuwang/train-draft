@@ -363,7 +363,14 @@ moves only the DCP persistence and publication stages to the background. DCP han
 its own data writes; TierWeave atomically replaces its small publication files
 after flushing them, with directory fsync.
 Already published steps cannot be overwritten. Incomplete steps may be retried
-by the same job. If manifest publication succeeds but latest replacement fails,
+by the same job. During snapshot admission rank zero checks the shared output
+path before any DCP write. The step and `data/` must be ordinary directories
+when present. Any manifest entry, including a dangling link, blocks a save.
+Retries require regular files under `data/` with no symbolic or hard links.
+This check assumes exclusive job ownership throughout the save. It adds no
+collective and only inspects file metadata on retries.
+
+If manifest publication succeeds but latest replacement fails,
 the previous latest remains valid and the new complete step can be loaded
 explicitly. If the replacement succeeds but its directory fsync fails, save
 reports an error: the visible latest references the complete new step, but its

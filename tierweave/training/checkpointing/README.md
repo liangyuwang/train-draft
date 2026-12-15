@@ -17,7 +17,7 @@ dependency without vendoring another library.
 | [manager.py](manager.py) | Provider admission, tensor staging budget, distributed validation, async lifecycle, publication ordering and `read_latest_step` |
 | [lifecycle.py](lifecycle.py) | CheckpointSave completion handle and staging/backpressure measurements |
 | [dcp_backend.py](dcp_backend.py) | Public sync/async DCP API adapter, rank-local namespaces, owned-snapshot staging and isolated restore staging |
-| [filesystem.py](filesystem.py) | Small manifest/latest publication and DCP file integrity records |
+| [filesystem.py](filesystem.py) | Save directory validation, manifest/latest publication and DCP file integrity records |
 | [weights.py](weights.py) | `CheckpointManager.open_weights` projects a committed compute-weight layout and reads rank-local rectangles |
 | [store.py](store.py) | ParameterStore adapter and logical parameter/optimizer identity mapped to current placement |
 | [resharding/](resharding/README.md) | Region/plan contracts, source metadata validation, target planning and coordinated resharded restoration |

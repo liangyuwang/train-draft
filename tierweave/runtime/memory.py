@@ -5,13 +5,38 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from collections import OrderedDict
 from threading import RLock
-from typing import Any, Mapping
+from typing import Any, Mapping, TypeVar
+from weakref import ref
 
 from .profiling import profile_lock, profile_span
 
 
+_Handle = TypeVar("_Handle", bound="_IssuedHandle")
+
+
+class _IssuedHandle:
+    """Only the original handle may retire a reader or transfer at its issuer."""
+
+    _owner: ref | None = None
+
+    def _issued_by(self: _Handle, owner: Any) -> _Handle:
+        # A copied record must not acquire a second right to retire the same
+        # lease. Weak references keep completed handles from pinning a store.
+        if self._owner is not None:
+            raise RuntimeError("Handle already has an owner")
+        self._owner = ref(owner)
+        self._original = ref(self)
+        return self
+
+    def _require_owner(self, owner: Any = None) -> None:
+        # Direct staging release needs only the original handle, even if the
+        # issuing store is gone. Store operations also check the receiver.
+        if self._owner is None or self._original() is not self or (owner is not None and self._owner() is not owner):
+            raise RuntimeError("Handle is not the original issued by this owner")
+
+
 @dataclass
-class HostBatch:
+class HostBatch(_IssuedHandle):
     tensors: dict[str, Any]
     nbytes: int
     pool: "PinnedPool"
@@ -23,6 +48,7 @@ class HostBatch:
 
     def release(self) -> None:
         """Call on CPU only after every transfer using these buffers completed."""
+        self._require_owner(self.pool)
         with self.pool.lock:
             if self.released:
                 return
@@ -128,6 +154,9 @@ class PinnedPool:
         Temporary slots never retain a cached tensor after retirement. A slot's
         generation remains the authority for access, even on a cache hit.
         """
+        batch._require_owner(self)
+        if batch.released:
+            raise RuntimeError("Stale buffer-slot lease")
         if batch.slot_group is None:
             return build()
         with self.lock:
@@ -267,20 +296,20 @@ class PinnedPool:
                     slot.views[recipe] = dict(buffers)
                     if len(slot.views) > 32:
                         slot.views.popitem(last=False)
+            batch = HostBatch(buffers, size, self, slot_group=group, slot_index=slot_index,
+                              generation=slot.generation + 1 if slot is not None else 0)._issued_by(self)
             if slot is not None:
                 if not slot.persistent:
                     slot.tensors = storage
                     self.allocated_bytes += size
                 slot.active = True
-                slot.generation += 1
+                slot.generation = batch.generation
             self.used_bytes += size
             self.active_leases += 1
             if group is None:
                 self._dynamic_used_bytes += size
                 self.allocated_bytes += size
             self.peak_bytes = max(self.peak_bytes, self.used_bytes)
-            batch = HostBatch(buffers, size, self, slot_group=group, slot_index=slot_index,
-                              generation=slot.generation if slot is not None else 0)
         try:
             if copy:
                 span = (profile_span("staging.copy", "cpu_copy", bytes=size, group=group or "dynamic")

@@ -191,6 +191,7 @@ class RuntimeProfilingTests(unittest.TestCase):
                     host.release = release
                     contribution = object()
                     transfer = GradientTransfer(7, ("weight",), host, {"weight": contribution})
+                    transfer._for_target(store, transfer.keys)
                     graph = TaskGraph()
                     graph.add(Task("gradient.accumulate", Lane.CPU,
                                    lambda ctx: store.accumulate_cpu_gradients(transfer)))

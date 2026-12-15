@@ -122,6 +122,29 @@ class ForwardEffectTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'changed'):
                     block.backward(record, torch.ones_like(record.output), lease, self.sink())
 
+    def test_equal_scalar_of_different_type_invalidates_rng_free_declaration(self):
+        torch = self.torch
+
+        class Scale(torch.nn.Module):
+            noise = False
+
+            def forward(self, value):
+                return value if self.noise is False else value * torch.rand_like(value)
+
+        module = self.declare(Scale(), False, guard_attributes=(('', 'noise'),))
+        block, lease = self.prepare(module)
+        value = torch.ones(8)
+        module.noise = 0
+        with self.assertRaisesRegex(RuntimeError, 'RNG attribute changed'):
+            block.forward(value, lease, 0)
+        # A newly built adapter must now retain random replay.
+        block, lease = self.prepare(module)
+        record = block.forward(value, lease, 0)
+        rng = torch.get_rng_state().clone()
+        actual = block.backward(record, value, lease, self.sink())
+        torch.testing.assert_close(actual, record.output)
+        self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+
     def test_recompute_after_rng_free_call_changes(self):
         torch = self.torch
         from tierweave.core.module_effects import declare_composed_forward_rng

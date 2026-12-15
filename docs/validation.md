@@ -1,5 +1,39 @@
 # Validation boundaries
 
+## Configuration, transfer ownership and checkpoint retries
+
+On 2026-12-15, full CPU/Gloo discovery passed 2,646 of 2,697 tests.
+The same 51 tests were skipped as on `bd54bba`. All 15 selected regression
+cases failed on that revision and passed here. They cover RNG replay and
+cached decode after configuration changes, task-map copies, linked checkpoint
+outputs, pool leases, [update ownership](../tests/test_update_ownership.py)
+and resident publication. Tests include synchronous and asynchronous DCP
+retries and a two-rank rejection before writing.
+
+The CPU comparison used macOS 26.5.1 arm64, Python 3.11.10 and PyTorch
+2.5.1 with one intra-op and one inter-op thread. Two runs reversed process
+startup order. Each used three warmups and 12 paired blocks alternating
+revision order. The table reports medians and ranges of the 24 block medians
+in milliseconds. The timing ranges overlap. These small workloads do not
+measure GPU throughput or checkpoint I/O.
+
+| Completed work | `bd54bba` | Updated |
+| --- | --- | --- |
+| Resident training step | 3.117 (3.029–3.199) | 3.148 (3.060–3.217) |
+| Weight offload step | 3.348 (3.319–3.387) | 3.377 (3.292–3.463) |
+| Gradient offload step | 3.360 (3.302–3.406) | 3.390 (3.338–3.443) |
+| Decode one token | 0.686 (0.674–0.697) | 0.686 (0.678–0.704) |
+
+Each training block timed ten independent second steps of the
+[FP32 AdamW case](../tierweave/training/engine/benchmark.py) with width 32,
+four microbatches of eight, seed 2026 and two CPU workers. Restore and priming
+were outside timing. Loss, gradients, moments, masters and published weights
+matched byte for byte in separate snapshots. Each [decode trace](../tierweave/inference/benchmark.py)
+used one two-layer GPT (0.031456M parameters, width 32, four heads, seed 314)
+with a guarded tuple. Tokens 0–7 primed the cache, 8–11 warmed decode and
+12–27 timed completed calls including CPU logits. All 20 decode outputs
+matched byte for byte across revisions.
+
 ## Mixed resource contention
 
 On 2026-12-14, the [executor](../tierweave/runtime/README.md#resource-admission)

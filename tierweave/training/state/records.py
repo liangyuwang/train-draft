@@ -6,13 +6,13 @@ leases. They do not allocate stores, initialize process groups or execute math.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable
-from weakref import WeakMethod
+from typing import Any, Callable, TypeVar
+from weakref import WeakMethod, ref
 
 from ...core.precision import DEFAULT_WEIGHT_DTYPE
 from ...core.cache import VersionedDict
 from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE, _GradientReductionPlacement, validate_gradient_reduction_device
-from ...runtime.memory import HostBatch
+from ...runtime.memory import HostBatch, _IssuedHandle
 from ...runtime.weights import Residency, WeightEntry, WeightSpec
 from ..optimizers import OptimizerConfig
 
@@ -157,8 +157,35 @@ class BucketUpdateRetirement:
             self.cancel_retirement()
             self.cancel_retirement = None
 
+_Packet = TypeVar("_Packet", bound="_StatePacket")
+
+
+class _StatePacket(_IssuedHandle):
+    """An original transfer for one parameter, gradient key set or immutable bucket view."""
+
+    def _for_target(self: _Packet, store: Any, target: Any) -> _Packet:
+        self._issued_by(store)
+        self._target = target
+        return self
+
+    def _require_target(self, store: Any, kind: type, target: Any) -> None:
+        self._require_owner(store)
+        if type(self) is not kind or (self._target is not target and self._target != target):
+            raise RuntimeError("State packet does not match its transfer stage or target")
+
+    def _require_bucket(self, store: Any, kind: type, bucket: Any = None) -> Any:
+        # Split optimizer branches share a bucket id but have different regions.
+        # The common path reuses the prepared view and needs no region traversal.
+        self._require_owner(store)
+        target = self._target
+        if (type(self) is not kind or isinstance(target, str) or target.id != self.key
+                or (bucket is not None and target is not bucket and target != bucket)):
+            raise RuntimeError("Optimizer packet does not match its transfer stage or bucket")
+        return target
+
+
 @dataclass
-class OptimizerStaging:
+class OptimizerStaging(_StatePacket):
     key: str
     version: int
     step: int
@@ -166,10 +193,11 @@ class OptimizerStaging:
     retirement: BucketUpdateRetirement | None = None
 
     def release(self) -> None:
+        self._require_owner()
         self.host.release()
 
 @dataclass
-class DeviceOptimizerState:
+class DeviceOptimizerState(_StatePacket):
     key: str
     version: int
     step: int
@@ -179,12 +207,13 @@ class DeviceOptimizerState:
 
     def release(self) -> None:
         """CPU cleanup after the optimizer kernel no longer uses these states."""
+        self._require_owner()
         self.states.clear()
         if self.buffers is not None:
             self.buffers.release()
 
 @dataclass
-class DeviceUpdate:
+class DeviceUpdate(_StatePacket):
     key: str
     version: int
     step: int
@@ -193,15 +222,21 @@ class DeviceUpdate:
     buffers: HostBatch | None = None
     retirement: BucketUpdateRetirement | None = None
 
+    def _from_loaded(self, store: Any, loaded: DeviceOptimizerState) -> DeviceUpdate:
+        self._for_target(store, loaded._target)
+        self._loaded = ref(loaded)
+        return self
+
     def release(self) -> None:
         """CPU cleanup after D2H copies finish."""
+        self._require_owner()
         self.direction = None
         self.states.clear()
         if self.buffers is not None:
             self.buffers.release()
 
 @dataclass
-class HostUpdate:
+class HostUpdate(_StatePacket):
     key: str
     version: int
     step: int
@@ -210,14 +245,14 @@ class HostUpdate:
     retirement: BucketUpdateRetirement | None = None
 
 @dataclass
-class GradientTransfer:
+class GradientTransfer(_StatePacket):
     version: int
     keys: tuple[str, ...]
     host: HostBatch
     gradients: dict[str, Any] = field(default_factory=dict)
 
 @dataclass
-class GradientReductionTransfer:
+class GradientReductionTransfer(_StatePacket):
     """A private download held through host reduction or owner update."""
 
     bucket_id: str
@@ -231,13 +266,14 @@ class GradientReductionTransfer:
         return self.host.tensors["gradient"]
 
     def discard(self) -> None:
+        self._require_owner()
         self.host.release()
         if self.cancel_retirement is not None:
             self.cancel_retirement()
             self.cancel_retirement = None
 
 @dataclass
-class CpuOptimizerUpdate:
+class CpuOptimizerUpdate(_StatePacket):
     key: str
     version: int
     steps: dict[str, int]
@@ -253,6 +289,7 @@ class CpuOptimizerUpdate:
 
     def discard(self) -> None:
         """Release only after all device uses and output copies have completed."""
+        self._require_owner()
         for batch in (self.host_input, self.device_input, self.device_output, self.host_output):
             if batch is not None:
                 batch.release()
@@ -264,7 +301,7 @@ class CpuOptimizerUpdate:
             self.cancel_retirement = None
 
 @dataclass
-class ComponentOptimizerUpdate:
+class ComponentOptimizerUpdate(_StatePacket):
     """Bounded candidate update when master weights or state live on device.
 
     Authoritative tensors remain unchanged until commit_component_device and

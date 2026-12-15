@@ -104,6 +104,10 @@ at one version. Registration and restore validate physical tensor geometry;
 restore remains a drained boundary requiring prepared consumers to be rebuilt.
 Typed staging pools account for the actual bytes of each slot.
 
+Only the original `HostBatch` issued by a pool can access its cached views
+or release its reservation. Releasing that batch again is safe. Copies have
+no retirement rights, even when the slot index and generation match.
+
 Pass the original weight lease, staging handle or host publication back
 to the store that issued it. The store checks object identity before changing
 reader counts, allocating transfer slots or writing publication data. Matching
@@ -116,7 +120,9 @@ weight cache can fill that cache.
 Once publication staging starts, finish through the same publication path
 using the local payload returned by the corresponding load. Single-weight
 and bucket operations share the reservation on each weight. Resident weights
-keep their fixed storage. Streamed weights use the active pool slot or
+keep their fixed storage. Each staged resident publication requires a fresh
+load or receive target before commit, even if the tensor identity is unchanged.
+Streamed weights use the active pool slot or
 an identity check on the temporary
 allocation. The store drops the temporary allocation's weak reference on
 retirement or restore. A streamed replica can still supply an external receive tensor

@@ -149,8 +149,8 @@ class CheckpointManager:
         failure, agreement, estimate = None, None, None
         try:
             step_dir = self.directory / filesystem.step_name(step)
-            if (step_dir / "manifest.json").exists():
-                raise FileExistsError(f"Checkpoint step already published: {step_dir}")
+            if self.rank == 0:
+                filesystem.validate_save_directory(step_dir)
             if not isinstance(compatibility, Mapping) or (metadata is not None and not isinstance(metadata, Mapping)):
                 raise TypeError("Checkpoint compatibility and metadata must be JSON mappings")
             compatibility, metadata = json_record(compatibility), json_record({} if metadata is None else metadata)

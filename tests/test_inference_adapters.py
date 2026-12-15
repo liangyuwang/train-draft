@@ -265,6 +265,18 @@ class InferenceAdapterTests(unittest.TestCase):
             engine.decode(("scaled",), torch.tensor([[3]]))
         self.assertEqual(engine.cached_length("scaled"), 2)
 
+    def test_nested_type_change_rejected_before_decode_appends_cache(self):
+        from tierweave.inference.adapters import gpt_adapter
+
+        self.model.options = (False,)
+        engine = self.engine(gpt_adapter(self.model, guard_attributes=(("", "options"),)))
+        engine.create("session")
+        engine.prefill(("session",), self.torch.tensor([[1, 2]]))
+        self.model.options = (0,)
+        with self.assertRaisesRegex(RuntimeError, "configuration attribute 'options'"):
+            engine.decode(("session",), self.torch.tensor([[3]]))
+        self.assertEqual(engine.cached_length("session"), 2)
+
     def test_known_torch_computation_settings_remain_guarded(self):
         from tierweave.inference.adapters import gpt_adapter
         from tierweave.modeling.gpt import GPTComponents, build_gpt

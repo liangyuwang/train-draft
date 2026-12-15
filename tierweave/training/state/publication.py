@@ -165,13 +165,20 @@ class _PublicationLifecycle:
                 raise RuntimeError("Publication staging has already been released")
             self._validate_bucket_publication(staging.key, staging.version, path="cpu")
             target = self._bucket_residents[staging.key]
-            target.copy_(staging.host.tensors["payload"], non_blocking=True)
+            first = self.buckets[staging.key].keys[0]
+            self.entries[first].weight._require_publication("cpu").load(target, staging, "payload")
         ctx.retain(staging, target)
         return target
 
     def commit_cpu_publication(self, bucket_id: str, version: int) -> int:
         with self.lock:
-            self.mark_cpu_publication(bucket_id, version)
+            bucket = self.buckets[bucket_id]
+            if bucket.residency == Residency.RESIDENT.value:
+                self._validate_bucket_publication(bucket_id, version, path="cpu")
+                transfer = self.entries[bucket.keys[0]].weight._require_publication("cpu")
+                transfer.validate(self._bucket_residents[bucket_id])
+            else:
+                self.mark_cpu_publication(bucket_id, version)
             return self._finish_bucket_publication(bucket_id, version)
 
     def publication_stage(self, key: str, version: int) -> PublicationStaging:
@@ -236,21 +243,21 @@ class _PublicationLifecycle:
             if staging.host.released:
                 raise RuntimeError("Publication staging has already been released")
             self._validate_bucket_publication(bucket.id, staging.version)
-            if bucket.residency == Residency.RESIDENT.value:
-                # Persistent storage remains fixed; never adopt a recycled slot.
-                tensor = self._bucket_residents[bucket.id]
-            elif self.weights.device_pool is not None:
+            source_key = "payload" if bucket.owner_for(self.rank) == self.rank else None
+            if bucket.residency == Residency.STREAMED.value and self.weights.device_pool is not None:
                 if bucket.id in self._publication_buffers:
                     raise RuntimeError("A publication slot is already leased for this bucket")
                 buffers = self.weights.device_pool.allocate(
                     {"payload": self._bucket_backings[bucket.id]}, group="publication")
                 self._publication_buffers[bucket.id] = buffers
                 tensor = buffers.tensors["payload"]
+                if source_key is not None:
+                    tensor.copy_(staging.host.tensors[source_key], non_blocking=True)
             else:
-                tensor = torch.empty(bucket.numel, dtype=getattr(torch, bucket.dtype), device=self.device)
-                self.entries[bucket.keys[0]].weight._require_publication("bucket").bind(tensor)
-            if bucket.owner_for(self.rank) == self.rank:
-                tensor.copy_(staging.host.tensors["payload"], non_blocking=True)
+                # Persistent storage remains fixed; never adopt a recycled slot.
+                tensor = (self._bucket_residents[bucket.id] if bucket.residency == Residency.RESIDENT.value
+                          else torch.empty(bucket.numel, dtype=getattr(torch, bucket.dtype), device=self.device))
+                self.entries[bucket.keys[0]].weight._require_publication("bucket").load(tensor, staging, source_key)
         ctx.retain(staging, tensor)
         return tensor
 
@@ -283,7 +290,8 @@ class _PublicationLifecycle:
             buffers = self._publication_buffers.get(bucket.id)
             if tensor is not (None if buffers is None else buffers.tensors["payload"]):
                 raise ValueError("Streamed publication must use its active slot payload")
-        elif tensor is not None:
+            return
+        if tensor is not None:
             self.entries[bucket.keys[0]].weight._require_publication("bucket").validate(tensor)
 
     def _finish_bucket_publication(self, bucket_id: str, version: int) -> int:

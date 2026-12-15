@@ -43,6 +43,19 @@ def binding_matches(value: Any, implementation: Any, receiver: Any, original: An
     return function is implementation and getattr(value, "__self__", None) is receiver
 
 
+def configuration_matches(value: Any, original: Any) -> bool:
+    """Compare declared immutable fields without coercion or record equality."""
+    if value is original:
+        return True
+    if type(value) is not type(original):
+        return False
+    if isinstance(original, tuple):
+        return len(value) == len(original) and all(
+            configuration_matches(current, expected) for current, expected in zip(value, original))
+    # Frozen records keep their original identity, including inside a tuple.
+    return type(original) in (bool, int, float, str) and value == original
+
+
 def _class_member(namespaces: tuple[Any, ...], name: str) -> Any:
     # Read the descriptor itself. Class-level getattr can run its __get__
     # and return a different callable from instance lookup.
@@ -220,7 +233,7 @@ def get_forward_rng_contract(module: Any) -> ForwardRNGContract | None:
     for path, name, expected in contract.attributes:
         try:
             owner = module.get_submodule(path) if path else module
-            if getattr(owner, name, _ABSENT) != expected:
+            if not configuration_matches(getattr(owner, name, _ABSENT), expected):
                 return None
         except AttributeError:
             return None

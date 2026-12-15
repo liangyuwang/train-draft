@@ -24,6 +24,11 @@ store, entry mapping and lock. Preserve the version and lease checks when
 changing a lifecycle operation. Optimizer formulas live in `optimizers`; task
 ordering lives in `compilation`; runtime owns physical memory and transfers.
 
+Pass each original gradient or optimizer transfer back to the issuing
+`ParameterStore` at the matching stage. A candidate belongs to its parameter
+or complete bucket layout, including the selected regions when multiple
+optimizer branches share a bucket ID. Copies cannot commit or retire it.
+
 ## Compare gradient storage
 
 ```python

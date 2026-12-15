@@ -371,6 +371,12 @@ def _worker(rank, world_size, rendezvous, directory, mode):
 
         if mode == "dense":
             latest = (Path(directory) / "latest.json").read_bytes()
+            if rank == 0:
+                linked = Path(directory) / filesystem.step_name(5)
+                linked.mkdir()
+                (linked / "data").symlink_to(info.path / "data", target_is_directory=True)
+            _rejected(lambda: manager.save(step=5, states=states, compatibility=compatibility), "link")
+            assert (Path(directory) / "latest.json").read_bytes() == latest
             original_write = FileSystemWriter.write_data
 
             def injected_write(writer, plan, planner):

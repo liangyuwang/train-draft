@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 from typing import Any, Callable
 
@@ -67,6 +68,31 @@ def step_name(step: int) -> str:
     return f"step_{step:08d}"
 
 
+def validate_save_directory(step_dir: Path) -> None:
+    """Admit retries only on private output files in the job's shared directory."""
+    def present_directory(path: Path) -> bool:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f"Checkpoint output requires a directory without links: {path}")
+        return True
+
+    if not present_directory(step_dir):
+        return
+    manifest = step_dir / "manifest.json"
+    if manifest.is_symlink() or manifest.exists():
+        raise FileExistsError(f"Checkpoint step already published or linked: {step_dir}")
+    data_dir = step_dir / "data"
+    if present_directory(data_dir):
+        # DCP may overwrite any of these files before manifest publication.
+        for path in data_dir.iterdir():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"Checkpoint retry requires regular files without links: {path}")
+
+
 def data_files(directory: Path) -> list[Path]:
     """Inventory the completed FileSystemWriter output, without decoding DCP."""
     paths = sorted(directory.iterdir())
@@ -75,4 +101,5 @@ def data_files(directory: Path) -> list[Path]:
     return paths
 
 
-__all__ = ("atomic_write", "write_json", "read_json", "file_record", "step_name", "data_files")
+__all__ = ("atomic_write", "write_json", "read_json", "file_record", "step_name",
+           "validate_save_directory", "data_files")

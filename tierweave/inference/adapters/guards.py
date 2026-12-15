@@ -14,7 +14,7 @@ import sys
 from types import FunctionType, GetSetDescriptorType, MethodType
 from typing import Any, Mapping, Sequence
 
-from ...core.module_effects import ForwardRNGContract, binding_matches, module_binding
+from ...core.module_effects import ForwardRNGContract, binding_matches, configuration_matches, module_binding
 from ...core.parameter_layout import get_parameter_layout_contract, validate_parameter_layout_contract
 
 
@@ -80,9 +80,7 @@ class _DecodeModelGuard:
         fields = {"training", "_modules", "_parameters", "_buffers", *_HOOKS, *_PREPARED_ATTRIBUTES}
         owners = {id(module) for _, module in guards.nodes}
         for owner, name, original, identity in guards._configuration_guards.values():
-            # An equal replacement can contain mutable values, e.g. a scalar
-            # Tensor comparing equal to an integer inside a tuple. Fall back
-            # unless lookup still returns the original immutable binding.
+            # Only the original immutable binding can skip live comparison.
             if (id(owner) not in owners or getattr_static(owner, name, _ABSENT) is not original
                     or not identity and type(original) not in (str, int, float, bool, type(None), tuple)):
                 return None
@@ -377,9 +375,7 @@ class PreparedModelGuards:
                     raise RuntimeError(f"Model {kind} changed; rebuild the inference adapter")
         for owner, name, original, identity in self._configuration_guards.values():
             current = getattr(owner, name, _ABSENT)
-            changed = (current is not original if identity
-                       else type(current) is not type(original) or current != original)
-            if changed:
+            if current is not original and (identity or not configuration_matches(current, original)):
                 raise RuntimeError(f"Model configuration attribute {name!r} changed; rebuild the inference adapter")
         for owner, name, original in self._hooks:
             current = getattr(owner, name)

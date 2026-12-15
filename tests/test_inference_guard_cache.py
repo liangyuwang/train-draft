@@ -1,6 +1,6 @@
 """Prepared inference guards avoid rediscovery while observing live mutations."""
 from collections import OrderedDict
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 import importlib.util
 import sys
 import unittest
@@ -485,15 +485,22 @@ class PreparedDecodeGuardTests(InferenceGuardCacheTests):
             with self.assertRaisesRegex(RuntimeError, "hooks"):
                 adapter.check()
 
-    def test_equal_tuple_replacement_cannot_freeze_mutable_configuration(self):
-        self.model.setting = (4,)
+    def test_tuple_replacement_preserves_nested_types_and_record_identity(self):
+        @dataclass(frozen=True)
+        class Option:
+            enabled: bool = field(compare=False)
+
+        option = Option(False)
+        self.model.setting = (option, (False, 4))
         adapter = self.adapter(guard_attributes=(("", "setting"),))
-        changing = self.torch.tensor(4)
-        self.model.setting = (changing,)
+        self.model.setting = (option, (False, 4))
         adapter.check()
-        changing.fill_(5)
-        with self.assertRaisesRegex(RuntimeError, "configuration attribute 'setting'"):
-            adapter.check()
+        for setting in ((Option(True), (False, 4)), (option, (0, 4)), (option, (False, 4.0)),
+                        (option, (False, self.torch.tensor(4))), (option, (False,))):
+            with self.subTest(setting=setting):
+                self.model.setting = setting
+                with self.assertRaisesRegex(RuntimeError, "configuration attribute 'setting'"):
+                    adapter.check()
 
     def test_global_hook_is_observed_after_warm_hit(self):
         adapter = self.adapter()

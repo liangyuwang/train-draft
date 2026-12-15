@@ -119,6 +119,32 @@ class CheckpointManagerTests(unittest.TestCase):
         after = {path.relative_to(directory): path.read_bytes() for path in directory.rglob("*") if path.is_file()}
         self.assertEqual(after, before)
 
+    def test_linked_retry_destinations_cannot_change_a_published_step(self):
+        self.addCleanup(self.manager.close)
+        saved = self.save()
+        expected = self.values["momentum"].clone()
+        previous = (self.root / "latest.json").read_bytes()
+        source = next((saved / "data").glob("*.distcp"))
+        missing = self.root / "missing"
+        links = ((".", saved / "data", "directory"), ("data", saved / "data", "directory"),
+                 ("data", missing, "directory"), ("manifest.json", missing, "file"),
+                 (f"data/{source.name}", source, "file"), (f"data/{source.name}", source, "hardlink"))
+        for step, (name, destination, kind) in enumerate(links, 1):
+            with self.subTest(name=name, destination=destination, kind=kind):
+                target = self.root / filesystem.step_name(step) / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "hardlink":
+                    target.hardlink_to(destination)
+                else:
+                    target.symlink_to(destination, target_is_directory=kind == "directory")
+                self.values["momentum"].fill_(99)
+                for save in (self.manager.save, self.manager.async_save):
+                    with self.assertRaisesRegex(CheckpointError, "link"):
+                        save(step=step, states=self.states, compatibility=self.compatibility)
+                self.assertEqual((self.root / "latest.json").read_bytes(), previous)
+                self.assertEqual(self.load().step, 0)
+                self.torch.testing.assert_close(self.values["momentum"], expected, rtol=0, atol=0)
+
     def test_checksum_compatibility_registry_and_pointer_reject_before_apply(self):
         self.save()
         with patch.object(self.provider, "load_state_dict", side_effect=AssertionError("unexpected write")):

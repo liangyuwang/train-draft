@@ -111,6 +111,9 @@ class VersionedDict(MutableMapping[_K, _V], Generic[_K, _V]):
         result._shared = True
         return result
 
+    def __copy__(self) -> VersionedDict[_K, _V]:
+        return self.copy()
+
     def snapshot(self) -> Mapping[_K, _V]:
         self._shared = True
         return MappingProxyType(self._values)

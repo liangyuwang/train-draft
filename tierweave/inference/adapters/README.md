@@ -214,8 +214,9 @@ their additional configuration through `guard_attributes`, for example
 `guard_attributes=(("", "scale"), ("network", "config"))`. Empty paths address the
 root module; other paths address registered submodules. The option is accepted
 by both `TorchModelAdapter` and `gpt_adapter`. Values must be immutable scalars,
-tuples or frozen dataclasses containing such values. Explicit frozen records use
-identity guards; scalar/tuple guards compare types and values.
+tuples or frozen dataclasses containing such values. Guards compare types and
+values recursively through tuples. Frozen records must retain their identity
+at every nesting level.
 
 Attribute owners, current values and configuration comparison modes are resolved
 at adapter construction. An

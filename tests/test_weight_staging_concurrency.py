@@ -152,7 +152,7 @@ class WeightStagingConcurrencyTests(unittest.TestCase):
                         weights.prepare_publication("a", self.tensor(), 1)
                     with self.assertRaisesRegex(RuntimeError, "drained"):
                         weights.restore("a", self.tensor(), 0)
-                    update = HostUpdate("a", 0, 1, SimpleNamespace(released=False))
+                    update = HostUpdate("a", 0, 1, SimpleNamespace(released=False))._for_target(store, "a")
                     with self.assertRaisesRegex(RuntimeError, "old-version leases"):
                         store.apply_update(update)
                     self.assertEqual(store.entries["a"].master_version, 0)

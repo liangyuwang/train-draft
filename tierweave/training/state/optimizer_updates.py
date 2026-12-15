@@ -99,7 +99,7 @@ class _OptimizerUpdates:
         source = self.bucket_gradient(bucket.id)
         group = "optimizer_gradient" if self.weights.slots_configured else None
         host = self.pool.allocate({"gradient": source[:bucket.numel]}, group=group)
-        packet = GradientReductionTransfer(bucket.id, versions.pop(), host, keys=bucket.keys)
+        packet = GradientReductionTransfer(bucket.id, versions.pop(), host, keys=bucket.keys)._for_target(self, bucket)
         self._arm_transfer_retirement(packet, ctx)
         try:
             ctx.retain(source, packet)
@@ -134,10 +134,11 @@ class _OptimizerUpdates:
         import torch
 
         bucket = self.buckets[bucket_id] if isinstance(bucket_id, str) else bucket_id
-        if gradients is not None and (gradients.bucket_id != bucket.id or gradients.version != version
-                                      or gradients.keys != bucket.keys or gradients.host.pool is not self.pool
-                                      or gradients.host.released):
-            raise RuntimeError("CPU AdamW received a stale or mismatched gradient packet")
+        if gradients is not None:
+            gradients._require_target(self, GradientReductionTransfer, bucket)
+            if (gradients.bucket_id != bucket.id or gradients.version != version or gradients.keys != bucket.keys
+                    or gradients.host.pool is not self.pool or gradients.host.released):
+                raise RuntimeError("CPU AdamW received a stale or mismatched gradient packet")
         with self.lock, torch.no_grad():
             try:
                 cpu_gradient = (isinstance(bucket, CpuOptimizerBucket) or bucket.gradient_residency == "cpu"
@@ -391,11 +392,13 @@ class _OptimizerUpdates:
                 group = f"{slot_group}_in" if self.weights.slots_configured else None
                 host = self.pool.allocate(inputs, copy=True, group=group)
             packet = CpuOptimizerUpdate(bucket_id, versions.pop(), steps, directions, states, host, slot_group=slot_group)
+            packet._for_target(self, bucket)
             if host is not None:
                 self._arm_transfer_retirement(packet, ctx)
             return packet
 
     def load_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+        update._require_bucket(self, CpuOptimizerUpdate)
         if update.host_input is not None:
             update.device_input = self.weights.device_pool.allocate(update.host_input.tensors,
                                                                     group=f"{update.slot_group}_in")
@@ -406,6 +409,7 @@ class _OptimizerUpdates:
 
     def compute_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext, *,
                               bucket: BucketLayout | CpuOptimizerBucket | None = None) -> CpuOptimizerUpdate:
+        bucket = update._require_bucket(self, CpuOptimizerUpdate, bucket)
         if update.consumed:
             raise RuntimeError("CPU optimizer candidate was already consumed")
         if update.device_input is not None:
@@ -425,6 +429,7 @@ class _OptimizerUpdates:
         return update
 
     def copy_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+        update._require_bucket(self, CpuOptimizerUpdate)
         if update.device_output is not None:
             update.host_output = self.pool.allocate(update.device_output.tensors, group=f"{update.slot_group}_out")
             for key, value in update.device_output.tensors.items():
@@ -434,6 +439,7 @@ class _OptimizerUpdates:
 
     def retire_cpu_transform(self, update: CpuOptimizerUpdate) -> None:
         """After output D2H, release DMA input/device slots before CPU commit."""
+        update._require_bucket(self, CpuOptimizerUpdate)
         for name in ("host_input", "device_input", "device_output"):
             batch = getattr(update, name)
             if batch is not None:
@@ -445,9 +451,9 @@ class _OptimizerUpdates:
         import torch
 
         with self.lock, torch.no_grad():
+            bucket = update._require_bucket(self, CpuOptimizerUpdate, bucket or self.buckets[update.key])
             if update.consumed:
                 raise RuntimeError("CPU optimizer update was already consumed")
-            bucket = bucket or self.buckets[update.key]
             for key in bucket.keys:
                 entry = self.entries[key]
                 self._require_owner(entry)
@@ -516,7 +522,8 @@ class _OptimizerUpdates:
                 raise RuntimeError("Component bucket members must have matching versions and optimizer steps")
             host = (self.pool.allocate(templates, copy=True,
                     group="component_in" if self.weights.slots_configured else None) if templates else None)
-            return ComponentOptimizerUpdate(bucket_id, versions.pop(), steps.pop(), float(coefficient), host)
+            packet = ComponentOptimizerUpdate(bucket_id, versions.pop(), steps.pop(), float(coefficient), host)
+            return packet._for_target(self, bucket)
 
     def _component_device_buffers(self, templates: Mapping[str, Any], group: str) -> tuple[HostBatch | None, dict[str, Any]]:
         import torch
@@ -529,6 +536,7 @@ class _OptimizerUpdates:
 
     def load_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
         """H2D task: copy CPU inputs; device authoritative states stay in place."""
+        update._require_bucket(self, ComponentOptimizerUpdate)
         if update.loaded or update.consumed:
             raise RuntimeError("Component inputs were already loaded or consumed")
         if update.host_input is not None:
@@ -546,7 +554,7 @@ class _OptimizerUpdates:
 
         if not update.loaded or update.computed or update.consumed:
             raise RuntimeError("Component update requires fresh loaded inputs")
-        bucket = self.buckets[update.key]
+        bucket = update._require_bucket(self, ComponentOptimizerUpdate, self.buckets[update.key])
         recipe = self._optimizer_bucket_recipe(bucket)
         update.device_output, update.outputs = self._component_device_buffers(recipe.component_out, "component_out")
         with torch.no_grad():
@@ -570,10 +578,10 @@ class _OptimizerUpdates:
         ctx.retain(update)
         return update
 
-    def _validate_component_commit(self, update: ComponentOptimizerUpdate) -> None:
+    def _validate_component_commit(self, update: ComponentOptimizerUpdate) -> BucketLayout:
+        bucket = update._require_bucket(self, ComponentOptimizerUpdate, self.buckets[update.key])
         if not update.computed or update.consumed:
             raise RuntimeError("Component commit requires an unconsumed candidate update")
-        bucket = self.buckets[update.key]
         for key in bucket.keys:
             entry = self.entries[key]
             self._require_owner(entry)
@@ -584,6 +592,7 @@ class _OptimizerUpdates:
                     or not 0 <= entry.weight.backing_version <= entry.version
                     or entry.weight.pending_version is not None):
                 raise RuntimeError("Component update conflicts with readers or version ordering")
+        return bucket
 
     def commit_component_device(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
         """Optimizer task after acceptance/readers: commit only device components.
@@ -594,10 +603,9 @@ class _OptimizerUpdates:
         import torch
 
         with self.lock, torch.no_grad():
-            self._validate_component_commit(update)
+            bucket = self._validate_component_commit(update)
             if update.device_committed:
                 raise RuntimeError("Device components were already committed")
-            bucket = self.buckets[update.key]
             for key in bucket.keys:
                 entry = self.entries[key]
                 if entry.spec.master_weight_residency == "device":
@@ -614,9 +622,10 @@ class _OptimizerUpdates:
 
     def copy_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
         """D2H task: copy CPU components and any host publication payload."""
+        bucket = update._require_bucket(self, ComponentOptimizerUpdate, self.buckets[update.key])
         if not update.device_committed or update.copied or update.consumed:
             raise RuntimeError("Component output copy requires a fresh device commit")
-        recipe = self._optimizer_bucket_recipe(self.buckets[update.key])
+        recipe = self._optimizer_bucket_recipe(bucket)
         templates = {name: update.outputs[name] for name in recipe.component_copy}
         update.host_output = (self.pool.allocate(
             templates, group="component_out" if self.weights.slots_configured else None) if templates else None)
@@ -631,8 +640,7 @@ class _OptimizerUpdates:
         import torch
 
         with self.lock, torch.no_grad():
-            self._validate_component_commit(update)
-            bucket = self.buckets[update.key]
+            bucket = self._validate_component_commit(update)
             copied_names = self._optimizer_bucket_recipe(bucket).component_copy
             if not update.device_committed or (copied_names and (
                     not update.copied or update.host_output is None or update.host_output.released)):
@@ -678,20 +686,22 @@ class _OptimizerUpdates:
             return OptimizerStaging(
                 key, entry.version, entry.optimizer_step + 1,
                 self.pool.allocate(entry.optimizer_state, copy=True),
-            )
+            )._for_target(self, key)
 
     def load_optimizer(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
+        staging._require_target(self, OptimizerStaging, staging.key)
         if staging.host.released:
             raise RuntimeError("Optimizer staging has already been released")
         states = {
             name: tensor.to(self.device, non_blocking=True, copy=True)
             for name, tensor in staging.host.tensors.items()
         }
-        result = DeviceOptimizerState(staging.key, staging.version, staging.step, states)
+        result = DeviceOptimizerState(staging.key, staging.version, staging.step, states)._for_target(self, staging.key)
         ctx.retain(staging, result)
         return result
 
     def compute_update(self, key: str, loaded: DeviceOptimizerState, ctx: TaskContext) -> DeviceUpdate:
+        loaded._require_target(self, DeviceOptimizerState, key)
         entry = self.entries[key]
         self._require_owner(entry)
         if loaded.key != key or loaded.version != entry.version:
@@ -703,17 +713,18 @@ class _OptimizerUpdates:
         else:
             (direction, states), = self._optimizer_math(("parameter", key),
                 ((entry.gradient, loaded.states, config, loaded.step),))
-        result = DeviceUpdate(key, loaded.version, loaded.step, direction, states)
+        result = DeviceUpdate(key, loaded.version, loaded.step, direction, states)._from_loaded(self, loaded)
         ctx.retain(loaded, result, entry.gradient)
         return result
 
     def copy_update_to_cpu(self, update: DeviceUpdate, ctx: TaskContext) -> HostUpdate:
         """D2H task. Returned host buffers must not be read until event completion."""
+        update._require_target(self, DeviceUpdate, update.key)
         templates = {"direction": update.direction, **{f"state:{k}": v for k, v in update.states.items()}}
         host = self.pool.allocate(templates)
         for key, tensor in templates.items():
             host.tensors[key].copy_(tensor, non_blocking=True)
-        result = HostUpdate(update.key, update.version, update.step, host)
+        result = HostUpdate(update.key, update.version, update.step, host)._for_target(self, update.key)
         ctx.retain(update, result)
         return result
 
@@ -728,6 +739,7 @@ class _OptimizerUpdates:
         import torch
 
         with self.lock, torch.no_grad():
+            update._require_target(self, HostUpdate, update.key)
             if update.consumed or update.host.released:
                 raise RuntimeError("Update has already been consumed")
             entry = self.entries[update.key]
@@ -780,6 +792,7 @@ class _OptimizerUpdates:
                     for name, target in targets.items():
                         target.copy_(self.entries[region.key].optimizer_state[name])
                 staging = OptimizerStaging(bucket_id, next(iter(versions)), next(iter(steps)) + 1, host)
+                staging._for_target(self, bucket)
                 if ctx is not None:
                     retirement = BucketUpdateRetirement([host.release])
                     if self._arm_transfer_retirement(retirement, ctx):
@@ -790,9 +803,11 @@ class _OptimizerUpdates:
                 raise
 
     def load_optimizer_bucket(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
+        bucket = staging._require_bucket(self, OptimizerStaging)
         if staging.host.released:
             raise RuntimeError("Optimizer staging has already been released")
         result = DeviceOptimizerState(staging.key, staging.version, staging.step, {}, retirement=staging.retirement)
+        result._for_target(self, bucket)
         if result.retirement is not None:
             result.retirement.releases.append(result.release)
         if self.weights.device_pool is not None:
@@ -813,13 +828,13 @@ class _OptimizerUpdates:
 
         bucket = self._update_bucket(bucket_id)
         bucket_id = bucket.id
-        if loaded.key != bucket_id:
-            raise RuntimeError("Optimizer state belongs to another bucket")
+        loaded._require_bucket(self, DeviceOptimizerState, bucket)
         recipe = self._optimizer_bucket_recipe(bucket)
         if loaded.states.keys() != set(recipe.names):
             raise ValueError("Optimizer packet fields differ from the bucket state schema")
         templates = recipe.outgoing
         result = DeviceUpdate(bucket_id, loaded.version, loaded.step, None, {}, retirement=loaded.retirement)
+        result._from_loaded(self, loaded)
         if result.retirement is not None:
             result.retirement.releases.append(result.release)
         if self.weights.device_pool is not None:
@@ -857,6 +872,7 @@ class _OptimizerUpdates:
         return result
 
     def copy_bucket_update_to_cpu(self, update: DeviceUpdate, ctx: TaskContext) -> HostUpdate:
+        bucket = update._require_bucket(self, DeviceUpdate)
         templates = {"direction": update.direction, **{f"state:{name}": tensor for name, tensor in update.states.items()}}
         host = self.pool.allocate(templates, group="optimizer_out" if self.weights.slots_configured else None)
         if update.retirement is not None:
@@ -864,11 +880,15 @@ class _OptimizerUpdates:
         for name, tensor in templates.items():
             host.tensors[name].copy_(tensor, non_blocking=True)
         result = HostUpdate(update.key, update.version, update.step, host, retirement=update.retirement)
+        result._for_target(self, bucket)
         ctx.retain(update, result)
         return result
 
     def release_bucket_update(self, update: DeviceUpdate, loaded: DeviceOptimizerState) -> None:
         """CPU retirement after the optimizer and its output DMA have completed."""
+        update._require_owner(self)
+        if type(update) is not DeviceUpdate or update._loaded() is not loaded:
+            raise RuntimeError("Bucket update must retire its original optimizer input")
         update.release()
         loaded.release()
 
@@ -879,9 +899,9 @@ class _OptimizerUpdates:
         import torch
 
         with self.lock, torch.no_grad():
+            bucket = update._require_bucket(self, HostUpdate, bucket or self.buckets[update.key])
             if update.consumed or update.host.released:
                 raise RuntimeError("Bucket update has already been consumed")
-            bucket = bucket or self.buckets[update.key]
             for key in bucket.keys:
                 entry = self.entries[key]
                 self._require_owner(entry)
