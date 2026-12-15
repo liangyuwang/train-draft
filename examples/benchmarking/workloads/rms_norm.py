@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ._component import activation_shape, local_module_case, operation_candidates
 from tierweave.benchmarking import BenchmarkCase
-from tierweave.modeling.gpt import COMPONENT_MODES, GPTConfig
+from tierweave.modeling.gpt import GPTConfig
 from tierweave.modeling.gpt.components.norm.rms import RMS_NORM_OPERATION
 
 
@@ -12,19 +12,21 @@ def rms_norm_candidates() -> tuple[str, ...]:
     return operation_candidates("norm", RMS_NORM_OPERATION)
 
 
+def rms_norm_formula(hidden, weight, eps):
+    values = hidden.float()
+    inverse_rms = (values.square().mean(-1, keepdim=True) + eps).rsqrt()
+    return (values * inverse_rms).to(hidden.dtype) * weight
+
+
 def rms_norm_case(*, shape: tuple[int, int, int] = (2, 8, 64), dtype: str = "float32",
                   device: str = "cpu", mode: str = "training", eps: float = 1e-5,
                   seed: int = 2026, rtol: float | None = None, atol: float | None = None) -> BenchmarkCase:
     """Compare RMSNorm output and, during training, input and scale gradients."""
     shape = activation_shape(shape)
-    if mode not in COMPONENT_MODES or (mode == "decode" and shape[1] != 1):
-        raise ValueError("mode must be training, prefill or decode; decode requires query length one")
     config = GPTConfig(vocab_size=1, hidden_size=shape[-1], num_heads=1, norm_eps=eps)
 
     def formula(hidden, weights):
-        values = hidden.float()
-        inverse_rms = (values.square().mean(-1, keepdim=True) + eps).rsqrt()
-        return (values * inverse_rms).to(hidden.dtype) * weights["weight"]
+        return rms_norm_formula(hidden, weights["weight"], eps)
 
     return local_module_case(
         formula=formula,

@@ -1,5 +1,55 @@
 # Validation boundaries
 
+## Local component and block comparisons
+
+On 2026-12-15, the [default suite](../examples/benchmarking/defaults.json)
+passed all 15 comparison points on macOS 26.5.1 arm64 with Python 3.11.10,
+PyTorch 2.5.1 and one intra-op thread. Each implementation used one warmup
+and two timed repeats. Requesting unavailable CUDA or disabling site packages
+kept all 15 reports and returned status 1. Full CPU/Gloo discovery passed
+2,747 of 2,798 tests with the same 51 skips as the previous run. The focused
+tests passed 249 of 250 with one skip. With site packages disabled, 57 passed
+and 41 skipped. The [RMSNorm regression](../tests/test_rms_norm_benchmark.py)
+also verifies that prefill and decode accept frozen scale buffers without
+requesting parameter gradients.
+
+A separate CPU run exercised all three modes of the
+[local modules](benchmarking.md#compare-embedding-dense-ffn-and-lm-head)
+and both FFNs in the [training block](benchmarking.md#compare-a-transformer-block).
+It used the default dimensions (sequence length 1 for decode), seeds 0, 2026
+and 2^63−1, no warmup and one verified sample. All 42 comparisons per dtype
+passed in FP32, FP64 and FP16. BF16 passed 36 of 42. In all six BF16 block
+comparisons the eager reference passed, but SDPA gradients exceeded the
+shared tolerances. The reports retained the mismatches without a speedup.
+The CPU RNG state was unchanged. These checks establish no GPU performance
+or memory peak.
+
+### BF16 block gradient review
+
+Repeating the six BF16 comparisons with one warmup and two timed samples
+reproduced every mismatch. Each side received identical input, parameters
+and upstream gradient. The projected Q, K and V tensors matched exactly.
+The first observed difference was the attention result before the output
+projection, with maximum absolute error between 0.0078125 and 0.015625.
+All six block outputs met the tolerance. The counts below cover the input
+gradient and every parameter gradient in one sample per configuration.
+
+| FFN | Gradient elements | Outside tolerance at seed 0 | At seed 2026 | At seed 2^63−1 |
+| --- | ---: | ---: | ---: | ---: |
+| GELU | 50,880 | 79 | 42 | 69 |
+| SwiGLU | 67,520 | 167 | 91 | 77 |
+
+Direct replay outside the runner reproduced each implementation's tensors
+exactly. In a diagnostic replay, replacing only SDPA with the
+[eager attention calculation](../tierweave/modeling/gpt/components/attention/softmax.py)
+made all six outputs and gradients identical. Eager casts FP32 softmax
+probabilities to BF16 before multiplying by V. SDPA has backend-defined
+arithmetic. Replaying the same BF16 operands promoted to FP32 with the
+original implementations gave maximum absolute error below 1.5e-5.
+The [regression test](../tests/test_transformer_block_benchmark.py) checks
+actual errors against `0.03 + 0.03 * abs(eager)` independently of the
+observed counts, which can vary across kernels and hardware.
+
 ## Benchmark preparation and timed checks (2026-12-15)
 
 On macOS 26.5.1 arm64 with Python 3.11.10 and PyTorch 2.5.1, all ten

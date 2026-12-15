@@ -34,9 +34,12 @@ return a failing exit status when the requested device or runtime is unavailable
 | --- | --- | --- | --- | --- | --- |
 | RMSNorm through [`rms_norm_case`](../examples/benchmarking/workloads/rms_norm.py) | Registry operation, mode, shape, dtype, epsilon. Numerical equivalence requires the same operation/weights. | [Test](../tests/test_rms_norm_benchmark.py). Output, input and scale gradients. Gradient-only mismatch and exclusion checks. | **Case** measuring completed local forward or forward/backward. CPU [Record](validation.md#framework-benchmarking-2026-12-13). | Logical tensor payloads recorded. Allocator peak unmeasured. | Native Liger/CUDA timings and memory across supported shapes/dtypes. |
 | Attention training through [`attention_training_case`](../examples/benchmarking/workloads/attention.py) | Registry operation. Heads, bias, dtype. Fixed causal full sequences, zero dropout, canonical QKV/projection layout. | [Test](../tests/test_attention_benchmark.py). Same inputs, weights and cotangents. Output and every gradient. | **Case** measuring eager versus admitted implementations. CPU [Record](validation.md#local-attention-training-benchmark). | Logical tensor payloads recorded. Allocator peak unmeasured. | Cached/packed/distributed workloads and native GPU candidates need their own applicable evidence. |
-| Dense FFN, MoE, Gated DeltaNet through [component factories](../tierweave/modeling/gpt/components/README.md) | Mode/precision/layout contracts. Activation, routing and recurrence changes can change the mathematical operation. | [Dense](../tests/test_dense_backends.py), [MoE](../tests/test_moe_backends.py), [recurrence](../tests/test_gated_delta.py) Tests. Native coverage varies. | Tests/selected Records. No owner comparison Case for these families. | Declared workspace/layouts. No common observed peak. | Same-operation reference cases. Separate quantized implementation fidelity from higher-precision error. |
+| [Learned embedding](../examples/benchmarking/workloads/embedding.py) and [LM head](../examples/benchmarking/workloads/lm_head.py) | Vocabulary size, mode, shape and dtype. Embeddings also select index dtype. | [Embedding](../tests/test_embedding_benchmark.py) and [head](../tests/test_lm_head_benchmark.py) tests cover repeated indices, table gradients and full-width logits. | Two [local cases](#compare-embedding-dense-ffn-and-lm-head) against functional PyTorch. | Operand and result bytes. | Tied weight updates, prepared projections and allocator peaks. |
+| [Dense FFN](../examples/benchmarking/workloads/dense_ffn.py) | Fixed activation, gating, width and bias within each comparison. | [Test](../tests/test_dense_ffn_benchmark.py) checks every enabled projection and rejects incorrect gate gradients. | Separate GELU and SwiGLU cases. | Operand and result bytes. | Native Liger, sharded and quantized comparisons. |
+| MoE and Gated DeltaNet through [component factories](../tierweave/modeling/gpt/components/README.md) | Routing and recurrence changes can change the mathematical operation. | [MoE](../tests/test_moe_backends.py) and [recurrence](../tests/test_gated_delta.py) tests. Native coverage varies. | Tests and selected records. No owner comparison case for these families. | Declared workspace/layouts. No common observed peak. | Same-operation reference cases. Separate quantized implementation fidelity from higher-precision error. |
 | Packed computation parameters through [`ParameterLayoutContract`](parameter_layouts.md) | Physical packing/permutation preserves declared logical coordinates, not arbitrary shape equivalence. | [Test](../tests/test_component_parameter_layout.py). Output/gradient layouts. [distributed Test](../tests/test_parameter_layout_distributed.py). | No isolated packing-versus-direct Case. | Planned arenas/views are Estimates. | Completed packing, compute and transfer costs with logical gradient alignment. |
-| Block through [`FunctionalBlock`](../tierweave/training/adapters/functional.py) | `activation_policy`, compile options and [native recipes](native_graphs.md). Replay must preserve versions, RNG and effects. | [Compile Test](../tests/test_block_compile.py), [graph Test](../tests/test_training_cuda_graph.py). Outputs/gradients, fresh state and cleanup. | [Overhead Script](../scripts/profile_python_overhead.py) includes retain/recompute steps. No general Block Case. | Retained-memory/slot Estimates. Allocator peak not generally measured. | Isolate block calculation, replay and retained-state costs on real admitted backends. |
+| [Transformer block](../examples/benchmarking/workloads/transformer_block.py) | Change the local causal attention implementation while holding normalization and FFN fixed. | [Block test](../tests/test_transformer_block_benchmark.py) checks both residuals, output and all gradients. | [Complete block case](#compare-a-transformer-block) with a [CPU record](validation.md#local-component-and-block-comparisons). | Operand and result bytes. | Cached execution and distributed blocks. |
+| Block execution through [`FunctionalBlock`](../tierweave/training/adapters/functional.py) | `activation_policy`, compile options and [native recipes](native_graphs.md). Replay must preserve versions, RNG and effects. | [Compile Test](../tests/test_block_compile.py), [graph Test](../tests/test_training_cuda_graph.py). Outputs/gradients, fresh state and cleanup. | [Overhead Script](../scripts/profile_python_overhead.py) includes retain/recompute steps. | Retained-memory/slot Estimates. Allocator peak not generally measured. | Isolate replay and retained-state costs on real admitted backends. |
 | Model through [`build_gpt`, `GPTBuilder`](../tierweave/modeling/gpt/README.md) | Components, depth/width, head and execution boundaries. Architecture changes are not interchangeable implementations. | [Composition Test](../tests/test_gpt_composition.py), [GPT Test](../tests/test_gpt.py). The [step Case](../tierweave/training/engine/README.md#compare-completed-training-steps) checks next-token loss and gradients against an unsplit GPT. | Two-layer GPT [CPU Record](validation.md#local-gpt-scheduling-windows). Dense workloads also exist in training/decode Scripts. | Step Case records tensor and arena bytes and staging lease peaks. Total model peak remains unmeasured. | Extend matched-state comparisons to additional model compositions. |
 | [nanoGPT training](#compare-attention-in-nanogpt) | Eager versus SDPA in the same two-layer model and synthetic batch. | Checks FP32 logits, mean next-token loss and all distinct parameter gradients. | [Case](../examples/benchmarking/workloads/nanogpt.py) covers a forward and backward pass. | No allocator peak measurement. | No optimizer update, distributed execution or convergence claim. |
 | Optimizer math and matrix batching through [`OptimizerConfig`](optimizers.md), `optimizer_matrix_batch_bytes` | AdamW/Muon recipes. Same-device FP32 Muon batching keeps independent units, but batched GEMM can round differently. | [Batch Test](../tests/test_optimizer_matrix_batch.py), [head-unit Test](../tests/test_headwise_optimizer_training.py). | [Step Script](../scripts/benchmark_training_optimizer.py). Warmed completed steps, dispatch verification and optional saved state. | Explicit workspace budget/graph counts. No allocator-peak measurement in this Script. | Generic optimizer Case with state/direction checks. Unequal state digests require tolerance-based tensor comparisons. |
@@ -313,6 +316,58 @@ The report gives each tensor's maximum absolute error and count of elements
 outside the chosen `rtol` and `atol`.
 See the [validation record](validation.md#local-attention-training-benchmark)
 for a measured CPU comparison.
+
+### Compare embedding, dense FFN and LM head
+
+The [example catalog](../examples/benchmarking/catalog.py) selects implementations
+by registered mathematical operation. Each experiment measures a `functional`
+PyTorch baseline and registered modules on the same target. The baseline includes
+the functional calls and the candidate includes its module calls. Their ratio
+describes this complete local boundary, including Python dispatch.
+
+| Experiment | Measured baseline | Independent CPU check |
+| --- | --- | --- |
+| `embedding_training` | Index the token table and add the position rows starting at zero. | Two embedding lookups. Training differentiates both tables, including repeated token IDs. Integer inputs have no gradient. |
+| `dense_ffn_gelu` | Up projection, GELU, down projection. | Explicit affine maps and the error function. |
+| `dense_ffn_swiglu` | SiLU gate multiplied by the up projection, then a down projection. | Explicit affine maps and the sigmoid gating formula. |
+| `lm_head_training` | Multiply by the transpose of an independent weight matrix. | Bias-free linear projection to the full vocabulary. Loss and sampling are outside this case. |
+
+Set positive integer `batch_size`, `sequence_length` and `hidden_size`.
+The embedding and head require a positive `vocab_size`. Token indices use
+`int64` by default or `int32` via `index_dtype`. The FFNs take a positive
+`intermediate_size` and boolean `bias`. The local cases use zero dropout.
+`training` includes first-order gradients for every parameter and floating
+input with the same upstream gradient. `prefill` and `decode` time only
+forward execution. Decode uses one token per row without a KV cache.
+
+The default manifest uses `float32`. Selecting `float64`, `float16` or
+`bfloat16` requires a compatible device and precision contract. The local
+comparison also requires the same direct parameter layout. Tensor-parallel,
+prequantized and adapter-prepared implementations need separate setup and
+completion boundaries. Each result records logical tensor sizes in bytes.
+These counts exclude temporary allocations and allocator overhead.
+
+### Compare a Transformer block
+
+`transformer_block_training` measures a full local GPT block from hidden
+states through both residual additions and backward. It varies the registered
+causal attention implementation against eager. Set `num_heads` to a positive
+divisor of `hidden_size`. Both sides use the same RMSNorm layers, FFN
+(`activation` is `gelu` or `swiglu`), intermediate width, projection bias
+setting, zero dropout and full unpadded sequences. The independent formula
+composes the normalization, causal attention and FFN calculations with both
+residual paths. Embedding, language modeling head, optimizer and cache are
+outside the block.
+
+The manifest runner enables `verify_timed`. It checks the untimed baseline
+and each timed baseline against the CPU formula, then compares every timed
+candidate to the same untimed baseline. Formula evaluation, tensor copies
+for inspection and comparisons run outside timing. Direct callers can enable
+the same checks with `run_benchmark(..., verify_timed=True)`. The shared
+defaults are `rtol=3e-4`, `atol=3e-5` for FP32/FP64 and `0.03` for both
+in FP16/BF16. Low-precision gradients can exceed these limits even with
+matching mathematical operations. A mismatch keeps timings and withholds
+speedup. See the [CPU observations](validation.md#local-component-and-block-comparisons).
 
 ### Comparing inference implementations
 

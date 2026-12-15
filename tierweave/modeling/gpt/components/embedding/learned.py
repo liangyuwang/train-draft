@@ -26,8 +26,12 @@ from ..precision_recipes import _embedding_contracts
 from ..registry import register_component
 
 
+LEARNED_EMBEDDING_OPERATION = "learned_embedding.v1"
+
+
 @register_component(
     "embedding", "learned", modes=("training", "prefill", "decode"), backend="torch",
+    operation=LEARNED_EMBEDDING_OPERATION,
     dependencies=("torch",), devices=("cpu", "cuda"), dtypes=("int32", "int64"),
     contracts=_embedding_contracts(),
     parameter_schema="embedding.token_position.v1",

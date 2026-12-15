@@ -34,7 +34,9 @@ a family. Use the registered `operation` to discover comparable implementations.
 Bind each candidate's contract and check matching mode, precision and parameter
 layout before comparing outputs and gradients.
 [RMSNorm](norm/README.md#compare-rmsnorm-implementations) ·
-[Attention training](attention/README.md#compare-attention-training-implementations)
+[Attention training](attention/README.md#compare-attention-training-implementations) ·
+[Embedding, dense FFN and LM head](../../../../docs/benchmarking.md#compare-embedding-dense-ffn-and-lm-head) ·
+[Transformer block](../../../../docs/benchmarking.md#compare-a-transformer-block)
 
 A factory's `register_component` record is the capability source. Query
 `get_component_info` or `list_components` for modes, dependencies, devices,

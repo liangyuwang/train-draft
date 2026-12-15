@@ -24,14 +24,17 @@ measurements exclude the optimizer update and the HTTP serving layer.
 
 ## Edit one experiment
 
-[defaults.json](defaults.json) contains all nine experiments. Omit `--name`
-to run the ten comparisons. Use `--override` to change fields of one experiment
+[defaults.json](defaults.json) contains 14 experiments. Omit `--name`
+to run all 15 comparisons. Use `--override` to change fields of one experiment
 without editing the file. An override replaces a sweep's value list in full.
 
 ```sh
 python scripts/benchmark.py run --name nanogpt_training --override '{"parameters":{"batch_size":2}}' --format text
 python scripts/benchmark.py run --name weight_prefetch --override '{"variable":{"engine.prefetch_depth":[1,3]}}' --format text
 python scripts/benchmark.py run --name shared_prefix --override '{"parameters":{"prompt_length":31}}' --format text
+python scripts/benchmark.py run --name dense_ffn_swiglu --override '{"parameters":{"intermediate_size":192,"bias":false}}' --format text
+python scripts/benchmark.py run --name lm_head_training --override '{"parameters":{"mode":"decode","sequence_length":1,"vocab_size":257}}' --format text
+python scripts/benchmark.py run --name transformer_block_training --override '{"parameters":{"activation":"swiglu"}}' --format text
 ```
 
 Previously, individual experiments lived under the production package.
@@ -52,10 +55,18 @@ Use the same hardware and software stack when interpreting speedups.
 | Experiments | What they isolate |
 | --- | --- |
 | `rms_norm_training`, `causal_attention_training` | Individual operations from the model, including backpropagation against independent formulas |
+| `embedding_training` | Token and learned position lookup, including both table gradients |
+| `dense_ffn_gelu`, `dense_ffn_swiglu` | Local projections and activation, comparing implementations of each FFN separately |
+| `lm_head_training` | Untied, bias-free projection to the full vocabulary before loss or sampling |
+| `transformer_block_training` | Eager versus SDPA in one complete pre-norm block with a fixed FFN and both residual paths |
 | `gradient_storage` | FP32 and BF16 gradient accumulation and rounding |
 | `weight_prefetch`, `gradient_transfer`, `optimizer_window` | Scheduling in a small untied GPT with an AdamW update. Prefetch compares depths 2 and 4 separately with depth 1. |
 | `linear_weights` | Weight offload in a single linear layer with an AdamW update |
 
+The embedding, dense FFN and head experiments time a functional PyTorch
+baseline and discover registered implementations of the same operation.
+Set `mode` to `training` for forward and backward, or to `prefill` or
+`decode` for forward only. Decode requires `sequence_length` of 1.
 The [workload guides](../../docs/benchmarking.md#workload-guides) cover each
 timing boundary. CPU offload measurements cannot predict device transfer times.
 

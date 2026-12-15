@@ -39,6 +39,81 @@
       "candidates": "registered"
     },
     {
+      "name": "embedding_training",
+      "workload": "embedding.learned",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "vocab_size": 128,
+        "index_dtype": "int64",
+        "mode": "training",
+        "dtype": "float32"
+      },
+      "baseline": "functional",
+      "candidates": "registered"
+    },
+    {
+      "name": "dense_ffn_gelu",
+      "workload": "ffn.dense.gelu",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "intermediate_size": 256,
+        "bias": true,
+        "mode": "training",
+        "dtype": "float32"
+      },
+      "baseline": "functional",
+      "candidates": "registered"
+    },
+    {
+      "name": "dense_ffn_swiglu",
+      "workload": "ffn.dense.swiglu",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "intermediate_size": 256,
+        "bias": true,
+        "mode": "training",
+        "dtype": "float32"
+      },
+      "baseline": "functional",
+      "candidates": "registered"
+    },
+    {
+      "name": "lm_head_training",
+      "workload": "head.linear",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "vocab_size": 128,
+        "mode": "training",
+        "dtype": "float32"
+      },
+      "baseline": "functional",
+      "candidates": "registered"
+    },
+    {
+      "name": "transformer_block_training",
+      "workload": "transformer_block.training",
+      "parameters": {
+        "batch_size": 2,
+        "sequence_length": 8,
+        "hidden_size": 64,
+        "num_heads": 4,
+        "intermediate_size": 256,
+        "activation": "gelu",
+        "bias": true,
+        "dtype": "float32"
+      },
+      "baseline": "eager",
+      "candidates": "registered"
+    },
+    {
       "name": "gradient_storage",
       "workload": "training.gradient_accumulation",
       "parameters": {

@@ -124,7 +124,8 @@ print(json.dumps([listing, "torch" in sys.modules]))
         self.assertEqual({label.split()[0] for label in listing}, {
             "nanogpt_training", "shared_prefix", "gradient_storage", "rms_norm_training",
             "causal_attention_training", "weight_prefetch", "gradient_transfer", "optimizer_window",
-            "linear_weights",
+            "linear_weights", "embedding_training", "lm_head_training", "dense_ffn_gelu", "dense_ffn_swiglu",
+            "transformer_block_training",
         })
 
     def test_sweep_expands_from_a_fresh_baseline_in_declaration_order(self):
@@ -141,11 +142,20 @@ print(json.dumps([listing, "torch" in sys.modules]))
 
     def test_registered_components_come_from_the_correct_operation(self):
         from examples.benchmarking.workloads.attention import attention_training_candidates
+        from examples.benchmarking.workloads.dense_ffn import dense_ffn_candidates
+        from examples.benchmarking.workloads.embedding import embedding_candidates
+        from examples.benchmarking.workloads.lm_head import lm_head_candidates
         from examples.benchmarking.workloads.rms_norm import rms_norm_candidates
 
         for name, candidates, baseline in (("rms_norm_training", rms_norm_candidates, "rms_norm"),
+                                           ("dense_ffn_gelu", dense_ffn_candidates, "functional"),
+                                           ("dense_ffn_swiglu", lambda: dense_ffn_candidates("swiglu"), "functional"),
+                                           ("embedding_training", embedding_candidates, "functional"),
+                                           ("lm_head_training", lm_head_candidates, "functional"),
+                                           ("transformer_block_training", attention_training_candidates, "eager"),
                                            ("causal_attention_training", attention_training_candidates, "eager")):
             point, = build_registry().resolve(DEFAULTS, name=name)
+            self.assertEqual(point.definition.baseline, baseline)
             self.assertEqual(point.definition.candidates, tuple(n for n in candidates() if n != baseline))
         explicit, = self.load(NAMED)
         self.assertEqual(explicit.definition.candidates, ("torch_rms_norm",))
@@ -154,6 +164,21 @@ print(json.dumps([listing, "torch" in sys.modules]))
                      dict(NAMED, baseline="torch_rms_norm", candidates=["rms_norm"])):
             with self.subTest(item=item), self.assertRaises(ValueError):
                 self.load(item)
+
+    def test_local_components_reject_incompatible_experiments_during_discovery(self):
+        entries = {e["name"]: e for e in json.loads(DEFAULTS.read_text(encoding="utf-8"))["benchmarks"]}
+        for name, parameters, candidate in (
+            ("embedding_training", {"index_dtype": "float32"}, "linear"),
+            ("lm_head_training", {"vocab_size": False}, "learned"),
+            ("dense_ffn_gelu", {"bias": 1}, "swiglu"),
+            ("dense_ffn_swiglu", {"mode": "decode"}, "gelu"),
+            ("transformer_block_training", {"activation": "moe"}, "swiglu"),
+        ):
+            entry = entries[name]
+            with self.subTest(name=name, parameters=parameters), self.assertRaises(ValueError):
+                self.load(dict(entry, parameters={**entry["parameters"], **parameters}))
+            with self.subTest(name=name, candidate=candidate), self.assertRaises(ValueError):
+                self.load(dict(entry, candidates=[candidate]))
 
     def test_non_component_comparisons_require_explicit_candidates(self):
         entries = {e["name"]: e for e in json.loads(DEFAULTS.read_text(encoding="utf-8"))["benchmarks"]}

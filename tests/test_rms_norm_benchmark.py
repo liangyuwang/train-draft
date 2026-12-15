@@ -69,6 +69,32 @@ class RMSNormBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "query length one"):
             rms_norm_case(shape=(1, 3, 7), mode="decode")
 
+    def test_inference_can_load_a_frozen_scale_from_a_buffer(self):
+        import torch
+
+        info = registry.get_component_info("norm", "rms_norm")
+        modes = ("prefill", "decode")
+        contract = replace(info.get_contract("float32"), modes=modes, backward=None, native_graph_backends=())
+        with patch.dict(registry._REGISTRY["norm"]):
+            @registry.register_component("norm", "frozen_scale", operation=info.operation, modes=modes,
+                                         devices=("cpu",), parameter_schema=info.parameter_schema,
+                                         contracts=(contract,))
+            class FrozenScale(torch.nn.Module):
+                def __init__(self, config):
+                    super().__init__()
+                    self.register_buffer("weight", torch.zeros(config.hidden_size))
+                    self.eps = config.norm_eps
+
+                def forward(self, x):
+                    return x * (x.square().mean(-1, keepdim=True) + self.eps).rsqrt() * self.weight
+
+            for mode, length in (("prefill", 3), ("decode", 1)):
+                with self.subTest(mode=mode):
+                    case = rms_norm_case(shape=(2, length, 7), mode=mode)
+                    report = run_benchmark(case, ["frozen_scale"], warmup=0, repeats=1, verify_timed=True)
+                    self.assertEqual(report.results[1].status, "passed")
+                    self.assertEqual(report.results[1].metadata["tensor_bytes"]["parameters"], 0)
+
     def test_forward_sample_requires_finite_output_with_the_declared_shape_and_dtype(self):
         case = rms_norm_case(shape=(1, 1, 8), mode="decode")
         with case.prepare("rms_norm") as prepared:

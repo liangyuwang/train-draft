@@ -89,6 +89,30 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         self.assertIn("not_run", text)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_component_overrides_reach_the_measured_shape_and_composition(self):
+        cases = (
+            ("embedding_training", {"vocab_size": 5, "index_dtype": "int32"},
+             "learned", "token.weight_gradient", [5, 12]),
+            ("lm_head_training", {"vocab_size": 17, "mode": "decode", "sequence_length": 1},
+             "linear", "output", [2, 1, 17]),
+            ("dense_ffn_swiglu", {"intermediate_size": 19, "bias": False},
+             "swiglu", "gate.weight_gradient", [19, 12]),
+            ("transformer_block_training", {"activation": "swiglu", "num_heads": 3, "intermediate_size": 13},
+             "sdpa", "mlp.gate.weight_gradient", [13, 12]),
+        )
+        for name, parameters, candidate, field, shape in cases:
+            with self.subTest(name=name):
+                override = {"parameters": {"hidden_size": 12, "batch_size": 2, **parameters}}
+                result = json.loads(self.invoke("run", "--name", name, "--override", json.dumps(override),
+                                                "--warmup", "0", "--repeats", "1"))
+                row, = result["reports"]
+                self.assertTrue(result["passed"])
+                measured = next(r for r in row["results"] if r["candidate"] == candidate)
+                checks = {c["name"]: c for c in measured["checks"]}
+                self.assertEqual(checks[field]["metrics"]["actual_shape"], shape)
+                self.assertEqual(row["conditions"]["shape"][-1], 12)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_defaults_run_and_nano_gpt_training_can_be_overridden(self):
         before = (ROOT / DEFAULTS).read_bytes()
         result = json.loads(self.invoke("run", "--warmup", "0", "--repeats", "1"))

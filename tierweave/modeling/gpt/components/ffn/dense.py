@@ -51,7 +51,12 @@ from ..utils import (
 )
 
 
+GELU_FFN_OPERATION = "gelu_ffn.v1"
+SWIGLU_FFN_OPERATION = "swiglu_ffn.v1"
+
+
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),
+                    operation=GELU_FFN_OPERATION,
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.ffn.gelu", forward_guarantees={"arithmetic": "backend_defined"},
@@ -71,6 +76,7 @@ def gelu_mlp(config: GPTConfig) -> Any:
 
 
 @register_component("mlp", "swiglu", backend="torch", dependencies=("torch",),
+                    operation=SWIGLU_FFN_OPERATION,
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.ffn.swiglu", forward_guarantees={"arithmetic": "backend_defined"},
@@ -276,6 +282,7 @@ def _tensor_parallel_mlp(
 
 @register_component(
     "mlp", "liger_swiglu", backend="liger", dependencies=("torch", "liger-kernel", "triton"),
+    operation=SWIGLU_FFN_OPERATION,
     modes=("training", "prefill", "decode"),
     contracts=_matching_contracts(
         "tierweave.ffn.liger_swiglu", dtypes=("float16", "bfloat16", "float32"),

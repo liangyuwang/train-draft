@@ -30,8 +30,12 @@ from ..registry import register_component
 from ..utils import _get_component_kernel, _prepared_linear, _quantized_contracts, _quantized_linear
 
 
+LINEAR_HEAD_OPERATION = "linear_head.v1"
+
+
 @register_component(
     "head", "linear", modes=("training", "prefill", "decode"), backend="torch",
+    operation=LINEAR_HEAD_OPERATION,
     dependencies=("torch",), devices=("cpu", "cuda"), parameter_schema="head.linear_weight.v1",
     parameter_layout_kind="direct", parameter_layout_recipe="head.linear.direct.v1",
     contracts=_matching_contracts(

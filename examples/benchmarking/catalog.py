@@ -1,15 +1,20 @@
 """Bind the LLM examples to a new registry without registering anything globally."""
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 from tierweave.benchmarking import BenchmarkRegistry
 
 from .workloads.attention import attention_training_candidates, attention_training_case
+from .workloads.dense_ffn import dense_ffn_candidates, dense_ffn_case
+from .workloads.embedding import embedding_candidates, embedding_case
 from .workloads.gradient_accumulation import gradient_accumulation_case
+from .workloads.lm_head import lm_head_candidates, lm_head_case
 from .workloads.nanogpt import nanogpt_training_case, prefix_model
 from .workloads.rms_norm import rms_norm_candidates, rms_norm_case
 from .workloads.training_step import training_step_case
+from .workloads.transformer_block import transformer_block_case
 
 DEFAULTS = Path(__file__).with_name("defaults.json")
 _SHAPE = ("batch_size", "sequence_length", "hidden_size")
@@ -20,9 +25,12 @@ def _parameters(point, fields):
     if set(params) != set(fields):
         raise ValueError(f"Expected exactly {sorted(fields)}")
     for key, value in params.items():
-        if key in ("mode", "dtype"):
+        if key in ("mode", "dtype", "index_dtype", "activation"):
             if type(value) is not str:
                 raise ValueError(f"{key} must be a string")
+        elif key == "bias":
+            if type(value) is not bool:
+                raise ValueError("bias must be a boolean")
         elif type(value) is not int or value < {"branches": 2, "steps": 0}.get(key, 1):
             raise ValueError(f"Invalid integer for {key}")
     return params
@@ -35,7 +43,7 @@ def build_registry() -> BenchmarkRegistry:
     def named(workload, factory, fields, *, candidate=None, discover=None, baseline=None):
         def build(point, *, seed, device):
             params = _parameters(point, fields)
-            if discover is not None:
+            if all(key in params for key in _SHAPE):
                 params["shape"] = tuple(params.pop(k) for k in _SHAPE)
             return factory(**params, seed=seed, device=device)
 
@@ -60,6 +68,16 @@ def build_registry() -> BenchmarkRegistry:
     named("nanogpt.training", nanogpt_training_case, ("batch_size",), candidate="sdpa")
     named("norm.rms", rms_norm_case, (*_SHAPE, "dtype", "mode"), discover=rms_norm_candidates)
     named("attention.causal.training", attention_training_case, (*_SHAPE, "dtype", "num_heads"),
+          discover=attention_training_candidates)
+    named("embedding.learned", embedding_case, (*_SHAPE, "dtype", "mode", "vocab_size", "index_dtype"),
+          discover=embedding_candidates)
+    named("head.linear", lm_head_case, (*_SHAPE, "dtype", "mode", "vocab_size"), discover=lm_head_candidates)
+    for activation in ("gelu", "swiglu"):
+        named(f"ffn.dense.{activation}", partial(dense_ffn_case, activation=activation),
+              (*_SHAPE, "dtype", "mode", "intermediate_size", "bias"),
+              discover=partial(dense_ffn_candidates, activation))
+    named("transformer_block.training", transformer_block_case,
+          (*_SHAPE, "dtype", "num_heads", "intermediate_size", "activation", "bias"),
           discover=attention_training_candidates)
     named("training.gradient_accumulation", gradient_accumulation_case, ("elements", "contributions"),
           candidate="bfloat16")
