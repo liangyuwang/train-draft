@@ -1,7 +1,7 @@
 """Local prefill and decode comparison using an injected, invocation-scoped cache."""
 from __future__ import annotations
 
-from ..registry import ComponentComparison, ComponentTrial
+from ..registry import ComponentTrial
 from ..utils import comparison_operands
 
 
@@ -118,11 +118,3 @@ def _inference_inputs(*, logical, resources, batch_size, sequence_length, hidden
     return dict(conditions={"shape": [batch_size, sequence_length, hidden_size], "dropout": 0.0, "causal": True},
                 timing_scope="completed local attention forward including any KV writes, excluding prefix and planning",
                 prepare=prepare, rtol=0.03 if low else 3e-4, atol=0.03 if low else 3e-5)
-
-
-CAUSAL_INFERENCE = ComponentComparison(
-    name="causal_attention_inference", workload="attention.causal.inference", reference="eager",
-    logical="attention.causal.training", inputs=_inference_inputs,
-    defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 256, "num_heads": 4, "bias": True,
-              "dtype": "float32", "mode": "prefill", "cache": False, "history_length": 0, "page_size": 8},
-)

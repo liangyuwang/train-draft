@@ -6,17 +6,8 @@ from functools import partial
 
 from ...backends.flashinfer_linear import FlashInferLinearBackend, _check_device, _require_flashinfer
 from ...backends.flashinfer_moe import FlashInferMoEBackend
-from .registry import ComponentComparison, ComponentTrial, resolve_components, use_components
+from .registry import ComponentTrial, resolve_components, use_components
 from .utils import bind_component_kernels, comparison_operands
-
-
-def low_precision_comparison(base, name, *, workload=None, **options):
-    """Keep the logical owner's inputs, reference and settings across physical layouts."""
-    return ComponentComparison(
-        name=f"{name}_low_precision", workload=f"{workload or base.workload}.low_precision",
-        logical=base.workload, reference=base.reference, inputs=_inputs, devices=("cuda",),
-        defaults={**base.defaults, "hidden_size": 128, "mode": "prefill", "dtype": "bfloat16", **options},
-    )
 
 
 def _build(logical, setup, name, quantized, dtype):

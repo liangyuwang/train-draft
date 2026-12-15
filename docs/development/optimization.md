@@ -108,6 +108,18 @@ the original failure and report unconfirmed cleanup.
 
 ## Benchmark comparison rules
 
+**Benchmarking is opt-in.** Ordinary training, inference, optimizer and
+communication paths must pay no per-call cost for benchmark support. This
+also applies when the selected production implementation is a numerical
+reference. Keep the original factory and call path intact. Do not add a
+benchmark flag check, wrapper, hook, counter, clock, synchronization,
+collective, allocation or resource probe to those paths.
+
+Only lightweight declarations belong in registration. Load comparison-only
+helpers, construct inputs and references, and acquire measurement resources
+on explicit demand. The runner owns measurement and cleanup. Check import
+isolation and normal execution when extending the benchmark framework.
+
 Callers own experiment settings and the composition of workflows.
 The [benchmark examples](../../examples/benchmarking/README.md) demonstrate
 the public API. Run `python scripts/benchmark.py list` from the repository root

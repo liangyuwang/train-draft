@@ -46,6 +46,7 @@ identifies the implementation. Both files in `ffn/` use the `mlp` slot.
 | [registry.py](registry.py) | `register_component`, `get_component_info`, `list_components`, selection and explicit contract binding |
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
+| [declarations.py](declarations.py) | Shared lazy comparison inputs for distributed and low-precision components |
 | [parallel_inputs.py](parallel_inputs.py) | Complete distributed module comparisons with shared communication bindings and rank-local projections |
 | [parallel_linear.py](parallel_linear.py) | Native replicated-token TP reduction adjoints and official PyTorch TP projection hooks over local parameter storage |
 | [utils.py](utils.py) | Shared tensor/group guards, floating/prequantized linear construction and scoped component-kernel bindings |

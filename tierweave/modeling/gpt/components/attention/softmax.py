@@ -71,7 +71,6 @@ from functools import partial
 from typing import Any, Callable, Mapping
 
 from ...config import GPTConfig
-from ..low_precision import low_precision_comparison
 from ....backends.transformer_engine import TransformerEngineCPBackend
 from .....core.model_state import AttentionState, KVCacheSpec
 from .....core.parameter_layout import declare_parameter_layout
@@ -81,14 +80,13 @@ from .....core.tensors import TensorSpec
 from .....communication.binding import BoundCommunication, bind_communication
 from .....communication.backends.torch_distributed import group_device
 from ..contracts import ComponentCommunication
-from ..parallel_inputs import parallel_inputs
+from ..declarations import low_precision_comparison, parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import BenchmarkExemption, ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (
     _validate_process_group,
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
 )
-from .inference import CAUSAL_INFERENCE
 
 
 CAUSAL_SOFTMAX_OPERATION = "causal_softmax_attention.v1"
@@ -206,6 +204,19 @@ _CAUSAL_BENCHMARK = ComponentBenchmark(
     defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "num_heads": 4, "dtype": "float32"},
 )
 
+
+def _inference_inputs(**settings):
+    from .inference import _inference_inputs as prepare
+
+    return prepare(**settings)
+
+
+CAUSAL_INFERENCE = ComponentComparison(
+    name="causal_attention_inference", workload="attention.causal.inference", reference="eager",
+    logical="attention.causal.training", inputs=_inference_inputs,
+    defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 256, "num_heads": 4, "bias": True,
+              "dtype": "float32", "mode": "prefill", "cache": False, "history_length": 0, "page_size": 8},
+)
 
 _PARALLEL_ATTENTION = ComponentComparison(
     name="parallel_attention", workload="attention.parallel", logical="attention.causal.training",

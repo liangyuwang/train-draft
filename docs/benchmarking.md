@@ -6,6 +6,14 @@ Use the [benchmark API](../tierweave/benchmarking/README.md),
 [comparison rules](development/optimization.md#benchmark-comparison-rules) and
 [validation record](validation.md) for execution, methodology and recorded environments.
 
+## Execution isolation
+
+Only an explicit benchmark invocation may prepare comparison state or
+collect measurements. Normal model, optimizer and communication calls
+keep their original implementation, including when used as a reference.
+Keep timing, validation, profiling and resource probes in the benchmark
+execution path. See the [development contract](development/optimization.md#benchmark-comparison-rules).
+
 ## Numerical references and performance baselines
 
 **A reference defines the expected mathematical result. It has no speed

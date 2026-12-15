@@ -38,13 +38,12 @@ from functools import partial
 from typing import Any, Mapping
 
 from ...config import GPTConfig
-from ..low_precision import low_precision_comparison
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from .....communication.binding import bind_communication
 from ..contracts import ComponentCommunication
-from ..parallel_inputs import parallel_inputs
+from ..declarations import low_precision_comparison, parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (

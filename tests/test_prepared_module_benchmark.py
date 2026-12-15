@@ -2,6 +2,8 @@
 from dataclasses import replace
 import importlib.util
 import json
+from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -36,6 +38,31 @@ class PreparedModuleTests(unittest.TestCase):
         mapping = patch.dict(registry._REGISTRY["norm"])
         mapping.start()
         self.addCleanup(mapping.stop)
+
+    def test_ordinary_imports_keep_measurement_implementations_dormant(self):
+        source = """
+import sys
+from tierweave import communication, inference
+from tierweave.training import optimizers
+from tierweave.modeling import gpt
+assert gpt.get_component_info('attention', 'eager').comparisons
+for name in (
+    'benchmarking', 'communication.group_inputs', 'training.optimizers.comparisons',
+    'inference.state.attention', 'modeling.gpt.components.low_precision',
+    'modeling.gpt.components.parallel_inputs', 'modeling.gpt.components.attention.inference',
+):
+    assert 'tierweave.' + name not in sys.modules, name
+assert 'torch' not in sys.modules
+assert communication.list_group_benchmarks()
+assert optimizers.list_tensor_benchmarks()
+"""
+        subprocess.run([sys.executable, "-BS", "-c", source], cwd=Path(__file__).resolve().parents[1],
+                       check=True, timeout=20)
+
+    def test_registration_returns_the_original_factory(self):
+        factory = lambda config: config
+        registered = gpt.register_component("norm", "untouched", comparisons=(SPEC,))(factory)
+        self.assertIs(registered, factory)
 
     def test_exemptions_are_data_and_cannot_also_select_an_implementation(self):
         info = gpt.get_component_info("attention", "auto")

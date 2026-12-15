@@ -57,7 +57,7 @@ from typing import Any, Callable, Mapping
 from ...config import ComponentFactory, GPTConfig
 from .dense import dense_formula, dense_functional, dense_state_shapes, gelu_mlp, swiglu_mlp
 from ..contracts import ComponentCommunication, ComponentContract
-from ..parallel_inputs import parallel_inputs
+from ..declarations import low_precision_comparison, parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import ComponentBenchmark, ComponentComparison, register_component, resolve_components, use_components
 from .....communication.binding import bind_communication
@@ -66,7 +66,6 @@ from .....core.communication import GroupSpec
 from .....core.module_effects import declare_composed_forward_rng
 from .....core.parameter_layout import ParameterPack, declare_parameter_layout, get_parameter_view
 from .....core.precision import AdapterComputePrecision
-from ..low_precision import low_precision_comparison
 
 
 GELU_MOE_OPERATION = "gelu_moe.v1"

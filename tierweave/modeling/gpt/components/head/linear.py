@@ -23,10 +23,10 @@ from __future__ import annotations
 from typing import Any
 
 from ...config import GPTConfig
-from ..low_precision import low_precision_comparison
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
+from ..declarations import low_precision_comparison
 from ..registry import ComponentBenchmark, register_component
 from ..utils import _get_component_kernel, _prepared_linear, _quantized_contracts, _quantized_linear
 
