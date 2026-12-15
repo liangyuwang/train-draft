@@ -31,8 +31,8 @@ def arguments(argv=None):
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="case", required=True)
-    builtin_help = "Use component defaults or select built-in workloads from a supplied manifest"
-    manifest_help = "Defaults to component declarations with --builtin, otherwise examples/benchmarking/defaults.json"
+    builtin_help = "Use component and optimizer defaults or select built-in workloads from a supplied manifest"
+    manifest_help = "Defaults to built-in declarations with --builtin, otherwise examples/benchmarking/defaults.json"
     listing = commands.add_parser("list", help="Validate and list built-in, example or custom experiments")
     listing.add_argument("--builtin", action="store_true", help=builtin_help)
     listing.add_argument("--format", choices=("text", "json"), default="text")
@@ -189,9 +189,17 @@ def _experiments(args):
     from tierweave.benchmarking import BenchmarkRegistry, list_benchmarks, register_benchmarks, run_manifest
     from tierweave.modeling import gpt
 
+    sources = [gpt]
+    if args.builtin:
+        # A standalone model checkout may omit the training layer altogether.
+        from importlib.util import find_spec
+        if find_spec("tierweave.training") is not None:
+            from tierweave.training import optimizers
+
+            sources.append(optimizers)
     if args.builtin and args.manifest is None:
         registry = BenchmarkRegistry()
-        benchmarks = register_benchmarks(registry, gpt)
+        benchmarks = [item for source in sources for item in register_benchmarks(registry, source)]
         manifest = {"schema_version": 1, "benchmarks": [bench.default_experiment() for bench in benchmarks]}
         label = "builtin"
     else:
@@ -200,7 +208,7 @@ def _experiments(args):
         registry = build_registry()
         manifest = args.manifest or DEFAULTS
         label = str(args.manifest) if args.manifest else DEFAULTS.relative_to(ROOT).as_posix()
-        benchmarks = list_benchmarks(gpt) if args.builtin else ()
+        benchmarks = [item for source in sources for item in list_benchmarks(source)] if args.builtin else ()
     workloads = {bench.workload: bench for bench in benchmarks} if args.builtin else None
     if args.case == "list":
         items = []

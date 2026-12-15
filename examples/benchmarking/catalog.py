@@ -7,6 +7,7 @@ from tierweave.benchmarking import BenchmarkRegistry, register_benchmarks
 from tierweave.benchmarking.modules import operation_candidates
 from tierweave.modeling import gpt
 from tierweave.modeling.gpt.components.attention.softmax import CAUSAL_SOFTMAX_OPERATION
+from tierweave.training import optimizers
 
 from .workloads.gradient_accumulation import gradient_accumulation_case
 from .workloads.inference_stages import decode_candidates, decode_case, kv_cache_case, prefill_case
@@ -36,9 +37,10 @@ def _parameters(point, fields):
 
 
 def build_registry() -> BenchmarkRegistry:
-    """Combine component comparisons and example workloads without allocating models."""
+    """Combine built-in comparisons and example workloads without allocating models."""
     registry = BenchmarkRegistry()
     register_benchmarks(registry, gpt)
+    register_benchmarks(registry, optimizers)
 
     def named(workload, factory, fields, *, candidate=None, registered=None, baseline=None):
         def build(point, *, seed, device):

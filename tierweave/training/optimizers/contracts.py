@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 
 DEFAULT_MUON_ORTHOGONAL_DTYPE = "float32"
@@ -21,6 +22,44 @@ _KINDS = frozenset({"elementwise", "reduction", "matrix"})
 def _text(value: str, name: str) -> None:
     if not isinstance(value, str) or not value or value.strip() != value:
         raise ValueError(f"{name} must be nonempty text without surrounding whitespace")
+
+
+@dataclass(frozen=True)
+class OptimizerBenchmark:
+    """Local tensor comparison owned by a numerical operation.
+
+    Only trusted Python code supplies the input factory. The experiment
+    document contains the scalar defaults and implementation names.
+    """
+
+    name: str
+    workload: str
+    operation: str
+    defaults: Mapping[str, str | int | bool]
+    candidates: tuple[str, ...]
+    inputs: Callable[..., Mapping[str, Any]]
+    reference: str = "functional"
+
+    def __post_init__(self) -> None:
+        for name in (self.name, self.workload, self.operation, self.reference):
+            _text(name, "Optimizer benchmark identifier")
+        if not callable(self.inputs) or not isinstance(self.defaults, Mapping):
+            raise TypeError("Expected an input factory and a defaults mapping")
+        if not isinstance(self.candidates, tuple) or not self.candidates:
+            raise ValueError("Expected a nonempty tuple of candidate names")
+        for key in self.candidates:
+            _text(key, "Optimizer benchmark candidate")
+        if self.reference in self.candidates or len(set(self.candidates)) != len(self.candidates):
+            raise ValueError("Candidates must be distinct and exclude the reference")
+        for key, value in self.defaults.items():
+            _text(key, "Optimizer benchmark parameter")
+            if type(value) not in (str, int, bool):
+                raise TypeError(f"Expected a string, integer or boolean for {key}")
+        object.__setattr__(self, "defaults", MappingProxyType(dict(self.defaults)))
+
+    def __reduce__(self):
+        return type(self), (self.name, self.workload, self.operation, dict(self.defaults),
+                            self.candidates, self.inputs, self.reference)
 
 
 @dataclass(frozen=True)
@@ -158,4 +197,4 @@ class OptimizerPlan:
                 raise ValueError(f"Optimizer phase {phase.name!r} does not support {device!r} execution")
 
 
-__all__ = ('OptimizerStateSpec', 'OptimizerPhaseSpec', 'OptimizerPlan')
+__all__ = ('OptimizerBenchmark', 'OptimizerStateSpec', 'OptimizerPhaseSpec', 'OptimizerPlan')

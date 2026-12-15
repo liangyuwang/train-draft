@@ -4,12 +4,15 @@ from .adamw import AdamWOptimizer
 from .muon import MuonOptimizer
 from .config import OptimizerConfig
 from .units import OptimizerUnitLayout
+from .contracts import OptimizerBenchmark
 from .registry import get_optimizer, register_optimizer
+from .comparisons import list_tensor_benchmarks
 from .runtime import RuntimeOptimizerConfig, OptimizerRuntimeAdmission, resolve_optimizer_config
 from .distributed import (DistributedOptimizerPlan, DistributedOptimizerTask, OptimizerMicroGroup,
                           OptimizerParameterShard, OptimizerRankTransfer, OptimizerShardRoute, OptimizerTaskShard)
 
 __all__ = ["Optimizer", "AdamWOptimizer", "MuonOptimizer", "OptimizerConfig", "RuntimeOptimizerConfig",
-           "OptimizerRuntimeAdmission", "resolve_optimizer_config", "OptimizerUnitLayout", "get_optimizer", "register_optimizer",
+           "OptimizerRuntimeAdmission", "resolve_optimizer_config", "OptimizerUnitLayout",
+           "get_optimizer", "register_optimizer", "OptimizerBenchmark", "list_tensor_benchmarks",
            "DistributedOptimizerPlan", "DistributedOptimizerTask", "OptimizerMicroGroup",
            "OptimizerParameterShard", "OptimizerRankTransfer", "OptimizerShardRoute", "OptimizerTaskShard"]

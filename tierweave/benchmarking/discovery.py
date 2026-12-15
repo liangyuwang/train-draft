@@ -1,4 +1,4 @@
-"""Bind declared module comparisons to the runner without importing a model or backend."""
+"""Bind owner-declared comparisons to the runner without importing a model or backend."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,6 +8,7 @@ from .modules import ModuleSource, activation_shape, local_module_case
 from .registry import BenchmarkPoint, BenchmarkRegistry
 from .runner import BenchmarkCase
 from .schema import Scalar, _identifier
+from .tensors import tensor_case
 
 
 class _Declaration(Protocol):
@@ -16,24 +17,29 @@ class _Declaration(Protocol):
     name: str
     workload: str
     reference: str
+    defaults: Mapping[str, Scalar]
+    inputs: Callable[..., Mapping[str, Any]]
+
+
+class _ModuleDeclaration(_Declaration, Protocol):
     reference_kind: str
     local_candidates: tuple[str, ...]
     modes: tuple[str, ...]
     reference_modes: tuple[str, ...]
     shape_fields: tuple[str, ...]
-    defaults: Mapping[str, Scalar]
-    inputs: Callable[..., Mapping[str, Any]]
 
 
-@dataclass(frozen=True)
-class ModuleBenchmark:
-    """One comparison and its local and registered modules, including any registered reference."""
-
-    source: ModuleSource
-    kind: str
+class _TensorDeclaration(_Declaration, Protocol):
     operation: str
-    declaration: _Declaration
     candidates: tuple[str, ...]
+
+
+class _TensorSource(Protocol):
+    def list_tensor_benchmarks(self) -> tuple[_TensorDeclaration, ...]: ...
+
+
+class _Comparison:
+    declaration: _Declaration
 
     @property
     def workload(self) -> str:
@@ -47,6 +53,40 @@ class ModuleBenchmark:
         """Return a fresh manifest entry containing only scalar settings and identifiers."""
         return {"name": self.declaration.name, "workload": self.workload, "baseline": self.reference,
                 "parameters": dict(self.declaration.defaults), "candidates": "registered"}
+
+    def _build(self, point: BenchmarkPoint, *, seed: int, device: str) -> BenchmarkCase:
+        parameters = dict(point.definition.parameters)
+        performance_baseline = parameters.pop("performance_baseline", None)
+        reference_dtype = parameters.pop("reference_dtype", None)
+        if performance_baseline is not None and performance_baseline not in (
+                self.reference, *point.definition.candidates):
+            raise ValueError("performance_baseline must be one of the selected implementations")
+        defaults = self.declaration.defaults
+        if parameters.keys() != defaults.keys() or any(
+                type(value) is not type(defaults[key]) for key, value in parameters.items()):
+            raise ValueError(f"Expected parameters matching {dict(defaults)}")
+        return self._from_parameters(parameters, seed=seed, device=device,
+                                     performance_baseline=performance_baseline, reference_dtype=reference_dtype)
+
+    def _validate(self, point: BenchmarkPoint) -> None:
+        if point.definition.variable is not None or point.definition.baseline != self.reference:
+            raise ValueError(f"{self.workload} requires baseline {self.reference!r}")
+        self._build(point, seed=0, device="cpu")
+
+
+@dataclass(frozen=True)
+class ModuleBenchmark(_Comparison):
+    """One comparison and its local and registered modules, including any registered reference."""
+
+    source: ModuleSource
+    kind: str
+    operation: str
+    declaration: _ModuleDeclaration
+    candidates: tuple[str, ...]
+
+    def _from_parameters(self, parameters, **settings):
+        shape = tuple(parameters.pop(key) for key in self.declaration.shape_fields)
+        return self.case(shape=shape, **parameters, **settings)
 
     def case(self, *, shape: tuple[int, int, int] | None = None, dtype: str | None = None,
              mode: str | None = None, seed: int = 2026, device: str = "cpu",
@@ -129,36 +169,66 @@ class ModuleBenchmark:
                                  shape=shape, dtype=dtype, reference_dtype=reference_dtype, mode=mode,
                                  logical_operands=logical_operands, timing_scope=scope, **settings, **operands)
 
-    def _build(self, point: BenchmarkPoint, *, seed: int, device: str) -> BenchmarkCase:
-        parameters = dict(point.definition.parameters)
-        performance_baseline = parameters.pop("performance_baseline", None)
-        reference_dtype = parameters.pop("reference_dtype", None)
-        if performance_baseline is not None and performance_baseline not in (
-                self.reference, *point.definition.candidates):
-            raise ValueError("performance_baseline must be one of the selected implementations")
-        defaults = self.declaration.defaults
-        if parameters.keys() != defaults.keys() or any(
-                type(value) is not type(defaults[key]) for key, value in parameters.items()):
-            raise ValueError(f"Expected parameters matching {dict(defaults)}")
-        shape = tuple(parameters.pop(key) for key in self.declaration.shape_fields)
-        return self.case(shape=shape, **parameters, seed=seed, device=device,
-                         performance_baseline=performance_baseline, reference_dtype=reference_dtype)
 
-    def _validate(self, point: BenchmarkPoint) -> None:
-        if point.definition.variable is not None or point.definition.baseline != self.reference:
-            raise ValueError(f"{self.workload} requires baseline {self.reference!r}")
-        self._build(point, seed=0, device="cpu")
+@dataclass(frozen=True)
+class TensorBenchmark(_Comparison):
+    """A named tensor calculation with independently checked logical results."""
+
+    declaration: _TensorDeclaration
+
+    @property
+    def operation(self) -> str:
+        return self.declaration.operation
+
+    @property
+    def candidates(self) -> tuple[str, ...]:
+        return self.declaration.candidates
+
+    def _from_parameters(self, parameters, **settings):
+        return self.case(**parameters, **settings)
+
+    def case(self, *, seed: int = 2026, device: str = "cpu", reference_dtype: str | None = None,
+             performance_baseline: str | None = None, **options) -> BenchmarkCase:
+        """Configure a local comparison without loading a tensor backend."""
+        return self._configure(options, seed, device, reference_dtype, performance_baseline)
+
+    def _configure(self, options, seed, device, reference_dtype, performance_baseline, logical_operands=None):
+        if performance_baseline is not None and performance_baseline not in (self.reference, *self.candidates):
+            raise ValueError(f"Unknown performance baseline {performance_baseline!r}")
+        parameters = {**self.declaration.defaults, **options}
+        setup = dict(self.declaration.inputs(**parameters))
+        setup["conditions"] = {**parameters, **setup["conditions"]}
+        precision = "float64" if reference_dtype is None else reference_dtype
+        return tensor_case(operation=self.operation, baseline=self.reference, candidates=self.candidates,
+                           seed=seed, device=device, reference_dtype=precision,
+                           performance_baseline=performance_baseline, logical_operands=logical_operands, **setup)
+
+    def reference_outputs(self, values: Mapping[str, Any], *, reference_dtype: str = "float64", **options):
+        """Check complete caller-owned tensors on CPU, returning detached named results."""
+        if not isinstance(values, Mapping):
+            raise TypeError("Expected a mapping of logical operands")
+        case = self._configure(options, 0, "cpu", reference_dtype, None, values)
+        with case.prepare_reference() as prepared:
+            prepared.before_each()
+            sample = prepared.run()
+            prepared.validate_sample(sample)
+            snapshot = prepared.snapshot(sample)
+            for check in case.compare_reference(snapshot, snapshot):
+                if not check.passed:
+                    raise ValueError(f"Logical reference failed independent check {check.name!r}")
+        return snapshot
 
 
-def list_benchmarks(source: ModuleSource) -> tuple[ModuleBenchmark, ...]:
-    """Discover comparisons from an explicit registry. No input or module factories run here."""
+Source = ModuleSource | _TensorSource
+Comparison = ModuleBenchmark | TensorBenchmark
+
+
+def _module_benchmarks(source: ModuleSource):
     families = {}
     for info in source.list_components():
         if info.benchmark is not None:
             families.setdefault((info.kind, info.operation), {})[info.name] = info
 
-    benchmarks = {}
-    names = set()
     for (kind, operation), members in families.items():
         declaration = next(iter(members.values())).benchmark
         reference = _identifier(declaration.reference)
@@ -172,30 +242,49 @@ def list_benchmarks(source: ModuleSource) -> tuple[ModuleBenchmark, ...]:
                 continue
         elif declaration.reference_kind != "functional" or reference in members:
             raise ValueError(f"Invalid functional reference {reference!r} for {declaration.workload}")
-        workload = _identifier(declaration.workload)
+        workload = declaration.workload
+        if not {"dtype", *declaration.shape_fields}.issubset(declaration.defaults):
+            raise ValueError(f"{workload} requires shape and dtype defaults")
+        yield ModuleBenchmark(source, kind, operation, declaration, candidates)
+
+
+def list_benchmarks(source: Source) -> tuple[Comparison, ...]:
+    """Discover comparisons from one explicit source without constructing inputs."""
+    if hasattr(source, "list_tensor_benchmarks"):
+        items = (TensorBenchmark(record) for record in source.list_tensor_benchmarks())
+    else:
+        items = _module_benchmarks(source)
+    benchmarks = {}
+    names = set()
+    for item in items:
+        workload = _identifier(item.workload)
+        declaration = item.declaration
         if workload in benchmarks:
             raise ValueError(f"Duplicate module workload {workload!r}")
         if _identifier(declaration.name) in names:
             raise ValueError(f"Duplicate module experiment {declaration.name!r}")
         names.add(declaration.name)
-        if not {"dtype", *declaration.shape_fields}.issubset(declaration.defaults):
-            raise ValueError(f"{workload} requires shape and dtype defaults")
+        if isinstance(item, TensorBenchmark):
+            _identifier(item.operation)
+            labels = tuple(_identifier(name) for name in (item.reference, *item.candidates))
+            if len(labels) < 2 or len(set(labels)) != len(labels):
+                raise ValueError(f"Invalid implementations for {workload}")
         if {"shape", "device", "seed", "rtol", "atol", "reference", "reference_dtype",
                 "performance_baseline", "logical_operands"}.intersection(declaration.defaults):
             raise ValueError(f"{workload} declares a reserved comparison setting")
-        benchmarks[workload] = ModuleBenchmark(source, kind, operation, declaration, candidates)
+        benchmarks[workload] = item
     return tuple(benchmarks.values())
 
 
-def get_benchmark(source: ModuleSource, workload: str) -> ModuleBenchmark:
+def get_benchmark(source: Source, workload: str) -> Comparison:
     """Look up a declared comparison in the current registry."""
     for benchmark in list_benchmarks(source):
         if benchmark.workload == workload:
             return benchmark
-    raise ValueError(f"Unknown module benchmark {workload!r}")
+    raise ValueError(f"Unknown benchmark {workload!r}")
 
 
-def register_benchmarks(registry: BenchmarkRegistry, source: ModuleSource) -> tuple[ModuleBenchmark, ...]:
+def register_benchmarks(registry: BenchmarkRegistry, source: Source) -> tuple[Comparison, ...]:
     """Bind the current comparisons to a caller-owned registry and return the same snapshot."""
     benchmarks = list_benchmarks(source)
     for benchmark in benchmarks:

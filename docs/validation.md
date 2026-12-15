@@ -1,5 +1,62 @@
 # Validation boundaries
 
+## Built-in optimizer comparisons
+
+On 2026-12-15 the [four optimizer declarations](../tierweave/training/optimizers/README.md#built-in-comparisons)
+ran on macOS arm64 with Python 3.11.10, PyTorch 2.5.1 and one CPU thread.
+All 13 built-in defaults and all 23 mixed-suite points passed with seed
+2026, one warmup and two verified samples. Without site packages, the CLI
+listed all 13 built-ins and reported their references as unavailable at run
+time. CPU/Gloo discovery passed 2,868 of 2,919 tests with the same 51 skips
+as before this change. The focused suite passed 245 of 247 tests with
+two skips. Without site packages, 145 passed and 102 skipped.
+
+- A separate CPU sweep covered 96 configurations across four operations,
+  FP32 and BF16 gradient storage, seeds 0, 2026 and 2^63−1 and four
+  shapes per operation. All 96 FP64 references and 264 eligible timed
+  results passed. Compilation was off for the sweep. Coverage included
+  AdamW scalars and vectors, tall and wide Muon matrices, and all four
+  local statistics modes. The CLI also passed all four modes with both
+  automatic and clear flags. With BF16 orthogonalization, the default Muon
+  eager and split paths passed for both gradient dtypes. FP32-only
+  implementations were excluded.
+- The [direction tests](../tests/test_optimizer_direction_benchmark.py)
+  cover state mutation, mixed return dtypes, batch tails, byte limits,
+  compiler opt-in and an incorrect high-precision reference. Independent
+  [math tests](../tests/test_optimizer_reference_math.py) use a scalar
+  AdamW example and a singular-value check of the Muon polynomial.
+  [Private AdamW updates](../tests/test_adamw_apply_benchmark.py) exercised
+  the native fused CPU kernel and the unfused path.
+- CPU Inductor compiled AdamW, Muon and batched Muon directions for two
+  4 × 8 matrices. Each passed one warmup and two verified measurements.
+  The interpreter lacked `Python.h`, so this probe used existing Python
+  3.11.10 SDK headers through a process-local include path. No GPU ran.
+
+An additional [squared-norm check](../tests/test_optimizer_statistics_benchmark.py)
+used one 1024 × 1024 gradient at seed 0. The FP64 sum of squares agreed
+with `math.fsum` of the same squared values within one FP64 rounding unit.
+The table gives signed relative errors against that high-precision result.
+The [clipping coefficient](../tierweave/training/optimizers/norms.py)
+uses a bound of 1 and the same epsilon for both calculations.
+
+| Gradient storage | FP32 L2 norm | FP32 squared norm | Clipping coefficient |
+| --- | ---: | ---: | ---: |
+| FP32 | −9.90e-6 | −1.98e-5 | +9.88e-6 |
+| BF16 | +3.12e-5 | +6.23e-5 | −3.12e-5 |
+
+The error arose mainly during the FP32 norm reduction. Rounding the
+final scalar square contributed less than 3e-8 in relative terms.
+Summing elementwise squares in FP32 gave relative errors below 5e-8
+but requires a gradient-sized temporary. Both eager results retain
+`mismatch` at `rtol=1e-5` and receive no speedup. Both flags matched exactly.
+
+Direct FP32 `torch.linalg.vector_norm` followed by squaring reproduced
+the eager result exactly in 80 CPU comparisons across both storage
+dtypes, one and four threads, seeds 0, 1, 2, 42 and 2026, and lengths
+2^16, 2^18, 2^20 and 2^22. No result at 2^16 exceeded the threshold.
+All results at 2^20 and 2^22 exceeded it, with a maximum absolute
+relative error of 1.65e-4. Other reduction orders and devices may differ.
+
 ## Logical references and mixed precision
 
 On 2026-12-15 the nine [built-in module comparisons](benchmarking.md#numerical-references-and-performance-baselines)

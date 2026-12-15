@@ -11,7 +11,7 @@ from collections import OrderedDict
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from .contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
+from .contracts import OptimizerBenchmark, OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
 from .config import OptimizerConfig
 
 
@@ -54,6 +54,8 @@ def disjoint_candidates(intervals) -> bool:
 class Optimizer(ABC):
     kind: str
     recipe: str
+    # Discovery reads only declarations owned by the concrete class.
+    benchmarks: tuple[OptimizerBenchmark, ...] = ()
     plan_generation: int = 0
     # Explicit promise: leading dimensions batch independent matrices; every
     # phase, state field and normalization preserves those unit boundaries.

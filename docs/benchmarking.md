@@ -119,7 +119,7 @@ return a failing exit status when the requested device or runtime is unavailable
 | Block execution through [`FunctionalBlock`](../tierweave/training/adapters/functional.py) | `activation_policy`, compile options and [native recipes](native_graphs.md). | [Step tests](../tests/test_training_step_configuration.py) check backward readers, staging and updates. [Compile](../tests/test_block_compile.py) and [graph](../tests/test_training_cuda_graph.py) tests cover separate execution paths. | [Completed GPT step](#compare-completed-training-steps) varies retain/recompute. | Staging lease peaks. | Retained activations and allocator peaks, isolated replay costs and GPU measurements. |
 | Model through [`build_gpt`, `GPTBuilder`](../tierweave/modeling/gpt/README.md) | Components, depth/width, head and execution boundaries. Architecture changes are not interchangeable implementations. | [Composition Test](../tests/test_gpt_composition.py), [GPT Test](../tests/test_gpt.py). The [step Case](../tierweave/training/engine/README.md#compare-completed-training-steps) checks next-token loss and gradients against an unsplit GPT. | Two-layer GPT [CPU Record](validation.md#local-gpt-scheduling-windows). Dense workloads also exist in training/decode Scripts. | Step Case records tensor and arena bytes and staging lease peaks. Total model peak remains unmeasured. | Extend matched-state comparisons to additional model compositions. |
 | [nanoGPT training](#compare-attention-in-nanogpt) | Eager versus SDPA in the same two-layer model and synthetic batch. | Checks FP32 logits, mean next-token loss and all distinct parameter gradients. | [Case](../examples/benchmarking/workloads/nanogpt.py) covers a forward and backward pass. | No allocator peak measurement. | No optimizer update, distributed execution or convergence claim. |
-| Optimizer math and matrix batching through [`OptimizerConfig`](optimizers.md), `optimizer_matrix_batch_bytes` | Fixed AdamW settings and starting moments. Muon batching can change rounding. | [AdamW](../tests/test_optimizer_benchmark.py), [batch](../tests/test_optimizer_matrix_batch.py) and [head-unit](../tests/test_headwise_optimizer_training.py) tests. | [CPU AdamW case](#compare-a-cpu-adamw-update) isolates one group. [Step script](../scripts/benchmark_training_optimizer.py) measures completed steps. | Group size, script workspace budget and graph counts. | Muon state and direction checks, device updates and allocator peaks. |
+| Optimizer math and matrix batching through [`OptimizerConfig`](optimizers.md), `optimizer_matrix_batch_bytes` | Complete units, gradient storage, initial state and update count. Muon batching can change rounding. | [Direction and state checks](../tests/test_optimizer_direction_benchmark.py), [CPU writes](../tests/test_adamw_apply_benchmark.py) and [gradient statistics](../tests/test_optimizer_statistics_benchmark.py). | [Local calculations](#compare-local-optimizer-calculations), [CPU AdamW group](#compare-a-cpu-adamw-update) and [completed steps](../scripts/benchmark_training_optimizer.py). | Group shape and declared batch budget. | Device update evidence and allocator peaks. |
 | Distributed optimizer through [`OptimizerUnitLayout`, task plans](optimizers.md#tp-task-execution) | TP microgroup bytes, matrix batch bytes, ownership. Per-head versus whole-matrix Muon changes the algorithm. | [Task Test](../tests/test_optimizer_task_graph.py), [distributed Test](../tests/test_optimizer_runtime_distributed.py). Align complete logical units. | [TP Script](../scripts/benchmark_tp_optimizer.py). Maximum completed step time across ranks. Optional final tensors. | Planned group/host-slot bytes. Actual network traffic and device peak unmeasured. | Real multi-GPU scaling. Compare group/batch changes at fixed mathematical units. |
 | Optimizer compilation/artifacts through [`optimizer_compile_options`](optimizers.md#optional-optimizer-computation-compilation) | Compiler choices, dynamic scalars and replica artifact agreement. No change to acceptance/publication ownership. | [Math Test](../tests/test_optimizer_compiled_math.py), [artifact Test](../tests/test_optimizer_artifact_preparation.py). | Optimizer Scripts record warmed compiler graph counts. Setup/artifact costs are separate. | Candidate workspace declarations. Native compiler pools unmeasured. | Native artifact distribution cost and repeated-state numerical/peak-memory comparisons. |
 | Training precision through [`apply_block_config`, `PrecisionPolicy`](precision.md) | [Declared effects](public_interfaces.md#per-block-precision-controls) for weight, gradient and Muon dtypes. | [Policy Test](../tests/test_block_precision_config.py), [precision Test](../tests/test_optimizer_precision.py) and [gradient Test](../tests/test_gradient_accumulation_benchmark.py). Independent checks of each storage recipe and FP32 drift. | [Gradient Case](../examples/benchmarking/workloads/gradient_accumulation.py) isolates accumulation. The step below includes an AdamW update. | Observed persistent gradient payload. Allocator peak unmeasured. | Weight and Muon precision in full updates, distributed reductions and convergence. |
@@ -176,7 +176,8 @@ Mathematical equivalence, tolerance-based tensor agreement, bitwise identity and
 ## Workload guides
 
 The [runner](../tierweave/benchmarking/README.md#compare-registered-modules)
-discovers nine comparisons from [GPT component registrations](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison).
+discovers nine [GPT component comparisons](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
+and four [optimizer comparisons](#compare-local-optimizer-calculations).
 Use `python scripts/benchmark.py list --builtin` to show each reference and
 its candidates. Run their declared defaults with
 `python scripts/benchmark.py run --builtin --format text`. Both commands
@@ -203,6 +204,34 @@ The measurement covers a forward pass, mean next-token cross entropy and
 backward. Compare logits, loss and every unique parameter gradient. The
 token embedding and output head share one gradient. For optimizer state,
 weight publication or scheduling controls, use the completed-step case below.
+
+### Compare local optimizer calculations
+
+Use `--builtin` with `adamw_direction`, `muon_direction`, `adamw_apply` or
+`gradient_statistics`. For example, compare Muon implementations from
+the same BF16 gradient storage and FP32 momentum, using eager execution as
+the timing baseline. The second command opts into native compilation.
+
+```sh
+python scripts/benchmark.py run --builtin --name muon_direction \
+  --override '{"parameters":{"dtype":"bfloat16","performance_baseline":"eager"}}' --format text
+python scripts/benchmark.py run --builtin --name adamw_direction \
+  --override '{"parameters":{"compile_backend":"inductor","performance_baseline":"eager"}}' --format text
+```
+
+The accuracy reference promotes the exact gradient and starting state to
+FP64 by default. Its independent equation is checked before timing. Each
+direction comparison includes gradient scaling, the complete phase sequence
+and all candidate states. Muon preserves the last two dimensions of each
+matrix, including when grouping several updates. A split calculation times
+both halves on the same device. There is no transfer or global acceptance.
+For `adamw_apply`, both the master and moments are written to private
+buffers and reset outside timing. Use the [store-level case](#compare-a-cpu-adamw-update)
+to include version and step writes.
+
+See the [settings and backend requirements](../tierweave/training/optimizers/README.md#built-in-comparisons),
+[named tensor API](../tierweave/benchmarking/README.md#compare-named-tensor-results)
+and [CPU validation](validation.md#built-in-optimizer-comparisons).
 
 ### Compare a CPU AdamW update
 

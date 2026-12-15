@@ -3,14 +3,15 @@
 Use `run_benchmark` for a single `BenchmarkCase` or `run_manifest` for
 a collection of comparisons. Both work with the installed package and the
 Python standard library. Callers can supply their own workloads or pass a
-component registry to [discover built-in comparisons](#compare-registered-modules).
-The runner imports no model code.
+component or tensor registry to discover built-in comparisons.
+The runner imports no model or training code.
 
 | Task | Public entry points | Source |
 | --- | --- | --- |
 | Read an experiment document | `parse_manifest`, `BenchmarkDefinition` | [schema.py](schema.py) |
 | Bind workload IDs and expand sweeps | `BenchmarkRegistry`, `BenchmarkPoint` | [registry.py](registry.py) |
-| Discover module comparisons | `list_benchmarks`, `get_benchmark`, `register_benchmarks`, `ModuleBenchmark` | [discovery.py](discovery.py) |
+| Discover comparisons | `list_benchmarks`, `get_benchmark`, `register_benchmarks`, `ModuleBenchmark`, `TensorBenchmark` | [discovery.py](discovery.py) |
+| Compare named tensor results from the same operands | `tensor_case` | [tensors.py](tensors.py) |
 | Prepare local modules with common weights, inputs and gradients | `ModuleSource`, `local_module_case`, `local_contract` | [modules.py](modules.py) |
 | Select a module's local coordinates from complete logical tensors | `project_parameters`, `project_reference` | [projection.py](projection.py) |
 | Run a file or an in-memory manifest across seeds | `run_manifest`, `BenchmarkSuiteReport` | [suite.py](suite.py) |
@@ -160,6 +161,45 @@ sequence indices for the local token order. The module declares parameter
 coordinates. The caller completes communication and replica reductions
 before comparison. See the [attention example](../modeling/gpt/components/attention/README.md#check-a-parallel-implementation-against-eager).
 
+## Compare named tensor results
+
+Use the same discovery functions with a source exposing
+`list_tensor_benchmarks()`. For instance, the [optimizer declarations](../training/optimizers/README.md#built-in-comparisons)
+cover gradients, directions, state updates and local summaries.
+
+```python
+from tierweave.benchmarking import get_benchmark, run_benchmark
+from tierweave.training import optimizers
+
+muon = get_benchmark(optimizers, "optimizer.muon.direction")
+case = muon.case(matrices=3, rows=16, columns=32, dtype="bfloat16", performance_baseline="eager")
+report = run_benchmark(case, ["functional", "eager", "split", "matrix_batch"], verify_timed=True)
+print([(r.candidate, r.status) for r in report.results])
+```
+
+`TensorBenchmark` always checks an untimed CPU reference. Its
+`reference_dtype` defaults to `"float64"` and also accepts `"float32"`.
+A timed copy participates at the declared measurement precision if eligible.
+Pass a mapping of complete tensors to `reference_outputs(values, **settings)`
+to check a caller's data. Match the declared names, shapes and storage
+dtypes. Results are detached CPU copies.
+
+An operation's input factory validates scalar settings without loading
+PyTorch. It returns the following setup for [tensor_case](tensors.py).
+
+| Field | Contract |
+| --- | --- |
+| `input_shapes`, `operands` | A mapping or lazy factory of names to shape and dtype pairs, and a function of Torch and a private CPU generator returning named inputs. |
+| `reference`, `formula` | Independent functions of an input mapping and arithmetic dtype. Each returns the same named results. |
+| `prepare` | Given a candidate name and private inputs, return a zero-argument calculation, a pair of calculation and reset functions, or a reason for exclusion. |
+| `outputs`, optional `observe` | Map each result to its shape. An optional function of the raw candidate result and device can materialize the mapping after timing. |
+| `conditions`, `timing_scope`, `rtol`, `atol` | Record resolved settings and completion boundary. Tolerances are scalar or per result. The independent reference check caps them at the reference precision. |
+
+The runner isolates candidate inputs, resets private buffers before each
+sample and checks for mutation, dtype, placement and nonfinite outputs.
+An operation may explicitly accept nonfinite inputs to evaluate a finite
+flag. Its outputs still must be finite.
+
 ## Binding and configuration
 
 - Each registry belongs to its caller. A document can select only an explicitly
@@ -182,7 +222,7 @@ before comparison. See the [attention example](../modeling/gpt/components/attent
 - With a named experiment, `overrides` accepts a mapping or JSON string.
   Preserve existing fields and parameter types. A workload can opt into
   additional override keys with `register(..., optional_parameters=...)`.
-  Named component comparisons declare two optional strings,
+  Built-in component and tensor comparisons declare two optional strings,
   `reference_dtype` and `performance_baseline`.
   Invalid axes, unknown fields,
   duplicate JSON keys and changes to the workload ID are rejected.

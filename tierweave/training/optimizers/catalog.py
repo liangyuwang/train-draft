@@ -11,6 +11,10 @@ from typing import Any
 _algorithms: dict[str, Any] = {}
 
 
+def registered_algorithms() -> tuple[Any, ...]:
+    return tuple(_algorithms.values())
+
+
 def find_algorithm(kind: str) -> Any:
     try:
         return _algorithms[kind]

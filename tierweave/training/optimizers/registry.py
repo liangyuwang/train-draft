@@ -10,6 +10,16 @@ from .base import Optimizer
 from .config import OptimizerConfig
 from .muon import MuonOptimizer
 from .catalog import add_algorithm, find_algorithm
+from .contracts import OptimizerBenchmark
+
+
+def _declarations(optimizer: Optimizer) -> tuple[OptimizerBenchmark, ...]:
+    # A subclass may change the state schema or algorithm. It must opt in
+    # explicitly rather than publishing its parent's reference and recipe.
+    entries = vars(type(optimizer)).get("benchmarks", ())
+    if not isinstance(entries, tuple) or not all(isinstance(item, OptimizerBenchmark) for item in entries):
+        raise TypeError("Optimizer benchmarks must be a tuple of OptimizerBenchmark declarations")
+    return entries
 
 
 def register_optimizer(optimizer: Optimizer) -> None:
@@ -19,6 +29,7 @@ def register_optimizer(optimizer: Optimizer) -> None:
         raise ValueError("Optimizer kind must be nonempty text without surrounding whitespace")
     if not isinstance(optimizer.recipe, str) or re.search(r"[.@/:-]v?[0-9][A-Za-z0-9_.+-]*$", optimizer.recipe) is None:
         raise ValueError("Optimizer recipe must be a versioned identifier")
+    _declarations(optimizer)
     add_algorithm(optimizer.kind, optimizer)
 
 

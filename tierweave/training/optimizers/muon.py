@@ -5,9 +5,35 @@ from dataclasses import replace
 import math
 from typing import Any, Mapping, Sequence
 
-from .contracts import OptimizerPhaseSpec, OptimizerStateSpec
+from .contracts import OptimizerBenchmark, OptimizerPhaseSpec, OptimizerStateSpec
 from .base import Optimizer
 from .config import OptimizerConfig
+
+
+def _benchmark_reference(
+    gradient: Any, state: Mapping[str, Any], config: OptimizerConfig, step: int,
+) -> tuple[Any, dict[str, Any]]:
+    """Evaluate each complete matrix in the supplied precision, including all Newton–Schulz iterations."""
+    increment = (1 - config.momentum) * gradient
+    momentum = increment + config.momentum * state["momentum"]
+    matrix = increment + config.momentum * momentum if config.nesterov else momentum
+    rows, columns = matrix.shape[-2:]
+    # Normalize each matrix separately, keeping the largest entry bounded even for extreme gradients.
+    peak = matrix.abs().amax(dim=(-2, -1), keepdim=True)
+    scaled = matrix / peak.masked_fill(peak == 0, 1)
+    norm = scaled.square().sum(dim=(-2, -1), keepdim=True).sqrt()
+    matrix = scaled / norm.clamp_min(config.eps)
+
+    # Apply the odd polynomial directly to the matrix using the smaller Gram matrix.
+    if rows > columns:
+        matrix = matrix.transpose(-1, -2)
+    for _ in range(config.ns_steps):
+        gram = matrix @ matrix.transpose(-1, -2)
+        cubic = gram @ matrix
+        matrix = 3.4445 * matrix - 4.775 * cubic + 2.0315 * (gram @ cubic)
+    if rows > columns:
+        matrix = matrix.transpose(-1, -2)
+    return matrix * math.sqrt(max(1.0, rows / columns)), {"momentum": momentum}
 
 
 def muon_orthogonalize(matrix: Any, ns_steps: int) -> Any:
@@ -22,7 +48,62 @@ def muon_orthogonalize(matrix: Any, ns_steps: int) -> Any:
     return matrix.transpose(-2, -1) if transpose else matrix
 
 
+def _initial_momentum(prior, config, step):
+    return {"momentum": prior * (1 - config.momentum ** (step - 1))}
+
+
+def _direction_formula(gradient, state, config, step):
+    """Check the direct odd polynomial independently using a factored Gram polynomial."""
+    # Round the two weighted terms separately. At exact cancellation, a lerp
+    # residual would be amplified to unit scale by peak normalization.
+    weighted = gradient.mul(1 - config.momentum)
+    momentum = state["momentum"].mul(config.momentum).add(weighted)
+    value = momentum.mul(config.momentum).add(weighted) if config.nesterov else momentum
+    rows, columns = value.shape[-2:]
+    if rows > columns:
+        value = value.transpose(-1, -2)
+    peak = value.abs().amax(dim=(-2, -1), keepdim=True)
+    scaled = value / peak.where(peak > 0, 1.0)
+    value = scaled / scaled.norm(dim=(-2, -1), keepdim=True).clamp_min(config.eps)
+    for _ in range(config.ns_steps):
+        gram = value @ value.transpose(-1, -2)
+        value = 3.4445 * value + (2.0315 * (gram @ gram) - 4.775 * gram) @ value
+    if rows > columns:
+        value = value.transpose(-1, -2)
+    return value * math.sqrt(max(1.0, rows / columns)), {"momentum": momentum}
+
+
+def _direction_inputs(execution, *, matrices, rows, columns, dtype, step, compile_backend, matrix_batch_bytes,
+                      ns_steps, nesterov, orthogonal_dtype, unit_shape=None, coefficient=1.0, momentum=0.95, eps=1e-8):
+    if any(type(v) not in (int, float) for v in (momentum, eps)):
+        raise ValueError("Expected numeric Muon controls")
+    config = OptimizerConfig(kind=execution.algorithm.kind, ns_steps=ns_steps, momentum=momentum, nesterov=nesterov,
+                             orthogonal_dtype=orthogonal_dtype, eps=eps)
+    low = orthogonal_dtype == "bfloat16"
+    setup = execution.direction(
+        config=config, calculate=_benchmark_reference, equation=_direction_formula, initial=_initial_momentum,
+        matrices=matrices, rows=rows, columns=columns, dtype=dtype, step=step, compile_backend=compile_backend,
+        matrix_batch_bytes=matrix_batch_bytes, unit_shape=unit_shape, coefficient=coefficient,
+        rtol={"direction": 0.03 if low else 3e-4, "momentum": 1e-6},
+        atol={"direction": 0.03 if low else 3e-5, "momentum": 2e-8},
+        reference_exclusion="The functional formula requires FP32 orthogonalization" if low else None,
+    )
+    setup["conditions"].update(momentum=momentum, eps=eps)
+    setup["requires_bfloat16"] = low
+    return setup
+
+
 class MuonOptimizer(Optimizer):
+    benchmarks = (
+        OptimizerBenchmark(
+            name="muon_direction", workload="optimizer.muon.direction", operation="muon_direction.v1",
+            defaults={"matrices": 4, "rows": 32, "columns": 64, "dtype": "float32", "step": 2,
+                      "nesterov": True, "ns_steps": 5, "orthogonal_dtype": "float32",
+                      "matrix_batch_bytes": 8388608, "compile_backend": "off"},
+            candidates=("eager", "split", "matrix_batch", "compiled", "compiled_matrix_batch"),
+            inputs=_direction_inputs,
+        ),
+    )
     runtime_fields = frozenset({"lr", "weight_decay", "momentum", "nesterov", "ns_steps", "eps"})
     kind = "muon"
     recipe = "tierweave.muon.v1"

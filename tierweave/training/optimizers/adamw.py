@@ -1,11 +1,23 @@
 """AdamW's elementwise moments and bias-corrected update direction."""
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
-from .contracts import OptimizerPhaseSpec, OptimizerStateSpec
+from .contracts import OptimizerBenchmark, OptimizerPhaseSpec, OptimizerStateSpec
 from .base import Optimizer
 from .config import OptimizerConfig
+
+
+def _benchmark_reference(
+    gradient: Any, state: Mapping[str, Any], config: OptimizerConfig, step: int,
+) -> tuple[Any, dict[str, Any]]:
+    """Evaluate AdamW in the supplied precision before weight decay and the master write."""
+    first = state["first_moment"].mul(config.beta1).add(gradient, alpha=1 - config.beta1)
+    second = state["second_moment"].mul(config.beta2).addcmul(gradient, gradient, value=1 - config.beta2)
+    mean = first / (1 - config.beta1 ** step)
+    rms = second.sqrt() / math.sqrt(1 - config.beta2 ** step)
+    return mean / (rms + config.eps), {"first_moment": first, "second_moment": second}
 
 
 def adamw_moments(
@@ -57,8 +69,8 @@ def has_fused_cpu_adamw() -> bool:
 
 
 def apply_cpu_adamw_(requests: list[tuple], coefficient: float, *,
-                     algorithm: Optimizer, builtin: bool, prepare: bool) -> None:
-    """Apply accepted AdamW updates with each parameter's logical shape and FP32 math."""
+                     algorithm: Optimizer, builtin: bool, prepare: bool, require_fused: bool = False) -> None:
+    """Apply FP32 updates, optionally rejecting fallback before any write."""
     import torch
 
     # The CPU kernel walks contiguous pointers and reads its one-based step as
@@ -92,6 +104,8 @@ def apply_cpu_adamw_(requests: list[tuple], coefficient: float, *,
                     break
                 storage_ends[storage] = offset + value.numel() * value.element_size()
 
+    if require_fused and not fused:
+        raise RuntimeError("Fused CPU AdamW is no longer eligible")
     if fused:
         groups = {}
         counters = {step: torch.tensor(step, dtype=torch.float32, device="cpu")
@@ -121,7 +135,133 @@ def apply_cpu_adamw_(requests: list[tuple], coefficient: float, *,
             state[name].copy_(value)
 
 
+def _initial_moments(prior, config, step):
+    # A constant prior gradient gives consistent moments without replaying all previous updates.
+    return {"first_moment": prior * (1 - config.beta1 ** (step - 1)),
+            "second_moment": prior.square() * (1 - config.beta2 ** (step - 1))}
+
+
+def _direction_formula(gradient, state, config, step):
+    first = config.beta1 * state["first_moment"] + (1 - config.beta1) * gradient
+    second = config.beta2 * state["second_moment"] + (1 - config.beta2) * gradient.square()
+    corrected = first / (1 - config.beta1 ** step)
+    scale = (second / (1 - config.beta2 ** step)).sqrt() + config.eps
+    return corrected / scale, {"first_moment": first, "second_moment": second}
+
+
+def _direction_inputs(execution, *, matrices, rows, columns, dtype, step, compile_backend, unit_shape=None,
+                      coefficient=1.0, beta1=0.9, beta2=0.999, eps=1e-8):
+    if any(type(v) not in (int, float) for v in (beta1, beta2, eps)):
+        raise ValueError("Expected numeric AdamW controls")
+    config = OptimizerConfig(kind=execution.algorithm.kind, beta1=beta1, beta2=beta2, eps=eps)
+    setup = execution.direction(
+        config=config, calculate=_benchmark_reference, equation=_direction_formula, initial=_initial_moments,
+        matrices=matrices, rows=rows, columns=columns, dtype=dtype, step=step, compile_backend=compile_backend,
+        unit_shape=unit_shape, coefficient=coefficient,
+        rtol=1e-6, atol={"direction": 1e-7, "first_moment": 2e-8, "second_moment": 1e-12},
+    )
+    setup["conditions"].update(beta1=beta1, beta2=beta2, eps=eps)
+    return setup
+
+
+def _apply_inputs(execution, *, matrices, rows, columns, dtype, step, unit_shape=None, coefficient=0.625,
+                  lr=0.001, weight_decay=0.02, beta1=0.9, beta2=0.999, eps=1e-8):
+    """Apply a local CPU update to private master and moment buffers."""
+    shape = execution.geometry(matrices, rows, columns, dtype, step, unit_shape, coefficient)
+    if any(type(v) not in (int, float) for v in (lr, weight_decay, beta1, beta2, eps)):
+        raise ValueError("Expected numeric AdamW controls")
+    config = OptimizerConfig(kind="adamw", lr=lr, weight_decay=weight_decay, beta1=beta1, beta2=beta2, eps=eps)
+    execution.algorithm.validate_config(config)
+    execution.algorithm.validate_shape(shape[1:], config)
+    fields = ("master", "first_moment", "second_moment")
+
+    def operands(torch, generator):
+        def draw():
+            return torch.empty(shape, device="cpu", dtype=torch.float32).uniform_(-1, 1, generator=generator)
+
+        prior = draw()
+        return {"master": draw(), "gradient": draw().to(getattr(torch, dtype)),
+                **_initial_moments(prior, config, step)}
+
+    def reference(values, dtype):
+        gradient = values["gradient"].to(dtype) * coefficient
+        state = {key: values[key].to(dtype) for key in fields[1:]}
+        direction, moments = _benchmark_reference(gradient, state, config, step)
+        decayed = values["master"].to(dtype) * (1 - config.lr * config.weight_decay)
+        return {"master": decayed.add(direction, alpha=-config.lr), **moments}
+
+    def formula(values, dtype):
+        gradient = coefficient * values["gradient"].to(dtype)
+        state = {key: values[key].to(dtype) for key in fields[1:]}
+        direction, moments = _direction_formula(gradient, state, config, step)
+        master = values["master"].to(dtype)
+        updated = master - config.lr * (direction + config.weight_decay * master)
+        return {"master": updated, **moments}
+
+    def prepare(name, values):
+        import torch
+
+        if name not in ("unfused", "fused"):
+            raise ValueError(f"Unknown AdamW application {name!r}")
+        algorithm = execution.algorithm
+        fused = name == "fused"
+        gradient = values["gradient"]
+        if fused:
+            if not execution.independent_commit():
+                return "Fused CPU AdamW requires the original registered calculation"
+            if step > 2**24:
+                return "Fused CPU AdamW requires a step no greater than 2**24"
+            if not has_fused_cpu_adamw():
+                return "The fused AdamW CPU kernel is unavailable"
+            if type(gradient) is not torch.Tensor or not gradient.is_contiguous() or gradient.is_neg():
+                return "Fused CPU AdamW requires a plain contiguous gradient"
+
+        # Separate contiguous allocations and increasing offsets satisfy the fused kernel's
+        # non-overlap requirement. Never let an update write back into the canonical inputs.
+        outputs = {key: values[key].new_empty(shape) for key in fields}
+        requests = [(outputs["master"][i], gradient[i], {key: outputs[key][i] for key in fields[1:]}, config, step)
+                    for i in range(matrices)]
+
+        def reset():
+            for key, target in outputs.items():
+                target.copy_(values[key])
+
+        def run():
+            apply_cpu_adamw_(requests, coefficient, algorithm=algorithm, builtin=fused, prepare=True,
+                             require_fused=fused)
+            return outputs
+
+        return run, reset
+
+    return dict(
+        operands=operands, reference=reference, formula=formula, prepare=prepare, devices=("cpu",),
+        input_shapes={"gradient": (shape, dtype), **{key: (shape, "float32") for key in fields}},
+        outputs={key: shape for key in fields},
+        conditions={"unit_shape": list(shape[1:]), "gradient_dtype": dtype, "recipe": execution.algorithm.recipe,
+                    "step": step, "coefficient": coefficient, "lr": config.lr, "weight_decay": config.weight_decay,
+                    "beta1": config.beta1, "beta2": config.beta2, "eps": config.eps},
+        timing_scope="local CPU AdamW update through master and moment writes, excluding restore and publication",
+        rtol=1e-6, atol={"master": 1e-7, "first_moment": 2e-8, "second_moment": 1e-12},
+    )
+
+
+ADAMW_APPLY_BENCHMARK = OptimizerBenchmark(
+    name="adamw_apply", workload="optimizer.adamw.apply", operation="adamw_apply.v1",
+    defaults={"matrices": 4, "rows": 32, "columns": 64, "dtype": "float32", "step": 2},
+    candidates=("unfused", "fused"), inputs=_apply_inputs,
+)
+
+
 class AdamWOptimizer(Optimizer):
+    benchmarks = (
+        OptimizerBenchmark(
+            name="adamw_direction", workload="optimizer.adamw.direction", operation="adamw_direction.v1",
+            defaults={"matrices": 4, "rows": 32, "columns": 64, "dtype": "float32", "step": 2,
+                      "compile_backend": "off"},
+            candidates=("eager", "compiled"), inputs=_direction_inputs,
+        ),
+        ADAMW_APPLY_BENCHMARK,
+    )
     runtime_fields = frozenset({"lr", "weight_decay", "beta1", "beta2", "eps"})
     kind = "adamw"
     recipe = "tierweave.adamw.v1"

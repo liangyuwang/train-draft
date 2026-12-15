@@ -10,6 +10,115 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable
 
+from .contracts import OptimizerBenchmark
+
+
+def _statistics_inputs(*, matrices, rows, columns, dtype, mode, flags="auto"):
+    """Measure local gradient statistics or the merge of already-completed summaries."""
+    if any(type(size) is not int or size < 1 for size in (matrices, rows, columns)):
+        raise ValueError("matrices, rows and columns must be positive integers")
+    if dtype not in ("float32", "bfloat16"):
+        raise ValueError("Gradient storage requires float32 or bfloat16")
+    if mode not in ("finite", "squared_norm", "merge_max", "merge_sum"):
+        raise ValueError("mode must be finite, squared_norm, merge_max or merge_sum")
+    if flags not in ("auto", "clear"):
+        raise ValueError("flags must be auto or clear")
+    merge = mode in ("merge_max", "merge_sum")
+    clipping = mode in ("squared_norm", "merge_sum")
+    output_shape = (2,) if clipping else (1,)
+    inject = flags == "auto" and mode == "finite"
+    # Interior flags expose an implementation that just returns the first or last partial.
+    start = min(1, matrices - 1)
+    marked = range(start, start + (matrices + 1) // 2) if merge and flags == "auto" else ()
+
+    def input_shapes():
+        if merge:
+            return {f"partial_{i}": (output_shape, "float32") for i in range(matrices)}
+        return {f"gradient_{i}": ((rows, columns), dtype) for i in range(matrices)}
+
+    def operands(torch, generator):
+        values = {}
+        for i in range(matrices):
+            if mode == "merge_max":
+                values[f"partial_{i}"] = torch.tensor([i in marked], dtype=torch.float32, device="cpu")
+                continue
+            gradient = torch.randn((rows, columns), generator=generator, dtype=torch.float32, device="cpu")
+            gradient = gradient.to(getattr(torch, dtype))
+            if merge:
+                # Synthetic flags distinguish SUM from MAX without nonfinite arithmetic.
+                flag = gradient.new_tensor([i in marked], dtype=torch.float32)
+                norm = gradient.double().square().sum().float().view(1)
+                values[f"partial_{i}"] = torch.cat((norm, flag))
+            else:
+                if inject and i == matrices - 1:
+                    gradient[-1, -1] = math.inf
+                values[f"gradient_{i}"] = gradient
+        return values
+
+    def unpack(summary):
+        if summary.shape != output_shape:
+            raise ValueError(f"Expected a gradient summary with shape {output_shape}")
+        if clipping:
+            return {"squared_norm": summary[:1], "nonfinite": summary[1:]}
+        return {"nonfinite": summary}
+
+    def reference(values, dtype):
+        import torch
+
+        stacked = torch.stack(tuple(values.values()))
+        if merge:
+            stacked = stacked.to(dtype)
+            return unpack(stacked.sum(0) if clipping else stacked.amax(0))
+        flag = (~stacked.isfinite()).any().to(dtype).view(1)
+        if clipping:
+            return {"squared_norm": stacked.to(dtype).square().sum().view(1), "nonfinite": flag}
+        return {"nonfinite": flag}
+
+    def formula(values, dtype):
+        import torch
+
+        result = next(iter(values.values())).new_zeros(2 if clipping else 1, dtype=dtype)
+        for value in values.values():
+            if merge:
+                result = result + value.to(dtype) if clipping else torch.maximum(result, value.to(dtype))
+            else:
+                flag = (value.isnan() | value.isinf()).any()
+                result[-1] = torch.maximum(result[-1], flag.to(dtype))
+                if clipping:
+                    flat = value.to(dtype).flatten()
+                    result[0] += flat.dot(flat)
+        return unpack(result)
+
+    def prepare(name, values):
+        if name != "eager":
+            raise ValueError(f"Unknown gradient statistics implementation {name!r}")
+        tensors = tuple(values.values())
+        device = tensors[0].device
+        if merge:
+            return lambda: merge_statistics(tensors, device=device, clipping=clipping)
+        calculate = squared_norm_statistics if clipping else finite_statistics
+        return lambda: calculate(tensors, device=device)
+
+    # Relative error only applies to the magnitude. A flag or a count must match exactly.
+    rtol = {"squared_norm": 1e-5, "nonfinite": 0.0} if clipping else {"nonfinite": 0.0}
+    return dict(
+        operands=operands, input_shapes=input_shapes, allow_nonfinite_inputs=mode == "finite",
+        reference=reference, formula=formula, prepare=prepare, observe=lambda sample, device: unpack(sample),
+        outputs=dict.fromkeys(rtol, (1,)), rtol=rtol, atol=0.0,
+        timing_scope=f"local {mode} over {'FP32 partials' if merge else 'gradients'}, excluding communication",
+        conditions={"mode": mode, "matrices": matrices, "rows": rows, "columns": columns,
+                    "gradient_dtype": dtype, "input_dtype": "float32" if merge else dtype,
+                    "synthetic_flags": merge, "last_gradient_has_inf": inject},
+    )
+
+
+STATISTICS_BENCHMARK = OptimizerBenchmark(
+    name="gradient_statistics", workload="optimizer.gradient_statistics", operation="gradient_statistics.v1",
+    defaults={"matrices": 4, "rows": 32, "columns": 64, "dtype": "float32", "mode": "squared_norm",
+              "flags": "auto"},
+    candidates=("eager",), inputs=_statistics_inputs,
+)
+
 
 def finite_statistics(gradients: Iterable[Any], *, device: Any) -> Any:
     """Return one FP32 nonfinite flag, suitable for a MAX collective."""

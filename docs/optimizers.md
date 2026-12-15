@@ -32,6 +32,10 @@ Each optimizer call consumes its complete logical matrix or matrix batch.
 Explicit TP tasks reconstruct that unit when it spans storage shards. Parameter-to-algorithm
 selection remains an application/adapter decision.
 
+For local comparisons, see the [built-in optimizer workloads](../tierweave/training/optimizers/README.md#built-in-comparisons).
+The [benchmark guide](benchmarking.md#compare-local-optimizer-calculations)
+distinguishes direction calculations, private CPU writes and store-level updates.
+
 ## Contracts and common logic
 
 `training.OptimizerPhaseSpec` declares name, kind, input/output dtype, supported devices

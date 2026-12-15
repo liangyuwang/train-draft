@@ -8,19 +8,27 @@ Listing works without PyTorch. Measurement uses PyTorch on CPU by default.
 ```sh
 python scripts/benchmark.py list --builtin
 python scripts/benchmark.py run --builtin --format text
+python scripts/benchmark.py run --builtin --name adamw_direction --format text
+python scripts/benchmark.py run --builtin --name adamw_apply --format text
+python scripts/benchmark.py run --builtin --name muon_direction --override '{"parameters":{"dtype":"bfloat16","performance_baseline":"eager"}}' --format text
+python scripts/benchmark.py run --builtin --name gradient_statistics --override '{"parameters":{"mode":"merge_sum"}}' --format text
 python scripts/benchmark.py run --builtin --name moe_swiglu --override '{"parameters":{"num_experts":8,"top_k":2}}' --format text
 python scripts/benchmark.py run --builtin --name rms_norm_training --override '{"parameters":{"mode":"decode","sequence_length":1}}' --format text
 python scripts/benchmark.py run --builtin --name causal_attention_training --override '{"parameters":{"dtype":"bfloat16","reference_dtype":"float32","performance_baseline":"sdpa"}}' --format text
 ```
 
-With no file, `--builtin` discovers all nine [GPT component comparisons](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
-directly from their registrations. These cover learned embeddings, causal
+With no file, `--builtin` discovers four [optimizer comparisons](../../tierweave/training/optimizers/README.md#built-in-comparisons)
+and nine [GPT component comparisons](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison).
+The optimizer calculations cover directions, candidate states, private CPU
+AdamW writes and local gradient statistics. The separate `adamw_update`
+example includes store versions and step counters.
+The GPT operations cover learned embeddings, causal
 attention, Gated DeltaNet, GELU and SwiGLU in dense and routed FFNs,
 RMSNorm and the vocabulary head. Adding a declared operation and a candidate
 requires no catalog or JSON changes. With a file, `--builtin` validates the
 entire manifest before selecting its built-in entries. The baseline must match
 the declaration. The mixed [default suite](defaults.json) retains its editable
-sample settings for these comparisons.
+sample settings for the GPT comparisons and the store-level AdamW example.
 The [Transformer block](workloads/transformer_block.py) composes several
 operations here and runs with `--name transformer_block_training`.
 

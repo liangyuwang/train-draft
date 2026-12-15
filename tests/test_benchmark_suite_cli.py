@@ -37,19 +37,21 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
     def test_builtin_defaults_list_and_run_without_examples_or_a_manifest_file(self):
         from tierweave.benchmarking import list_benchmarks
         from tierweave.modeling import gpt
+        from tierweave.training import optimizers
 
         unavailable = {"torch": None, "examples": None, "examples.benchmarking.catalog": None}
         with patch.dict("sys.modules", unavailable), patch.object(Path, "read_text", side_effect=AssertionError):
             rows = json.loads(self.invoke("list", "--builtin", "--format", "json"))
             text = self.invoke("list", "--builtin")
             failed = json.loads(self.invoke("run", "--builtin", expected=1))
-        builtins = {bench.workload: bench for bench in list_benchmarks(gpt)}
+        builtins = {bench.workload: bench for source in (gpt, optimizers) for bench in list_benchmarks(source)}
         self.assertEqual([r["label"] for r in rows], [r["label"] for r in failed["reports"]])
         self.assertTrue(all(r["results"][0]["status"] == "unavailable" for r in failed["reports"]))
         self.assertEqual({r["workload"] for r in rows}, set(builtins))
         self.assertTrue({"norm.rms", "attention.causal.training", "embedding.learned", "head.linear",
                          "ffn.dense.gelu", "ffn.dense.swiglu", "ffn.moe.gelu", "ffn.moe.swiglu",
-                         "attention.gated_delta"} <= set(builtins))
+                         "attention.gated_delta", "optimizer.adamw.direction", "optimizer.adamw.apply",
+                         "optimizer.muon.direction", "optimizer.gradient_statistics"} <= set(builtins))
         for row in rows:
             bench = builtins[row["workload"]]
             self.assertEqual(row["manifest"], "builtin")
@@ -86,6 +88,28 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         report, = overridden["reports"]
         self.assertEqual(report["conditions"]["shape"], [2, 8, 16])
         self.assertEqual(report["conditions"]["num_heads"], 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_optimizer_declaration_runs_in_both_builtin_and_custom_manifests(self):
+        from tierweave.benchmarking import get_benchmark
+        from tierweave.training import optimizers
+
+        entry = get_benchmark(optimizers, "optimizer.muon.direction").default_experiment()
+        options = {"parameters": {"matrices": 3, "rows": 7, "columns": 5, "nesterov": False, "ns_steps": 2,
+                                  "dtype": "bfloat16", "performance_baseline": "eager"},
+                   "candidates": ["eager", "split"]}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "custom.json"
+            path.write_text(json.dumps({"schema_version": 1, "benchmarks": [entry]}), encoding="utf-8")
+            for files in (("--builtin",), (str(path),), ("--builtin", str(path))):
+                data = json.loads(self.invoke("run", *files, "--name", entry["name"], "--override",
+                                              json.dumps(options), "--warmup", "0", "--repeats", "1"))
+                report, = data["reports"]
+                self.assertEqual(report["performance_baseline"], "eager")
+                self.assertEqual(report["conditions"]["unit_shape"], [7, 5])
+                self.assertEqual([r["candidate"] for r in report["results"]],
+                                 ["functional.float64", "functional", "eager", "split"])
+                self.assertGreater(report["results"][-1]["median_speedup"], 0)
 
     def test_run_rejects_tolerance_and_policy_overrides_before_evaluation(self):
         with patch("tierweave.benchmarking.run_manifest") as evaluate:

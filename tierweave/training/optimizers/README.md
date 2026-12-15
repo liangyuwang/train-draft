@@ -5,7 +5,7 @@ Start at [base.py](base.py) when implementing an optimizer.
 
 | File | Responsibility |
 | --- | --- |
-| [contracts.py](contracts.py) | State tensors, numerical phases and versioned optimizer plans |
+| [contracts.py](contracts.py) | State tensors, numerical phases, versioned optimizer plans and comparison declarations |
 | [units.py](units.py) | Explicit independent row/column matrix units, batch shapes and shard locality |
 | [distributed.py](distributed.py) | Complete optimizer tasks, TP regions, hosts and prepared transport offsets |
 | [base.py](base.py) | Common optimizer lifecycle and execution interface |
@@ -15,7 +15,8 @@ Start at [base.py](base.py) when implementing an optimizer.
 | [matrix_batch.py](matrix_batch.py) | Live admission and byte-bounded grouping of independent Muon matrices |
 | [eager.py](eager.py) | Eager optimizer calculations and candidate writes |
 | [registry.py](registry.py) | Algorithm registration and lookup |
-| [catalog.py](catalog.py) | Built-in algorithm declarations |
+| [catalog.py](catalog.py) | Registered algorithm storage and enumeration |
+| [comparisons.py](comparisons.py) | Bind declared local comparisons to the same registered algorithms and phase execution as training |
 | [adamw.py](adamw.py), [muon.py](muon.py) | Algorithm-specific phase math |
 | [norms.py](norms.py) | Gradient norm/finite statistics shared by update lowering |
 
@@ -96,3 +97,94 @@ compiler knobs and serialization remain in
 consumes the caller's selected options. Actual state audits
 are explicit and do not synchronize values; see
 [replicated calculations](../../../docs/optimizers.md#replicated-optimizer-calculations).
+
+## Built-in comparisons
+
+The [CLI](../../../examples/benchmarking/README.md#run-the-built-in-comparisons)
+discovers these operations from `list_tensor_benchmarks()`. A comparison
+measures a complete local numerical result. Training still owns the
+communication schedule, state acceptance, step counters and publication.
+
+| Experiment | Workload | Candidates and checked results |
+| --- | --- | --- |
+| `adamw_direction` | `optimizer.adamw.direction` | `eager` and optional `compiled` produce the bias-corrected direction, `first_moment` and `second_moment`. |
+| `adamw_apply` | `optimizer.adamw.apply` | CPU `unfused` and eligible `fused` calls update private FP32 `master` and both moments. Each trial restores all three before timing. |
+| `muon_direction` | `optimizer.muon.direction` | `eager`, `split` (prepare then finish on one device), `matrix_batch`, optional `compiled` and `compiled_matrix_batch` produce the complete direction and `momentum`. |
+| `gradient_statistics` | `optimizer.gradient_statistics` | `eager` computes a finite flag, squared norm with flag, or the local merge of partial summaries. |
+
+The defaults use four independent 32 × 64 matrices. `matrices`, `rows`
+and `columns` are positive integers. `dtype` selects FP32 gradient storage
+by default or BF16 with `"bfloat16"`. The runner promotes the actual
+operands for its untimed CPU reference, checks it against an independent
+equation, then checks each measured result at its declared precision.
+The timed `functional` implementation uses FP32 arithmetic. Select a
+passing timed implementation with `performance_baseline` to report ratios.
+
+### Direction and application settings
+
+- `step` is the positive per-parameter update count, default 2. Step 1
+  starts with zero state. For later steps a seeded constant prior gradient
+  determines the starting moments analytically. Each sample uses the same
+  gradient and FP32 state. No training state or update counter is advanced.
+- In Python, `unit_shape` replaces the row and column dimensions with a
+  tuple. Use `()` for AdamW scalars, `(width,)` for vectors or
+  `(heads, rows, columns)` for independent head matrices. Muon requires
+  at least two dimensions. Each logical input and result includes the
+  leading group dimension, even for one unit.
+- Python calls can set `coefficient` in [0, 1] for gradient scaling
+  (default 1 for directions and 0.625 for application), `eps` (1e-8),
+  AdamW `beta1` (0.9) and `beta2` (0.999), or Muon `momentum` (0.95).
+  Application also accepts `lr` (0.001) and `weight_decay` (0.02).
+  The [algorithm configuration](config.py) checks their ranges.
+  Fused execution requires the original calculation, an available CPU
+  kernel and a step no greater than 2^24.
+- Muon uses `nesterov=true`, `ns_steps=5` (positive integer) and
+  `orthogonal_dtype="float32"` by default. With `"bfloat16"` the
+  accuracy reference still evaluates the full polynomial. The FP32
+  functional timing and the FP32-only batch paths are excluded.
+  `matrix_batch_bytes` is a nonnegative byte budget, default 8 MiB.
+  Zero disables packing. A batch result requires at least one group
+  admitted by the [live batching rules](matrix_batch.py).
+- Direction compilation is opt-in. `compile_backend="off"` excludes
+  compiled candidates. Use `"eager"` for graph capture or `"inductor"`
+  with a working native toolchain. Each uses [CompiledOptimizerMath](compiled.py)
+  with fixed shapes and a full graph. Compilation requires an opted-in
+  algorithm, `torch.compile` and a step no greater than 2^63−1.
+  The first specialization runs
+  outside timing, including when the requested warmup count is zero.
+
+Preparation excludes an ineligible implementation. If fused CPU execution
+or matrix batching loses eligibility during measurement, the run raises
+an error so a fallback cannot be credited to that implementation.
+Training retains its normal fallback behavior.
+
+### Gradient statistics settings
+
+The default `mode="squared_norm"` computes the squared L2 norm and
+nonfinite flag over finite gradients. `"finite"` checks only the flag.
+`"merge_sum"` sums FP32 partials containing squared norms and flags.
+`"merge_max"` takes the maximum of the partial flags. The latter two
+modes time the merge alone. No collective or host clipping decision
+occurs inside this measurement.
+
+With the default `flags="auto"`, the finite check includes an infinity
+in the last generated gradient. The merge modes mark half the partials
+(rounded up), starting at the second partial when available. Use
+`flags="clear"` for finite inputs and zero flags. Both settings keep
+the squared-norm gradients finite. The result named `nonfinite` must
+match exactly, including the count for SUM. The separate `squared_norm`
+check uses `rtol=1e-5` and `atol=0`. Long FP32 reductions can exceed
+that tolerance on [some CPUs](../../../docs/validation.md#built-in-optimizer-comparisons).
+
+### Declare a comparison
+
+Define a tuple of [OptimizerBenchmark](contracts.py) records on the
+concrete optimizer class and use the ordinary `register_optimizer` entry.
+Subclasses explicitly opt in even when reusing a parent's equation.
+Each record declares its name, workload ID, versioned operation, scalar
+defaults, candidates and input factory. The factory receives the bound
+execution object and settings. It can reuse `execution.direction` for a
+group of complete updates or supply its own [tensor calculation](../../benchmarking/README.md#compare-named-tensor-results).
+Keep the reference and its independent check alongside the algorithm.
+The [AdamW](adamw.py) and [Muon](muon.py) declarations use this path.
+Shared gradient statistics have a standalone declaration in [norms.py](norms.py).
