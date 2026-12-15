@@ -57,8 +57,9 @@ from typing import Any, Callable, Mapping
 from ...config import ComponentFactory, GPTConfig
 from .dense import dense_formula, dense_functional, dense_state_shapes, gelu_mlp, swiglu_mlp
 from ..contracts import ComponentCommunication, ComponentContract
+from ..parallel_inputs import parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
-from ..registry import ComponentBenchmark, register_component, resolve_components, use_components
+from ..registry import ComponentBenchmark, ComponentComparison, register_component, resolve_components, use_components
 from .....communication.binding import bind_communication
 from ..utils import _get_component_kernel, _named_parameter_checks, _parameter_check_values, _validate_process_group
 from .....core.communication import GroupSpec
@@ -201,6 +202,24 @@ def _moe_benchmark(activation, inputs):
         defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "intermediate_size": 128,
                   "num_experts": 4, "top_k": 2, "bias": True, "mode": "training", "dtype": "float32"},
     )
+
+
+def _parallel_moe(activation):
+    fused = activation == "swiglu"
+    return ComponentComparison(
+        name=f"parallel_moe_{activation}", workload=f"ffn.moe.parallel.{activation}",
+        logical=f"ffn.moe.{activation}", reference="functional", inputs=parallel_inputs,
+        backends=("nccl",) if fused else ("gloo", "nccl"), requires_buffer=fused,
+        devices=("cuda",) if fused else ("cpu", "cuda"),
+        defaults={"batch_size": 2, "sequence_length": 12, "hidden_size": 128 if fused else 64,
+                  "intermediate_size": 256 if fused else 128, "num_experts": 12, "top_k": 2,
+                  "bias": not fused, "mode": "training", "dtype": "bfloat16" if fused else "float32",
+                  "replicated": False, "routing": "random"},
+    )
+
+
+_PARALLEL_GELU_MOE = _parallel_moe("gelu")
+_PARALLEL_SWIGLU_MOE = _parallel_moe("swiglu")
 
 
 def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, top_k: int,
@@ -387,6 +406,7 @@ def _gelu_parameter_layouts(config: GPTConfig, expert_ids: Any) -> tuple[Paramet
 
 @register_component(
     "mlp", "expert_parallel", modes=("training", "prefill", "decode"), backend="torch",
+    comparisons=(_PARALLEL_GELU_MOE,),
     dependencies=("torch",), devices=("cpu", "cuda"),
     dtypes=("float16", "bfloat16", "float32", "float64"),
     contracts=_matching_contracts(
@@ -451,6 +471,7 @@ def build_expert_parallel_moe(
 
 @register_component(
     "mlp", "replicated_expert_parallel", modes=("prefill", "decode"), backend="torch",
+    comparisons=(_PARALLEL_GELU_MOE,),
     dependencies=("torch",), devices=("cpu", "cuda"),
     dtypes=("float16", "bfloat16", "float32", "float64"),
     contracts=_matching_contracts(
@@ -936,6 +957,7 @@ __all__ = ("build_local_moe", "build_expert_parallel_moe", "build_scattermoe", "
 
 @register_component(
     "mlp", "deep_ep_deepgemm", modes=("training", "prefill", "decode"),
+    comparisons=(_PARALLEL_SWIGLU_MOE,),
     backend="deep_ep+deep_gemm", dependencies=("torch>=2.10", "deep-ep", "deep-gemm"),
     devices=("cuda",), dtypes=("bfloat16",),
     contracts=_matching_contracts(
@@ -1162,6 +1184,7 @@ def _flash_comm_reference_replay(
 
 @register_component(
     "mlp", "flash_comm", modes=("training", "prefill", "decode"), backend="flash_comm",
+    comparisons=(_PARALLEL_SWIGLU_MOE,),
     dependencies=("torch", "flash-comm"), devices=("cuda",), dtypes=("bfloat16",),
     contracts=_matching_contracts(
         "tierweave.ffn.flash_comm", dtypes=("bfloat16",),

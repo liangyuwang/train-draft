@@ -18,9 +18,11 @@ python scripts/benchmark.py run --builtin --name causal_attention_training --ove
 ```
 
 With no file, `list --builtin` discovers four [optimizer comparisons](../../tierweave/training/optimizers/README.md#built-in-comparisons),
-nine [GPT component comparisons](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
+the [GPT component comparisons](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
 and fourteen [communication comparisons](../../tierweave/communication/README.md#built-in-comparisons).
-The single-process default run selects the GPT and optimizer comparisons.
+The single-process defaults select local GPT and optimizer comparisons for
+the requested device. Select a [parallel component](../../docs/benchmarking.md#checking-parallel-and-cached-components)
+explicitly with `--distributed --builtin --name parallel_attention` under torchrun.
 Launch the [communication cases](../../docs/benchmarking.md#compare-communication-primitives)
 on two CPU ranks with `torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run --builtin --distributed --format text`.
 The optimizer calculations cover directions, candidate states, private CPU

@@ -192,3 +192,32 @@ See [component backends](../../../../../docs/component_backends.md),
 [parameter layouts](../../../../../docs/parameter_layouts.md), and
 [module parallelism](../../../../../docs/module_parallelism.md) for capabilities,
 storage contracts and the corresponding training adapters.
+
+## Distributed comparisons
+
+`parallel_dense_gelu` and `parallel_dense_swiglu` measure complete TP FFNs.
+The input and cotangent are replicated. The intermediate width must divide
+evenly across the group. Use `ffn.dense.parallel.gelu` or
+`ffn.dense.parallel.swiglu` for Python lookup.
+
+`parallel_moe_gelu` and `parallel_moe_swiglu` measure routing, dispatch,
+expert computation and combination together. They use global expert IDs and
+require an equal number of whole experts per rank. Python workloads are
+`ffn.moe.parallel.gelu` and `ffn.moe.parallel.swiglu`.
+
+* By default the global batch and sequence flatten into independent rows in
+  rank order. Remainders go to the first ranks. For GELU prefill or one-token
+  decode, `replicated=True` selects the replicated EP boundary instead.
+* `routing="hot"` routes all tokens to the first K experts, exercising idle
+  experts. Native EP supports empty ranks. FlashComm requires nonempty
+  sources and destinations.
+* The two fused SwiGLU implementations need BF16, NCCL and application-owned
+  resources. Pass `case(resources={"buffer": ep_buffer, "kernels": kernels})`
+  with the live DeepEP buffer, FlashComm kernels or both. The application
+  retains ownership and must keep them exclusive during the comparison.
+
+The timed `functional` baseline reconstructs full operands from disjoint
+tiles and evaluates the dense or all-expert function. Training includes
+backward and the native EP router gradient sum. Each local output, input
+gradient and owned parameter gradient is checked against the complete CPU
+reference. Idle expert gradients have zero contribution.

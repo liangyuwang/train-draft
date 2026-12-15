@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.benchmarking import (
-    BenchmarkRegistry, get_benchmark, list_benchmarks, project_reference, register_benchmarks, run_benchmark,
+    BenchmarkRegistry, PreparedModuleBenchmark, get_benchmark, list_benchmarks, project_reference, register_benchmarks, run_benchmark,
 )
 from tierweave.modeling import gpt
 from tierweave.modeling.gpt.components import registry
@@ -16,6 +16,14 @@ class ReferenceDeclarationTests(unittest.TestCase):
         registry = BenchmarkRegistry()
         entries = register_benchmarks(registry, gpt)
         for item in entries:
+            if isinstance(item, PreparedModuleBenchmark):
+                case = item.case()
+                self.assertIsNotNone(case.prepare_reference)
+                self.assertEqual(case.timed_reference, item.reference)
+                self.assertEqual(case.reference, f"{item.reference}.{case.conditions['reference_dtype']}")
+                with self.assertRaises(ValueError):
+                    item.case(dtype="float64", reference_dtype="float32")
+                continue
             for dtype in ("float16", "bfloat16", "float32", "float64"):
                 case = item.case(dtype=dtype)
                 low = dtype in ("float16", "bfloat16")

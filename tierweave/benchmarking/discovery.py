@@ -305,6 +305,8 @@ class PreparedModuleBenchmark(_Comparison):
             precision = "float64" if settings.get("dtype") == "float64" else "float32"
         if precision not in ("float32", "float64"):
             raise ValueError("reference_dtype must be float32 or float64")
+        if settings.get("dtype") == "float64" and precision != "float64":
+            raise ValueError("reference_dtype cannot be less precise than float64 inputs")
         context = self.resources if resources is None else resources
         setup = dict(self.declaration.inputs(logical=self.logical, resources=context, **settings))
         setup["conditions"] = {**settings, **setup.get("conditions", {}), "logical_reference": self.logical.workload}

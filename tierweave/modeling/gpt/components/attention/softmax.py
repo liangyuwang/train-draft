@@ -80,8 +80,9 @@ from .....core.tensors import TensorSpec
 from .....communication.binding import BoundCommunication, bind_communication
 from .....communication.backends.torch_distributed import group_device
 from ..contracts import ComponentCommunication
+from ..parallel_inputs import parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
-from ..registry import BenchmarkExemption, ComponentBenchmark, register_component
+from ..registry import BenchmarkExemption, ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (
     _validate_process_group,
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
@@ -201,6 +202,16 @@ _CAUSAL_BENCHMARK = ComponentBenchmark(
     name="causal_attention_training", workload="attention.causal.training", reference="eager",
     modes=("training",), reference_modes=("training", "prefill", "decode"), inputs=_causal_inputs,
     defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "num_heads": 4, "dtype": "float32"},
+)
+
+
+_PARALLEL_ATTENTION = ComponentComparison(
+    name="parallel_attention", workload="attention.parallel", logical="attention.causal.training",
+    reference="functional", inputs=partial(parallel_inputs, attention_tokens=attention_reference_tokens),
+    backends=("gloo", "nccl"),
+    defaults={"batch_size": 2, "sequence_length": 12, "hidden_size": 96, "num_heads": 12, "bias": True,
+              "mode": "training", "dtype": "float32", "layout": "tp", "sequence_parallel": False,
+              "tp_size": 0, "cp_comm_type": "p2p"},
 )
 
 
@@ -591,6 +602,7 @@ def _causal_context_attention(q, k, v, communication):
 
 @register_component(
     "attention", "context_parallel", modes=("training", "prefill"), backend="torch",
+    comparisons=(_PARALLEL_ATTENTION,),
     contracts=_matching_contracts(
         "tierweave.attention.context_parallel", modes=("training", "prefill"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
@@ -698,6 +710,7 @@ def build_context_parallel_attention(
 
 @register_component(
     "attention", "tensor_parallel", modes=("training", "prefill", "decode"), backend="torch",
+    comparisons=(_PARALLEL_ATTENTION,),
     contracts=_matching_contracts(
         "tierweave.attention.tensor_parallel", modes=("training", "prefill", "decode"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
@@ -841,6 +854,7 @@ class _AttentionMesh:
 
 @register_component(
     "attention", "tensor_context_parallel", modes=("training", "prefill"), backend="torch",
+    comparisons=(_PARALLEL_ATTENTION,),
     contracts=_matching_contracts(
         "tierweave.attention.tensor_context_parallel", modes=("training", "prefill"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
@@ -886,6 +900,7 @@ def build_tensor_context_parallel_attention(
 
 @register_component(
     "attention", "torch_tensor_parallel", modes=("training", "prefill", "decode"), backend="torch",
+    comparisons=(_PARALLEL_ATTENTION,),
     contracts=_matching_contracts(
         "tierweave.attention.torch_tensor_parallel", modes=("training", "prefill", "decode"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
@@ -1286,6 +1301,7 @@ def _check_te_tensor(hidden: Any, config: GPTConfig, module: Any) -> None:
 
 @register_component(
     "attention", "te_context_parallel", modes=("training",), backend="transformer_engine",
+    comparisons=(_PARALLEL_ATTENTION,),
     contracts=_matching_contracts(
         "tierweave.attention.transformer_engine_cp", modes=("training",), dtypes=("float16", "bfloat16"),
         forward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"},

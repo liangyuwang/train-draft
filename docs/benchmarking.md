@@ -61,7 +61,19 @@ measurements available without speed ratios.
 
 ### Checking parallel and cached components
 
-Use [`reference_outputs`](../tierweave/benchmarking/discovery.py) with the
+Select `parallel_attention`, `parallel_dense_gelu`, `parallel_dense_swiglu`,
+`parallel_moe_gelu` or `parallel_moe_swiglu` with `--builtin --distributed --name`.
+Each compares the completed module on its actual group, including backward
+and required gradient reductions in training. The timed functional path
+reconstructs partitioned values across ranks. An independent, untimed
+logical evaluation checks each local result. The default distributed sweep
+runs communication primitives only. For example,
+
+```sh
+torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run --builtin --distributed --name parallel_attention --override '{"parameters":{"sequence_parallel":true}}' --format text
+```
+
+For a custom layout, use [`reference_outputs`](../tierweave/benchmarking/discovery.py) with the
 complete logical input and named weights. Pass the complete output gradient
 for training. The operation owner supplies the equation and parameter
 schema. The caller supplies the parallel layout, process groups and any
@@ -176,7 +188,7 @@ Mathematical equivalence, tolerance-based tensor agreement, bitwise identity and
 ## Workload guides
 
 The [runner](../tierweave/benchmarking/README.md#compare-registered-modules)
-discovers nine [GPT component comparisons](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison),
+discovers the [GPT component comparisons](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison),
 four [optimizer comparisons](#compare-local-optimizer-calculations) and fourteen
 [communication comparisons](#compare-communication-primitives).
 Use `python scripts/benchmark.py list --builtin` to show each reference and

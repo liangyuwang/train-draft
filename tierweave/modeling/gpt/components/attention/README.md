@@ -229,3 +229,28 @@ See [module parallelism](../../../../../docs/module_parallelism.md) for layout
 and group ownership, [component backends](../../../../../docs/component_backends.md)
 for implementation requirements, and [fused operations](../../../../../docs/fused_operations.md)
 for complete forward/backward communication protocols.
+
+## Distributed comparison
+
+The built-in `parallel_attention` experiment (`attention.parallel`) uses the
+complete causal sequence for the logical reference. Select the local boundary
+with `layout`. Shapes describe global inputs. All ranks supply the same seed.
+
+| Layout | Candidate | Local call |
+| --- | --- | --- |
+| `tp` | `tensor_parallel`, `torch_tensor_parallel` | Sharded heads, replicated tokens or contiguous SP tokens |
+| `cp` | `context_parallel` | Contiguous sequence chunks |
+| `tp_cp` | `tensor_context_parallel` | CP chunks with sharded heads and optional SP |
+| `dual_chunk_swap` | `te_context_parallel` | Mirrored CP chunks, training on NCCL with BF16 or FP16 |
+
+Set `sequence_parallel=True` for SP. The joint layout takes `tp_size` and
+`case(resources={"tp_group": row, "cp_group": column})` with existing
+native handles in CP-major, TP-minor order. The other layouts need only the
+participant group. TE accepts `cp_comm_type` values `p2p`, `a2a` and `all_gather`.
+
+The timed `functional` baseline reconstructs the full operands by summing
+disjoint tiles, evaluates full attention, then selects local results. Native
+timings include the module's communication and, in training, the CP parameter
+and SP projection-bias gradient sums. The untimed CPU check also works without
+a process group via `reference_outputs(rank=..., size=...)`. It compares
+projected outputs, input gradients and all local parameter gradients.

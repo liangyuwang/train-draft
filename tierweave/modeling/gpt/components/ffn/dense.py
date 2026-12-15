@@ -43,8 +43,9 @@ from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from .....communication.binding import bind_communication
 from ..contracts import ComponentCommunication
+from ..parallel_inputs import parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
-from ..registry import ComponentBenchmark, register_component
+from ..registry import ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
     _validate_liger_tensors, _validate_process_group,
@@ -197,6 +198,16 @@ def swiglu_mlp(config: GPTConfig) -> Any:
     return declare_forward_rng(declare_parameter_layout(SwiGLU(), "ffn.swiglu.direct.v1"), False)
 
 
+def _parallel_dense(activation):
+    return ComponentComparison(
+        name=f"parallel_dense_{activation}", workload=f"ffn.dense.parallel.{activation}",
+        logical=f"ffn.dense.{activation}", reference="functional", inputs=parallel_inputs,
+        backends=("gloo", "nccl"),
+        defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "intermediate_size": 192,
+                  "bias": True, "mode": "training", "dtype": "float32"},
+    )
+
+
 def _tensor_parallel_mlp_contracts(recipe):
     return _matching_contracts(
         recipe,
@@ -218,6 +229,7 @@ def _tensor_parallel_mlp_contracts(recipe):
 
 @register_component(
     "mlp", "tensor_parallel_gelu", backend="torch", dependencies=("torch",),
+    comparisons=(_parallel_dense("gelu"),),
     modes=("training", "prefill", "decode"), devices=("cpu", "cuda"),
     contracts=_tensor_parallel_mlp_contracts("tierweave.ffn.tensor_parallel_gelu"),
     parameter_schema="gelu.up_down.v1", parameter_layout_kind="direct",
@@ -242,6 +254,7 @@ def tensor_parallel_gelu_mlp(
 
 @register_component(
     "mlp", "tensor_parallel_swiglu", backend="torch", dependencies=("torch",),
+    comparisons=(_parallel_dense("swiglu"),),
     modes=("training", "prefill", "decode"), devices=("cpu", "cuda"),
     contracts=_tensor_parallel_mlp_contracts("tierweave.ffn.tensor_parallel_swiglu"),
     parameter_schema="swiglu.gate_up_down.v1", parameter_layout_kind="direct",

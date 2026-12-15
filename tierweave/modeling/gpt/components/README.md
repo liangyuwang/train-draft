@@ -46,6 +46,7 @@ identifies the implementation. Both files in `ffn/` use the `mlp` slot.
 | [registry.py](registry.py) | `register_component`, `get_component_info`, `list_components`, selection and explicit contract binding |
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
+| [parallel_inputs.py](parallel_inputs.py) | Complete distributed module comparisons with shared communication bindings and rank-local projections |
 | [parallel_linear.py](parallel_linear.py) | Native replicated-token TP reduction adjoints and official PyTorch TP projection hooks over local parameter storage |
 | [utils.py](utils.py) | Shared tensor/group guards, floating/prequantized linear construction and scoped component-kernel bindings |
 | [__init__.py](__init__.py) | Component factory and registration exports |
@@ -195,8 +196,11 @@ checks device, schema, requested layout and a matching local precision contract.
 For a distributed comparison, supply complete logical tensors to
 [`reference_outputs`](../../../benchmarking/README.md#use-complete-logical-operands)
 and project the results to the local module's declared shards.
-Keep stateful execution, parallel schedules and multi-module compositions
-in workloads that explicitly manage their state and completion boundaries.
+Declare stateful or parallel module calls through `comparisons` on each
+participating implementation. See the [distributed attention](attention/README.md#distributed-comparison)
+and [distributed FFN](ffn/README.md#distributed-comparisons) examples.
+The caller supplies external resources. Cross-module schedules and training
+recipes belong in example workloads.
 
 ### Inspect a declaration
 
