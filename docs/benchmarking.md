@@ -144,8 +144,8 @@ return a failing exit status when the requested device or runtime is unavailable
 
 | Surface and entry | Controls and actual effect declarations | Correctness and alignment | Time evidence | Resource evidence | Remaining gap |
 | --- | --- | --- | --- | --- | --- |
-| Communication implementations through [`bind_communication`](communication_operations.md) | Operation identity, reduction, rank order, dtype, splits and completion are correlated registry conditions. | [Collective Test](../tests/test_communication_collectives.py), [binding Test](../tests/test_communication_binding.py). Pure copies and reductions need different criteria. | No reusable completed-collective Case. Module/step times include communication indirectly. | Payload declarations. Wire/library peaks unmeasured. | Native versus declared alternatives on identical groups/payloads. Latency/bandwidth after actual Work completion. |
-| Queues/coalescing/fused work through [concurrency](communication_concurrency.md), [coalescing](collective_coalescing.md) | Queue capacities/batch limits change scheduling. Semantic/fused completion contracts must remain fixed. | [Queue Test](../tests/test_communication_queue_runtime.py), [NCCL Test](../tests/test_nccl_coalescing.py), [fused Test](../tests/test_fused_runtime.py). | Runtime profiling and simulation hooks. No isolated overlap/coalescing Case. | Admission capacities and payload bytes. Not measured simultaneous native memory or network traffic. | Real NCCL completion/overlap under contention. Compare full fused operations, not unmatched fragments. |
+| Communication implementations through [`bind_communication`](communication_operations.md) | Operation identity, reduction, rank order, dtype, splits and completion are correlated registry conditions. | [Group and subgroup results](../tests/test_communication_benchmark.py), [exchange adjoints](../tests/test_communication_exchange_comparisons.py), [expanded routing](../tests/test_communication_routing_comparisons.py). | [Completed group comparisons](#compare-communication-primitives) measure per-sample maxima across ranks. | Payload declarations. Wire traffic and library peaks unmeasured. | Native NCCL and DeepEP measurements, real multi-host bandwidth and overlap. |
+| Queues/coalescing/fused work through [concurrency](communication_concurrency.md), [coalescing](collective_coalescing.md) | Queue capacities/batch limits change scheduling. Semantic/fused completion contracts must remain fixed. | [Queue Test](../tests/test_communication_queue_runtime.py), [NCCL Test](../tests/test_nccl_coalescing.py), [fused Test](../tests/test_fused_runtime.py). | [Ordered batch](../tierweave/communication/collectives/coalesced.py) compares aggregate completion to separate calls. Runtime profiling and simulation hooks. | Admission capacities and payload bytes. | Real NCCL completion and queue overlap under contention, simultaneous native memory and network traffic. |
 | Resharding/loading through [`plan_reshard`](../tierweave/resharding/README.md), `load_weights` | Logical IDs/coordinates and explicit dtype conversions. Planner itself only maps rectangular copies. | [Planner Test](../tests/test_resharding.py), [checkpoint IO Test](../tests/test_checkpoint_reshard_io.py), [inference weights Test](../tests/test_inference_weights.py). | Tests/CPU Records. No planner-plus-transfer benchmark Case. | Copy geometry and target allocations are Estimates. | Report metadata planning separately from completed IO/copies, with exact coordinate reconstruction and staging peaks. |
 | Weight publication/handoff through [`weight_handoff.bind`](../tierweave/orchestration/README.md) | Source/target layouts, committed version and staging budget. Blocking publish creates independent target stores. | [Distributed Test](../tests/test_weight_handoff_distributed.py). Different shard axes, retry, old-generation inference. [device publication Test](../tests/test_device_publication.py). | Internal publication included in step Scripts. Cross-role handoff has no dedicated timing Case. | Allocated wire scratch reported. Destination/mirror/library bytes are separate. | Completed bandwidth/latency and peak overlap at fixed version/layout. No in-trajectory hot weight switching. |
 | Checkpoint save/restore through [`CheckpointManager`](checkpointing.md) | Sync/async persistence, snapshot budget and explicit restore layout. Live state must be drained before snapshot. | [Async Test](../tests/test_checkpoint_async.py), [reshard Test](../tests/test_checkpoint_reshard_distributed.py). Named states/RNG/version and resumed updates. | Handles expose staging/backpressure/wait intervals. No standard persistence comparison Case. | Estimated/actual staged tensor bytes. Filesystem cache and process peak unmeasured. | Same durable storage and state, end-to-end save/restore throughput plus recovery correctness. |
@@ -156,8 +156,8 @@ return a failing exit status when the requested device or runtime is unavailable
 
 1. Extend local training comparisons to master and optimizer-state placement, weight precision and
    other optimizer recipes. Preserve the same starting state, completed-step timing and independent checks.
-2. Add completed communication and weight-handoff comparisons using current bindings and bounded buffers.
-   These supply missing cost evidence for parallel/offload plans. Include actual distributed completion.
+2. Extend communication measurements to weight handoff and concurrent queues with bounded buffers.
+   Include actual distributed completion before using the results for parallel or offload plans.
 3. Extend existing operation cases to remaining interchangeable component implementations, and add a
    Block/Model case only when its composition, state or timing boundary requires separate evidence.
 4. Cover zero-KV scoring and routed serving workloads, then GRPO/OPD stage times and schedule throughput.
@@ -176,16 +176,51 @@ Mathematical equivalence, tolerance-based tensor agreement, bitwise identity and
 ## Workload guides
 
 The [runner](../tierweave/benchmarking/README.md#compare-registered-modules)
-discovers nine [GPT component comparisons](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
-and four [optimizer comparisons](#compare-local-optimizer-calculations).
+discovers nine [GPT component comparisons](../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison),
+four [optimizer comparisons](#compare-local-optimizer-calculations) and fourteen
+[communication comparisons](#compare-communication-primitives).
 Use `python scripts/benchmark.py list --builtin` to show each reference and
-its candidates. Run their declared defaults with
+its candidates. Run the single-process defaults with
 `python scripts/benchmark.py run --builtin --format text`. Both commands
 work without a manifest file. From Python, pass the registry and a workload
 ID to `get_benchmark`, for example `get_benchmark(gpt, "ffn.moe.swiglu")`.
 See the [migration checks](validation.md#built-in-gpt-comparisons) for CPU
 results and BF16 gradient differences. The [example catalog](../examples/benchmarking/catalog.py)
 combines the same declarations with composed workloads for the [CLI](../scripts/benchmark.py).
+
+### Compare communication primitives
+
+List all group comparisons without loading PyTorch. Run the CPU/Gloo
+defaults on two ranks or select a single experiment by name.
+
+```sh
+python scripts/benchmark.py list --builtin --distributed
+torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run --builtin --distributed --format text
+torchrun --standalone --nproc-per-node=3 scripts/benchmark.py run --builtin --distributed \
+  --name differentiable_all_to_all \
+  --override '{"parameters":{"rows":1,"split_mode":"variable","performance_baseline":"functional"}}'
+```
+
+The CLI requires `--distributed` for group measurements. An unnamed
+distributed run selects operations with an implementation for the device
+backend that need no external buffer. Use `--device cuda` for NCCL with
+one GPU per local rank. The CLI sets the local CUDA device from `LOCAL_RANK`
+and runs the [NCCL setup hook](communication_concurrency.md#initialization-and-automatic-fallback)
+before creating an NCCL world. New groups have a 120-second timeout.
+The CLI destroys only a world it created.
+Only global rank zero prints the report. A named run retains ineligible
+candidates and their reasons. A passing timed reference alone cannot make
+an excluded candidate pass. Custom manifests use `communication.<operation>`
+with the declared parameters and `functional` baseline.
+
+Each rank first checks its untimed logical reference on CPU. The timed
+`functional` path uses actual communication. The runner records the maximum
+completed time across ranks for each sample, including every required Work
+wait, backward communication and device completion. Configure a timed
+`performance_baseline` independently. To supply a subgroup or a borrowed
+DeepEP buffer, use the [Python API](../tierweave/benchmarking/README.md#compare-process-groups).
+See [payload and transport settings](../tierweave/communication/README.md#payload-and-transport-settings)
+and [CPU validation](validation.md#built-in-communication-comparisons).
 
 ### Compare attention in nanoGPT
 

@@ -11,9 +11,11 @@ from .registry import (
     register_communication_implementation, resolve_communication_implementation,
 )
 from .binding import BoundCommunication, bind_communication
+from .comparisons import CommunicationBenchmark
+from .group_inputs import list_group_benchmarks
 
 __all__ = ("CommunicationBackend", "CommunicationConditions", "CommunicationImplementation",
            "CommunicationRegistration", "get_communication_implementation", "list_communication_backends",
            "list_communication_implementations", "register_communication_backend",
            "register_communication_implementation", "resolve_communication_implementation",
-           "BoundCommunication", "bind_communication")
+           "BoundCommunication", "bind_communication", "CommunicationBenchmark", "list_group_benchmarks")

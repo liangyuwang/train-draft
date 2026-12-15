@@ -35,6 +35,7 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
             self.assertIn(f"{DEFAULTS}  {label}", listing)
 
     def test_builtin_defaults_list_and_run_without_examples_or_a_manifest_file(self):
+        from tierweave import communication
         from tierweave.benchmarking import list_benchmarks
         from tierweave.modeling import gpt
         from tierweave.training import optimizers
@@ -43,9 +44,15 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         with patch.dict("sys.modules", unavailable), patch.object(Path, "read_text", side_effect=AssertionError):
             rows = json.loads(self.invoke("list", "--builtin", "--format", "json"))
             text = self.invoke("list", "--builtin")
+            with patch.dict("sys.modules", {"tierweave.modeling": None, "tierweave.training": None}):
+                groups = json.loads(self.invoke("list", "--builtin", "--distributed", "--format", "json"))
             failed = json.loads(self.invoke("run", "--builtin", expected=1))
-        builtins = {bench.workload: bench for source in (gpt, optimizers) for bench in list_benchmarks(source)}
-        self.assertEqual([r["label"] for r in rows], [r["label"] for r in failed["reports"]])
+        builtins = {bench.workload: bench for source in (gpt, optimizers, communication)
+                    for bench in list_benchmarks(source)}
+        self.assertEqual(groups, [r for r in rows if r.get("distributed")])
+        self.assertEqual({r["workload"] for r in groups}, {b.workload for b in list_benchmarks(communication)})
+        self.assertEqual([r["label"] for r in rows if not r.get("distributed")],
+                         [r["label"] for r in failed["reports"]])
         self.assertTrue(all(r["results"][0]["status"] == "unavailable" for r in failed["reports"]))
         self.assertEqual({r["workload"] for r in rows}, set(builtins))
         self.assertTrue({"norm.rms", "attention.causal.training", "embedding.learned", "head.linear",
@@ -60,6 +67,34 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
             self.assertTrue(row["candidates"])
             self.assertNotIn(bench.reference, row["candidates"])
             self.assertIn(f"{row['workload']}  {row['reference']} -> {', '.join(row['candidates'])}", text)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_owned_world_selects_device_before_initialization_and_cleans_up_on_error(self):
+        import torch.distributed as dist
+        from scripts.benchmark import _world
+
+        events = []
+        with (patch.dict("os.environ", WORLD_SIZE="2", RANK="1", LOCAL_RANK="1"),
+              patch.object(dist, "is_initialized", return_value=False),
+              patch.object(dist, "is_nccl_available", return_value=True),
+              patch("torch.cuda.device_count", return_value=2), patch("torch.cuda.device") as device,
+              patch("tierweave.communication.backends.nccl.prepare_nccl_environment") as prepare,
+              patch.object(dist, "init_process_group") as initialize, patch.object(dist, "get_rank", return_value=1),
+              patch.object(dist, "destroy_process_group") as destroy):
+            device.return_value.__enter__.side_effect = lambda *_: events.append("device")
+            prepare.side_effect = lambda: events.append("prepare")
+            initialize.side_effect = lambda **kwargs: events.append(kwargs["backend"])
+            destroy.side_effect = lambda: events.append("destroy")
+            with self.assertRaisesRegex(ValueError, "one visible"):
+                with _world("cuda:0"):
+                    self.fail("Explicit ordinal under torchrun")
+            self.assertEqual(events, [])
+            with self.assertRaisesRegex(RuntimeError, "trial"):
+                with _world("cuda") as rank:
+                    self.assertEqual(rank, 1)
+                    raise RuntimeError("trial")
+            device.assert_called_once_with(1)
+            self.assertEqual(events, ["device", "prepare", "nccl", "destroy"])
 
     def test_builtin_filter_uses_workload_ids_and_respects_custom_candidates(self):
         data = json.loads((ROOT / DEFAULTS).read_text(encoding="utf-8"))
@@ -81,13 +116,23 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         args = ("run", "--builtin", "--warmup", "0", "--repeats", "1")
         body = json.loads(self.invoke(*args))
         rows = json.loads(self.invoke("list", "--builtin", "--format", "json"))
-        self.assertEqual([r["label"] for r in body["reports"]], [r["label"] for r in rows])
+        self.assertEqual([r["label"] for r in body["reports"]], [r["label"] for r in rows if not r.get("distributed")])
         self.assertTrue(all(r["conditions"]["verify_timed"] for r in body["reports"]))
         overridden = json.loads(self.invoke(*args, "--name", "causal_attention_training",
                                             "--override", '{"parameters":{"num_heads":2,"hidden_size":16}}'))
         report, = overridden["reports"]
         self.assertEqual(report["conditions"]["shape"], [2, 8, 16])
         self.assertEqual(report["conditions"]["num_heads"], 2)
+
+    def test_group_settings_are_checked_before_opening_the_world(self):
+        with patch("scripts.benchmark._world", side_effect=AssertionError):
+            with patch("tierweave.benchmarking.run_manifest", side_effect=AssertionError):
+                self.assertEqual(self.invoke("run", "--builtin", "--name", "all_reduce", expected=1), "")
+            for invalid in ({"parameters": {"async_op": 1}}, {"parameters": {"root": -1}},
+                            {"candidates": ["torch_all_reduce"]}, {"parameters": {"dtype": "unknown"}}):
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(self.invoke("run", "--builtin", "--distributed", "--name", "reduce",
+                                                 "--override", json.dumps(invalid), expected=1), "")
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_optimizer_declaration_runs_in_both_builtin_and_custom_manifests(self):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+from pathlib import Path
 import re
 from types import MappingProxyType
 from typing import Mapping
@@ -31,6 +32,14 @@ def _object(items):
             raise ValueError(f"Duplicate benchmark field {key!r}")
         result[key] = value
     return result
+
+
+def read_manifest(path: str | Path) -> dict:
+    """Read a single data-only snapshot for validation and subsequent execution."""
+    document = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_object)
+    if type(document) is not dict:
+        raise ValueError("Expected a benchmark manifest object")
+    return document
 
 
 def _fields(record, expected, label):

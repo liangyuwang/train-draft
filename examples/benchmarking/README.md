@@ -17,8 +17,12 @@ python scripts/benchmark.py run --builtin --name rms_norm_training --override '{
 python scripts/benchmark.py run --builtin --name causal_attention_training --override '{"parameters":{"dtype":"bfloat16","reference_dtype":"float32","performance_baseline":"sdpa"}}' --format text
 ```
 
-With no file, `--builtin` discovers four [optimizer comparisons](../../tierweave/training/optimizers/README.md#built-in-comparisons)
-and nine [GPT component comparisons](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison).
+With no file, `list --builtin` discovers four [optimizer comparisons](../../tierweave/training/optimizers/README.md#built-in-comparisons),
+nine [GPT component comparisons](../../tierweave/modeling/gpt/components/README.md#declare-a-built-in-comparison)
+and fourteen [communication comparisons](../../tierweave/communication/README.md#built-in-comparisons).
+The single-process default run selects the GPT and optimizer comparisons.
+Launch the [communication cases](../../docs/benchmarking.md#compare-communication-primitives)
+on two CPU ranks with `torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run --builtin --distributed --format text`.
 The optimizer calculations cover directions, candidate states, private CPU
 AdamW writes and local gradient statistics. The separate `adamw_update`
 example includes store versions and step counters.

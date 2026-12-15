@@ -21,6 +21,7 @@ from typing import Any, Mapping
 from ...core.communication import GroupSpec
 from ..contracts import CommunicationConditions, CommunicationImplementation
 from ..catalog import register_communication_implementation, resolve_registered_implementation
+from ..comparisons import Plan, Trial, comparison
 
 
 _SYNCHRONOUS = {"async_with_compute_stream": False, "allocate_on_comm_stream": False,
@@ -186,6 +187,215 @@ def bind_deep_ep(buffer: Any, *, group_spec: GroupSpec, num_experts: int,
     bound = BoundDeepEPRouting(buffer, group, buffer_group, runtime, group_spec, num_experts, max_tokens_per_rank,
                               expert_alignment, dispatch, combine, Dispatch.apply, Combine.apply, signature)
     return bound
+
+
+_ROUTING_DEFAULTS = dict(rows=8, columns=128, dtype="bfloat16", experts_per_rank=2, top_k=2, expert_alignment=16)
+
+
+@comparison("dispatch", requires_buffer=True, **_ROUTING_DEFAULTS)
+def _dispatch_inputs(**settings):
+    return _routing_inputs("dispatch", **settings)
+
+
+@comparison("combine", requires_buffer=True, **_ROUTING_DEFAULTS)
+def _combine_inputs(**settings):
+    return _routing_inputs("combine", **settings)
+
+
+def _routing_inputs(operation, *, rows, columns, dtype, experts_per_rank, top_k, expert_alignment):
+    """Exercise the expanded protocol and its first-order adjoint without expert computation."""
+    if dtype != "bfloat16":
+        raise ValueError("Expanded routing requires bfloat16 payloads")
+    if any(type(n) is not int or n < 1 for n in (experts_per_rank, top_k, expert_alignment)):
+        raise ValueError("experts_per_rank, top_k and expert_alignment must be positive integers")
+    dispatch = operation == "dispatch"
+    shape = (rows, columns)
+
+    def routes(ctx):
+        import torch
+
+        count = ctx.size * rows * top_k
+        if top_k > experts_per_rank * ctx.size or count > 2**24:
+            raise ValueError("Routing needs distinct experts per token and exactly representable FP32 route labels")
+        # Distinct dyadic gates label source rank, token and slot without changing the BF16 payload.
+        slots = torch.arange(count, device=ctx.device).reshape(-1, top_k)
+        ids = (slots[:, :1] // top_k + slots[:1]) % (experts_per_rank * ctx.size)
+        weights = (slots + 1).to(ctx.dtype if ctx.high else torch.float32) / (1 << count.bit_length())
+        local = ids.flatten().argsort(stable=True)
+        local = local[ids.flatten()[local] // experts_per_rank == ctx.rank]
+        return ids, weights, local
+
+    def payload(ctx):
+        import torch
+
+        return torch.cat([ctx.tensor(rank, shape, stream=int(not dispatch)) for rank in range(ctx.size)])
+
+    def experts(ctx, local):
+        import torch
+
+        values = [ctx.source_values(rank, (rows, top_k, columns)) for rank in range(ctx.size)]
+        return torch.cat(values).flatten(0, 1)[local]
+
+    def own(ctx):
+        return slice(ctx.rank * rows, (ctx.rank + 1) * rows)
+
+    def reference(ctx):
+        _, weights, local = routes(ctx)
+        tokens = payload(ctx)
+        if dispatch:
+            return dict(output=tokens[local // top_k], weights=weights.flatten()[local],
+                        input_gradient=tokens[own(ctx)] * top_k, gate_gradient=weights[own(ctx)])
+        return dict(output=ctx.tensor(ctx.rank, (rows, top_k, columns)).sum(1),
+                    input_gradient=tokens[local // top_k])
+
+    def formula(ctx):
+        import torch
+
+        ids, weights, _ = routes(ctx)
+        tokens = payload(ctx)
+        # Enumerate each expert independently and accumulate its reverse routes.
+        first = ctx.rank * experts_per_rank
+        selected = [(ids == e).nonzero() for e in range(ctx.size * experts_per_rank)]
+        token, slot = torch.cat(selected[first:first + experts_per_rank]).unbind(1)
+        if dispatch:
+            source, choice = torch.cat(selected).unbind(1)
+            gradient = torch.zeros_like(tokens).index_add_(0, source, tokens[source])
+            gates = torch.zeros_like(weights)
+            gates[source, choice] = weights[source, choice]
+            return dict(output=tokens[token], weights=weights[token, slot],
+                        input_gradient=gradient[own(ctx)], gate_gradient=gates[own(ctx)])
+        return dict(output=sum(ctx.tensor(ctx.rank, (rows, top_k, columns)).unbind(1)), input_gradient=tokens[token])
+
+    def functional(ctx):
+        import torch
+
+        ids, weights, local = routes(ctx)
+        tokens = ctx.tensor(ctx.rank, shape, stream=int(not dispatch))
+        # Gather padded local segments, then invert the expert permutation for this token owner.
+        counts = (ids.flatten() // experts_per_rank).bincount(minlength=ctx.size).tolist()
+        inverse = ids.flatten().argsort(stable=True).argsort().view_as(ids)[own(ctx)]
+
+        def expand(value):
+            return torch.cat(ctx.gather(value))[local // top_k]
+
+        def restore(value):
+            padded = value.new_zeros((max(counts), *value.shape[1:]))
+            padded[:value.shape[0]].copy_(value)
+            parts = ctx.gather(padded)
+            return torch.cat([part[:n] for part, n in zip(parts, counts, strict=True)])[inverse]
+
+        if dispatch:
+            supplied = ctx.track(weights[own(ctx)])
+
+            def run():
+                output = expand(tokens)
+                gates = torch.cat(ctx.gather(supplied)).flatten()[local]
+                return dict(output=output, weights=gates, input_gradient=restore(output).sum(1),
+                            gate_gradient=restore(gates))
+        else:
+            values = ctx.track(experts(ctx, local))
+
+            def run():
+                return dict(output=restore(values).sum(1), input_gradient=expand(tokens))
+
+        return Trial(run)
+
+    def prepare(ctx):
+        import torch
+        import torch.distributed as dist
+
+        buffer = ctx.buffer
+        if buffer is None:
+            return "Expanded routing requires a caller-owned DeepEP EPBuffer"
+        try:
+            import deep_ep
+        except ImportError:
+            return "Expanded routing requires DeepEP V2.6"
+        if (not hasattr(deep_ep, "EPBuffer") or not isinstance(buffer, deep_ep.EPBuffer)
+                or (dist.group.WORLD if buffer.group is None else buffer.group) is not ctx.group
+                or getattr(buffer, "runtime", None) is None):
+            return "Expected a live EPBuffer bound to the measurement group"
+        minimum = buffer.get_buffer_size_hint(ctx.group, rows, columns, num_topk=top_k, use_fp8_dispatch=False,
+                                              allow_hybrid_mode=buffer.allow_hybrid_mode,
+                                              allow_multiple_reduction=buffer.allow_multiple_reduction)
+        if buffer.num_bytes < minimum:
+            return "EPBuffer is smaller than the declared routing payload"
+        bound = bind_deep_ep(buffer, group_spec=ctx.spec, num_experts=experts_per_rank * ctx.size,
+                            max_tokens_per_rank=rows, expert_alignment=expert_alignment,
+                            implementations={operation: ctx.name})
+        ids, weights, local = routes(ctx)
+        indices = ctx.track(ids[own(ctx)].to(deep_ep.topk_idx_t))
+        gates = ctx.track(weights[own(ctx)]).requires_grad_(dispatch)
+        tokens = ctx.tensor(ctx.rank, shape, stream=int(not dispatch)).requires_grad_(dispatch)
+        counts = ids.flatten()[local].remainder(experts_per_rank).bincount(minlength=experts_per_rank).tolist()
+        # The logical counts determine the aligned intervals independently of the returned handle.
+        segments, length = [], 0
+        for count in counts:
+            end = length + count
+            segments.append((length, end))
+            length = (end + expert_alignment - 1) // expert_alignment * expert_alignment
+        padding = torch.ones(length, device="cpu", dtype=torch.bool)
+        for start, end in segments:
+            padding[start:end] = False
+        padding = padding.to(ctx.device)
+
+        def check_payload(received):
+            if received.shape != (length, columns):
+                raise ValueError("Expanded routing returned an invalid padded layout")
+            if received[padding].count_nonzero().item():
+                raise ValueError("Expanded dispatch did not zero payload padding")
+
+        def canonical(received, routed, handle):
+            check_payload(received)
+            if handle.psum_num_recv_tokens_per_expert.tolist() != [end for _, end in segments]:
+                raise ValueError("Unexpected number of routes for a local expert")
+            if routed.shape != (length,):
+                raise ValueError("Expanded routing returned an invalid padded layout")
+            return torch.cat([routed[start:end].argsort() + start for start, end in segments])
+
+        if dispatch:
+            def run():
+                received, routed, handle = bound.dispatch(tokens, indices, gates)
+                # Padding gates are unspecified, so never forward them to the inverse transport.
+                cotangents = (received.detach(), routed.detach().masked_fill(padding, 0))
+                dx, dw = torch.autograd.grad((received, routed), (tokens, gates), cotangents)
+                return received, routed, handle, dx, dw
+
+            def observe(sample):
+                received, routed, handle, dx, dw = sample
+                order = canonical(received, routed, handle)
+                return dict(output=received[order], weights=routed[order], input_gradient=dx, gate_gradient=dw)
+
+            return Trial(run, observe=observe)
+
+        # Only combine and its cached inverse are timed. Prepare the native handle once, after admission.
+        handle = order = values = None
+
+        def start():
+            nonlocal handle, order, values
+            received, routed, handle = bound.dispatch(tokens, indices, gates)
+            ctx.check_inputs()
+            order = canonical(received, routed, handle)
+            if not torch.equal(routed[order], weights.flatten()[local]):
+                raise ValueError("Dispatch returned unexpected routes for the combine handle")
+            padded = torch.zeros_like(received)
+            padded[order] = experts(ctx, local)
+            values = ctx.track(padded).requires_grad_()
+
+        def run():
+            output = bound.combine(values, handle)
+            gradient, = torch.autograd.grad(output, values, tokens)
+            return output, gradient
+
+        def observe(sample):
+            output, gradient = sample
+            check_payload(gradient)
+            return dict(output=output, input_gradient=gradient[order])
+
+        return Trial(run, start=start, observe=observe)
+
+    extra = {"weights": "float32", "gate_gradient": "float32"} if dispatch else {}
+    return Plan(reference, formula, prepare, functional=functional, extra_dtypes=extra, bind_group=False)
 
 
 __all__ = ("BoundDeepEPRouting", "bind_deep_ep")

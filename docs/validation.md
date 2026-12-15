@@ -1,5 +1,49 @@
 # Validation boundaries
 
+## Built-in communication comparisons
+
+On 2026-12-15 the [group comparisons](benchmarking.md#compare-communication-primitives)
+ran on macOS arm64 with Python 3.11.10, PyTorch 2.5.1 and one CPU thread
+per process. Without site packages the CLI listed 27 built-in experiments,
+including 14 communication operations with 16 registered candidates.
+All 13 single-process defaults and 23 mixed-suite points still passed.
+CPU/Gloo discovery passed 2,885 of 2,936 tests with the same 51 skips
+as before the change. All 196 focused tests passed. Without site packages,
+152 passed and 44 skipped.
+
+- Two Gloo ranks under `torchrun` passed all ten applicable default
+  operations at seed 2026, one warmup and two verified samples.
+  The native tensor gather and native reduce-scatter were ineligible.
+  Their explicitly named Gloo alternatives passed. A separate Gloo run
+  selecting only `combine` returned a failing exit status as expected.
+  Its timed reference passed, but the DeepEP candidate was ineligible
+  and the report assigned no speedup.
+- A three-rank Gloo sweep used seed 2^63−1, one warmup and two verified
+  samples. It covered all nine ordinary payload dtypes, four floating
+  dtypes for differentiable exchange, SUM and MAX, root 2, equal and
+  variable splits including empty blocks, and synchronous and asynchronous
+  completion where supported. All 145 references and 290 eligible timed
+  results passed exact comparisons. There were 36 NCCL-only exclusions.
+- [Integration tests](../tests/test_communication_benchmark.py) checked
+  borrowed WORLD, a noncontiguous subgroup with global ranks 0 and 2,
+  and additional Gloo barrier and batch providers.
+  [Coordination tests](../tests/test_benchmark_groups.py) covered different
+  slowest ranks per sample, rank-local observation and cleanup failures,
+  mismatched plans and preparation exclusions.
+  The [exchange tests](../tests/test_communication_exchange_comparisons.py)
+  verified inverse splits and receiver cotangents with numbered rows.
+- A separate two-rank BF16 all-reduce probe registered an alternative
+  provider. It joined discovery and passed. Corrupting rank 1 alone
+  disqualified the measurement on both ranks. Different provider signatures
+  under the same candidate name failed agreement before execution.
+- The Gloo transport references also exercised the four GPU-only operations.
+  The [routing tests](../tests/test_communication_routing_comparisons.py)
+  used a CPU buffer substitute for padding, handle reuse, input mutation
+  and first-order gradients. The [CLI tests](../tests/test_benchmark_suite_cli.py)
+  checked NCCL setup order and cleanup with test doubles.
+  No GPU, NCCL or native DeepEP implementation ran. These checks
+  establish no throughput or overlap claim.
+
 ## Built-in optimizer comparisons
 
 On 2026-12-15 the [four optimizer declarations](../tierweave/training/optimizers/README.md#built-in-comparisons)

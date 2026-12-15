@@ -8,7 +8,7 @@ import json
 import math
 from statistics import median
 from time import perf_counter
-from typing import Any, ContextManager
+from typing import Any, ContextManager, Protocol
 
 
 class BenchmarkNotApplicable(Exception):
@@ -117,6 +117,15 @@ class PreparedBenchmark:
 _Compare = Callable[[Any, Any], Sequence[AccuracyCheck]]
 
 
+class _Participants(Protocol):
+    """Coordinate a common trial order and collect results outside measured work."""
+
+    def agree(self, case: BenchmarkCase, names: tuple[str, ...], warmup: int,
+              repeats: int, verify_timed: bool) -> Mapping[str, Any]: ...
+
+    def summarize(self, result: BenchmarkResult) -> BenchmarkResult: ...
+
+
 @dataclass(frozen=True)
 class BenchmarkCase:
     """The owner defines numerical checks for each side of a comparison.
@@ -142,6 +151,7 @@ class BenchmarkCase:
     performance_baseline: str | None = None
     prepare_reference: Callable[[], ContextManager[PreparedBenchmark]] | None = None
     timed_reference: str | None = None
+    participants: _Participants | None = None
 
 
 @dataclass(frozen=True)
@@ -415,9 +425,17 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
         baseline = case.reference
     if baseline is not None:
         _text(baseline, "performance_baseline")
-        if baseline not in timed:
-            raise ValueError(f"performance_baseline must name a timed implementation, got {baseline!r}")
     conditions = _report_conditions(case.conditions, verify_timed)
+    if case.participants is not None:
+        try:
+            conditions.update(case.participants.agree(case, names, warmup, repeats, verify_timed))
+        except (BenchmarkNotApplicable, BenchmarkUnavailable) as exc:
+            return BenchmarkReport.excluded(exc, case=case.name, reference=case.reference, variable=case.variable,
+                                            candidates=names, conditions=conditions, warmup=warmup, repeats=repeats,
+                                            verify_timed=verify_timed, performance_baseline=baseline)
+    # Agree on selection first so one rank cannot reject a missing baseline while peers enter preparation.
+    if baseline is not None and baseline not in timed:
+        raise ValueError(f"performance_baseline must name a timed implementation, got {baseline!r}")
     results = []
     reference = None
     for name in (case.reference, *names):
@@ -425,6 +443,8 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
             results.append(_not_run(name, results[0]))
             continue
         result, reference = _measure_candidate(case, name, warmup, repeats, reference, verify_timed=verify_timed)
+        if case.participants is not None:
+            result = case.participants.summarize(result)
         results.append(result)
     return BenchmarkReport(case.name, case.reference, case.variable, conditions, case.timing_scope,
                            warmup, repeats, tuple(results), baseline)

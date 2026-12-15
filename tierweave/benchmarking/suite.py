@@ -47,7 +47,7 @@ class BenchmarkSuiteReport:
 
 
 def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int, device: str,
-               warmup: int, repeats: int, verify_timed: bool) -> BenchmarkReport:
+               warmup: int, repeats: int, verify_timed: bool, suite_size: int) -> BenchmarkReport:
     spec = point.definition
     if spec.variable is None:
         comparison = {"baseline": spec.baseline, "candidates": list(spec.candidates)}
@@ -91,6 +91,9 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
                 raise ValueError("Sweep reference and candidate must have distinct names")
             candidates = (case.variable,)
         conditions = {"device": device, **case.conditions, **declared}
+        if case.participants is not None:
+            # Detect unequal schedules even when one is a prefix of the other.
+            conditions["suite_size"] = suite_size
         report = run_benchmark(replace(case, conditions=conditions), candidates,
                                warmup=warmup, repeats=repeats, verify_timed=verify_timed)
     if report is None:
@@ -118,6 +121,6 @@ def run_manifest(path: str | Path | dict, *, registry: BenchmarkRegistry, name: 
     points = registry.resolve(path, name=name, overrides=overrides, workloads=workloads)
     return BenchmarkSuiteReport(tuple(
         _run_point(point, registry, seed=seed, device=device, warmup=warmup, repeats=repeats,
-                   verify_timed=verify_timed)
+                   verify_timed=verify_timed, suite_size=len(seeds) * len(points))
         for seed in seeds for point in points
     ))

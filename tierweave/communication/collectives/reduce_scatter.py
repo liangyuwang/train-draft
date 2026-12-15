@@ -7,7 +7,8 @@ Implementation index (backend/device):
 
 Detailed conditions are registered below using the shared common.py defaults.
 """
-from .common import reduction, register
+from ..comparisons import Plan, Trial, comparison
+from .common import reduction, reduction_equations, register
 
 
 def reduce_scatter(bound, output, input, *, op="sum", async_op=False):
@@ -27,3 +28,20 @@ register("torch_reduce_scatter", "reduce_scatter", reduce_scatter, backends=("nc
 register("torch_all_reduce_slice", "reduce_scatter", all_reduce_slice, reductions=("sum", "max"),
          async_modes=(False,), default=False,
          constraints=("Explicit all-reduce followed by group-local rank slice; allocates an input-sized clone.",))
+
+
+@comparison("reduce_scatter", rows=8, columns=16, dtype="float32", reduction="sum", async_op=False)
+def _reduce_scatter_inputs(*, rows, columns, dtype, reduction, async_op):
+    reference, formula, functional = reduction_equations(rows, columns, reduction, scatter=True)
+
+    def prepare(ctx):
+        tensor = ctx.tensor(ctx.rank, (rows * ctx.size, columns))
+        output = ctx.output((rows, columns))
+
+        def run():
+            ctx.wait(ctx.bound.reduce_scatter_tensor(output, tensor, op=reduction, async_op=async_op))
+            return {"output": output}
+
+        return Trial(run)
+
+    return Plan(reference, formula, prepare, functional, reduction=reduction, async_op=async_op)

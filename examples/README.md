@@ -54,7 +54,8 @@ torchrun --standalone --nproc-per-node=4 -m examples.inference.generate \
 
 ### Benchmarking
 
-Use `--builtin` to [list or run GPT and optimizer comparisons](benchmarking/README.md#run-the-built-in-comparisons).
+Use `--builtin` to [list GPT, optimizer and communication comparisons](benchmarking/README.md#run-the-built-in-comparisons).
+Run communication cases with `--distributed` under `torchrun`.
 Compare eager attention and SDPA in a nanoGPT forward and backward pass.
 The [workload](benchmarking/workloads/nanogpt.py) reuses the
 [smoke model](model/nanogpt/configs/smoke.json) and the [training data

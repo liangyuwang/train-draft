@@ -15,6 +15,8 @@ For the subdirectory guides, see [transport backends](backends/README.md) and
 | [catalog.py](catalog.py) | Inert registration storage used by implementation modules |
 | [registry.py](registry.py) | Builtin loading, metadata listing/filtering and explicit selection |
 | [binding.py](binding.py) | Immutable per-group selections and dynamic payload validation |
+| [comparisons.py](comparisons.py) | Operation-owned comparison declarations, local equations and trial contracts |
+| [group_inputs.py](group_inputs.py) | Discover candidates, validate settings and prepare private rank-local operands |
 | [backends/torch_distributed.py](backends/torch_distributed.py) | Shared NCCL/Gloo declarations, device defaults/placement, explicit availability probes and native group lifecycle |
 | [backends/nccl.py](backends/nccl.py) | NCCL version/initialization evidence and native coalescing API/hook checks |
 | [collectives/all_reduce.py](collectives/all_reduce.py) | Reduction result delivered to every group rank |
@@ -123,6 +125,74 @@ swapped under an existing forward. A distinct executable registration is needed
 to compare another forward/backward pair. The initial functional gather
 declaration excludes Gloo's subgroup backward; CP's explicit exchange-based
 recipe remains available in modeling.
+
+## Built-in comparisons
+
+Each [collective family](collectives/README.md) declares its own defaults,
+logical reference, independent equation and measured implementations with
+`@comparison`. The [discovery API](../benchmarking/README.md#compare-process-groups)
+joins these recipes to the current registration catalogue by operation.
+An implementation matching the operation's differentiation contract joins
+the next discovery snapshot when its name is a manifest identifier (dot-separated
+lowercase segments starting with a letter, with digits and underscores allowed).
+`functional`, `functional.float32` and `functional.float64` are reserved.
+Other names remain available through the communication registry.
+The workload ID is
+`communication.<operation>`. Use the operation name alone with the
+[command line](../../docs/benchmarking.md#compare-communication-primitives).
+
+| Operations | Input and completed result |
+| --- | --- |
+| `all_reduce`, `reduce` | Reduce each rank's matrix by `sum` or `max`. Only the destination of `reduce` has a defined result. |
+| `broadcast` | Deliver one source matrix to all participants. |
+| `all_gather`, `all_gather_into_tensor` | Check ordered list pieces or contiguous concatenation. Each input has `rows` rows. |
+| `reduce_scatter` | Reduce a concatenation of group-sized input blocks. Each rank owns one block of `rows` rows. |
+| `all_to_all` | Exchange equal or variable row counts. Check source order and the local receive size. |
+| `differentiable_all_gather`, `differentiable_all_to_all` | Include the provider's backward communication and verify the input gradient against all receivers' cotangents. |
+| `p2p` | Send to the next member and receive from the previous member in a ring. Join every returned Work. |
+| `barrier` | Complete a group synchronization. There is no numerical payload. |
+| `collective_batch` | Submit homogeneous ordered calls, join aggregate Work and check each defined member against separately completed calls. |
+| `dispatch`, `combine` | Check expanded token routing and its first-order adjoint. Compare within each expert by a unique FP32 route label, verify padding and exclude initial handle creation from combine timing. |
+
+### Payload and transport settings
+
+- Matrix dimensions `rows` and `columns` are positive integers, default 8 and 16.
+  `dtype` defaults to `float32`. Ordinary payloads also accept `float16`,
+  `bfloat16`, `float64`, `int8`, `uint8`, `int32`, `int64` and `bool`.
+  Differentiable calls require floating-point tensors. Barrier has no payload settings.
+- `reduction` defaults to `sum` and also accepts `max`. `root` is a zero-based
+  index in the group, default 0. The comparison maps it to a global rank
+  before a rooted call. The same mapping applies to ring peers.
+- `split_mode` defaults to `equal`, with `rows` per peer. In `variable`
+  mode every sender except the last redirects one row of its own block to
+  the next rank. This covers unequal receive totals and empty blocks at
+  `rows=1`. The backward comparison inverts these splits.
+- Where selectable, `async_op` defaults to `false`. Setting it to `true`
+  measures submission through completion. P2P and batches always wait for
+  Work. Autograd pairs use their joined protocol. Ineligible registered
+  implementations report an exclusion, including synchronous-only alternatives.
+- A batch has `batch_size` members (integer ≥ 2, default 2). Choose
+  `kind` from `all_reduce_sum` (default), `all_reduce_max`, `reduce`
+  and `broadcast`. Only the last two use `root`. The built-in native
+  path requires the NCCL manager and group hooks.
+- Routing defaults to 8 tokens, 128 columns, BF16 payloads, 2 experts per
+  rank, `top_k=2` and `expert_alignment=16`. `experts_per_rank`, `top_k`
+  and `expert_alignment` are positive integers. Select at most the total
+  expert count and at most 2^24 expanded routes across the group so every
+  slot has a distinct FP32 label. For native execution pass a live
+  DeepEP V2.6 `buffer` to `case` in Python, sized for that group and payload.
+  The caller retains ownership throughout the run. The comparison checks
+  zero padding in dispatched payloads, masks undefined gate padding before
+  backward and restores the input tensors between samples.
+
+Each source uses a private generator keyed by seed, group index and operand
+stream. Small integer-valued data allows exact checks for movement, rank
+order and typical reductions. Floating-point references promote the stored
+values to FP64 by default. Integer and boolean results retain their dtype.
+All checks use zero tolerance. Larger reductions may exhibit actual rounding
+or integer wraparound at the configured dtype. A timed `functional` call
+uses real transport, usually a list gather plus local math. It may require
+group-sized temporary storage. The logical CPU calculation has no timing.
 
 ## Extensions and profiling boundaries
 

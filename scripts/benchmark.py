@@ -2,6 +2,7 @@
 
     python scripts/benchmark.py list
     python scripts/benchmark.py run --builtin --format text
+    torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run --builtin --distributed --format text
     python scripts/benchmark.py run --name nanogpt_training --format text
     python scripts/benchmark.py run --name weight_prefetch --override '{"variable":{"engine.prefetch_depth":[1,3]}}'
     python scripts/benchmark.py rms-norm --shape 2 8 64
@@ -14,10 +15,12 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, redirect_stdout
+from contextlib import contextmanager, ExitStack, redirect_stdout
 from dataclasses import replace
+from datetime import timedelta
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -31,10 +34,11 @@ def arguments(argv=None):
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="case", required=True)
-    builtin_help = "Use component and optimizer defaults or select built-in workloads from a supplied manifest"
+    builtin_help = "Select declared component, optimizer and communication benchmarks"
     manifest_help = "Defaults to built-in declarations with --builtin, otherwise examples/benchmarking/defaults.json"
     listing = commands.add_parser("list", help="Validate and list built-in, example or custom experiments")
     listing.add_argument("--builtin", action="store_true", help=builtin_help)
+    listing.add_argument("--distributed", action="store_true", help="List group comparisons only")
     listing.add_argument("--format", choices=("text", "json"), default="text")
     listing.add_argument("manifest", nargs="?", type=Path, help=manifest_help)
     options = commands.add_parser("options", help="Inspect training options or compare two JSON configurations")
@@ -58,6 +62,8 @@ def arguments(argv=None):
         command.add_argument("--format", choices=("text", "json"), default="json")
         if name == "run":
             command.add_argument("--builtin", action="store_true", help=builtin_help)
+            command.add_argument("--distributed", action="store_true",
+                                 help="Measure group comparisons under torchrun with at least two ranks")
             command.add_argument("manifest", nargs="?", type=Path, help=manifest_help)
             command.add_argument("--override", help="JSON replacements for fields of a single named experiment")
             command.add_argument("--name", help="Run one named experiment, including every sweep value")
@@ -185,31 +191,76 @@ def _interactive(args):
     raise ValueError(f"Unknown interactive benchmark {args.case!r}")
 
 
-def _experiments(args):
-    from tierweave.benchmarking import BenchmarkRegistry, list_benchmarks, register_benchmarks, run_manifest
-    from tierweave.modeling import gpt
+@contextmanager
+def _world(device):
+    """Only an explicit distributed run may initialize a world. Leave borrowed groups intact."""
+    import torch
+    import torch.distributed as dist
+    from tierweave.communication.backends.torch_distributed import default_group_backend, validate_group_backend
 
-    sources = [gpt]
-    if args.builtin:
+    if dist.is_initialized():
+        yield dist.get_rank()
+        return
+    if int(os.environ.get("WORLD_SIZE", "1")) < 2 or "RANK" not in os.environ:
+        raise ValueError("Use torchrun with at least two ranks for --distributed")
+    backend = validate_group_backend(default_group_backend(device.split(":")[0]))
+    with ExitStack() as stack:
+        if backend == "nccl":
+            from tierweave.communication.backends.nccl import prepare_nccl_environment
+
+            local = int(os.environ["LOCAL_RANK"])
+            if device != "cuda" or not 0 <= local < torch.cuda.device_count():
+                raise ValueError("Use --device cuda and one visible CUDA device per local rank")
+            stack.enter_context(torch.cuda.device(local))
+            prepare_nccl_environment()
+        dist.init_process_group(backend=backend, timeout=timedelta(seconds=120))
+        stack.callback(dist.destroy_process_group)
+        yield dist.get_rank()
+
+
+def _experiments(args):
+    from tierweave import communication
+    from tierweave.benchmarking import (
+        BenchmarkRegistry, GroupBenchmark, list_benchmarks, register_benchmarks, run_manifest,
+    )
+    from tierweave.benchmarking.schema import read_manifest
+
+    sources = [communication]
+    builtin = args.builtin or args.distributed
+    if args.builtin and not args.distributed:
         # A standalone model checkout may omit the training layer altogether.
         from importlib.util import find_spec
+        from tierweave.modeling import gpt
+
+        sources.insert(0, gpt)
         if find_spec("tierweave.training") is not None:
             from tierweave.training import optimizers
 
             sources.append(optimizers)
-    if args.builtin and args.manifest is None:
+    if builtin and args.manifest is None:
         registry = BenchmarkRegistry()
         benchmarks = [item for source in sources for item in register_benchmarks(registry, source)]
+        if args.case == "run" and args.name is None:
+            # Preserve the single-process defaults. A distributed default run
+            # uses only operations with a candidate for the requested backend.
+            if args.distributed:
+                from tierweave.communication.backends.torch_distributed import default_group_backend
+
+                backend = default_group_backend(args.device.split(":")[0])
+                benchmarks = [item for item in benchmarks if backend in item.declaration.backends
+                              and not item.declaration.requires_buffer]
+            else:
+                benchmarks = [item for item in benchmarks if not isinstance(item, GroupBenchmark)]
         manifest = {"schema_version": 1, "benchmarks": [bench.default_experiment() for bench in benchmarks]}
         label = "builtin"
     else:
         from examples.benchmarking.catalog import DEFAULTS, build_registry
 
         registry = build_registry()
-        manifest = args.manifest or DEFAULTS
+        manifest = read_manifest(args.manifest or DEFAULTS)
         label = str(args.manifest) if args.manifest else DEFAULTS.relative_to(ROOT).as_posix()
-        benchmarks = [item for source in sources for item in list_benchmarks(source)] if args.builtin else ()
-    workloads = {bench.workload: bench for bench in benchmarks} if args.builtin else None
+        benchmarks = [item for source in sources for item in list_benchmarks(source)] if builtin else ()
+    workloads = {bench.workload: bench for bench in benchmarks} if builtin else None
     if args.case == "list":
         items = []
         for point in registry.resolve(manifest, workloads=workloads):
@@ -218,18 +269,32 @@ def _experiments(args):
             if workloads is not None:
                 bench = workloads[spec.workload]
                 row.update(operation=bench.operation, reference=bench.reference, candidates=list(spec.candidates))
+                if isinstance(bench, GroupBenchmark):
+                    row.update(distributed=True, backends=list(bench.declaration.backends),
+                               requires_buffer=bench.declaration.requires_buffer)
             items.append(row)
         if args.format == "json":
             return True, items
-        if args.builtin:
+        if builtin:
             return True, "\n".join(f"{row['manifest']}  {row['label']}  {row['workload']}  "
                                    f"{row['reference']} -> {', '.join(row['candidates'])}" for row in items)
         return True, "\n".join(f"{row['manifest']}  {row['label']}" for row in items)
 
+    selected = registry.resolve(manifest, name=args.name, overrides=args.override, workloads=workloads)
+    if not args.distributed:
+        groups = {item.workload for item in list_benchmarks(communication)}
+        if any(point.definition.workload in groups for point in selected):
+            raise ValueError("Group measurements require --distributed on all participating ranks")
     source = source_metadata(ROOT)
-    result = run_manifest(manifest, registry=registry, name=args.name, overrides=args.override, workloads=workloads,
-                          seeds=(args.seed,), device=args.device, warmup=args.warmup,
-                          repeats=args.repeats, verify_timed=True)
+    with ExitStack() as stack:
+        rank = 0
+        if args.distributed:
+            rank = stack.enter_context(_world(args.device))
+        result = run_manifest(manifest, registry=registry, name=args.name, overrides=args.override, workloads=workloads,
+                              seeds=(args.seed,), device=args.device, warmup=args.warmup,
+                              repeats=args.repeats, verify_timed=True)
+    if rank:
+        return result.passed, None
     if args.format == "text":
         return result.passed, "development  " + result.format_text()
     body = result.to_dict()
@@ -247,7 +312,8 @@ def main(argv=None) -> int:
         if args.case in ("list", "run"):
             with redirect_stdout(sys.stderr):
                 passed, result = _experiments(args)
-            print(result if args.format == "text" else json.dumps(result, allow_nan=False))
+            if result is not None:
+                print(result if args.format == "text" else json.dumps(result, allow_nan=False))
             return int(not passed)
 
         if args.case == "options":

@@ -4,11 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
+from .groups import group_case, logical_group_outputs
 from .modules import ModuleSource, activation_shape, local_module_case
 from .registry import BenchmarkPoint, BenchmarkRegistry
 from .runner import BenchmarkCase
 from .schema import Scalar, _identifier
 from .tensors import tensor_case
+from .torch_support import validate_device
 
 
 class _Declaration(Protocol):
@@ -36,6 +38,10 @@ class _TensorDeclaration(_Declaration, Protocol):
 
 class _TensorSource(Protocol):
     def list_tensor_benchmarks(self) -> tuple[_TensorDeclaration, ...]: ...
+
+
+class _GroupSource(Protocol):
+    def list_group_benchmarks(self) -> tuple[_TensorDeclaration, ...]: ...
 
 
 class _Comparison:
@@ -171,8 +177,7 @@ class ModuleBenchmark(_Comparison):
 
 
 @dataclass(frozen=True)
-class TensorBenchmark(_Comparison):
-    """A named tensor calculation with independently checked logical results."""
+class _NamedComparison(_Comparison):
 
     declaration: _TensorDeclaration
 
@@ -186,6 +191,11 @@ class TensorBenchmark(_Comparison):
 
     def _from_parameters(self, parameters, **settings):
         return self.case(**parameters, **settings)
+
+
+@dataclass(frozen=True)
+class TensorBenchmark(_NamedComparison):
+    """A named tensor calculation with independently checked logical results."""
 
     def case(self, *, seed: int = 2026, device: str = "cpu", reference_dtype: str | None = None,
              performance_baseline: str | None = None, **options) -> BenchmarkCase:
@@ -219,8 +229,44 @@ class TensorBenchmark(_Comparison):
         return snapshot
 
 
-Source = ModuleSource | _TensorSource
-Comparison = ModuleBenchmark | TensorBenchmark
+@dataclass(frozen=True)
+class GroupBenchmark(_NamedComparison):
+    """A comparison over an explicitly initialized, caller-owned group."""
+
+    def _setup(self, seed, precision, options):
+        if type(seed) is not int or not 0 <= seed < 2**63:
+            raise ValueError("seed must be an integer in [0, 2**63)")
+        if precision not in ("float32", "float64"):
+            raise ValueError("reference_dtype must be float32 or float64")
+        return self.declaration.inputs(**{**self.declaration.defaults, **options})
+
+    def case(self, *, seed: int = 2026, device: str = "cpu", reference_dtype: str | None = None,
+             performance_baseline: str | None = None, process_group=None, **options) -> BenchmarkCase:
+        """Borrow the given group or WORLD during measurement. Construction is metadata-only."""
+        validate_device(device)
+        if performance_baseline is not None and performance_baseline not in (self.reference, *self.candidates):
+            raise ValueError(f"Unknown performance baseline {performance_baseline!r}")
+        precision = "float64" if reference_dtype is None else reference_dtype
+        setup = self._setup(seed, precision, options)
+        return group_case(operation=self.operation, baseline=self.reference, candidates=self.candidates,
+                          seed=seed, device=device, reference_dtype=precision, process_group=process_group,
+                          performance_baseline=performance_baseline, **setup)
+
+    def reference_outputs(self, *, rank: int = 0, size: int = 2, seed: int = 2026,
+                          reference_dtype: str = "float64", **options) -> dict[str, Any]:
+        """Evaluate one logical group rank's results on CPU without a process group."""
+        if type(size) is not int or size < 2 or type(rank) is not int or not 0 <= rank < size:
+            raise ValueError("Expected a group-local rank in a group of at least two participants")
+        setup = self._setup(seed, reference_dtype, options)
+        import torch
+
+        with torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
+            trial = setup["prepare"]("reference", None, torch.device("cpu"), rank, size, reference_dtype, seed)
+            return logical_group_outputs(trial, reference_dtype)
+
+
+Source = ModuleSource | _TensorSource | _GroupSource
+Comparison = ModuleBenchmark | TensorBenchmark | GroupBenchmark
 
 
 def _module_benchmarks(source: ModuleSource):
@@ -250,7 +296,9 @@ def _module_benchmarks(source: ModuleSource):
 
 def list_benchmarks(source: Source) -> tuple[Comparison, ...]:
     """Discover comparisons from one explicit source without constructing inputs."""
-    if hasattr(source, "list_tensor_benchmarks"):
+    if hasattr(source, "list_group_benchmarks"):
+        items = (GroupBenchmark(record) for record in source.list_group_benchmarks())
+    elif hasattr(source, "list_tensor_benchmarks"):
         items = (TensorBenchmark(record) for record in source.list_tensor_benchmarks())
     else:
         items = _module_benchmarks(source)
@@ -260,11 +308,11 @@ def list_benchmarks(source: Source) -> tuple[Comparison, ...]:
         workload = _identifier(item.workload)
         declaration = item.declaration
         if workload in benchmarks:
-            raise ValueError(f"Duplicate module workload {workload!r}")
+            raise ValueError(f"Duplicate workload {workload!r}")
         if _identifier(declaration.name) in names:
-            raise ValueError(f"Duplicate module experiment {declaration.name!r}")
+            raise ValueError(f"Duplicate experiment {declaration.name!r}")
         names.add(declaration.name)
-        if isinstance(item, TensorBenchmark):
+        if isinstance(item, _NamedComparison):
             _identifier(item.operation)
             labels = tuple(_identifier(name) for name in (item.reference, *item.candidates))
             if len(labels) < 2 or len(set(labels)) != len(labels):

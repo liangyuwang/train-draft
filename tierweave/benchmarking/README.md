@@ -3,14 +3,15 @@
 Use `run_benchmark` for a single `BenchmarkCase` or `run_manifest` for
 a collection of comparisons. Both work with the installed package and the
 Python standard library. Callers can supply their own workloads or pass a
-component or tensor registry to discover built-in comparisons.
+component, tensor or group registry to discover built-in comparisons.
 The runner imports no model or training code.
 
 | Task | Public entry points | Source |
 | --- | --- | --- |
 | Read an experiment document | `parse_manifest`, `BenchmarkDefinition` | [schema.py](schema.py) |
 | Bind workload IDs and expand sweeps | `BenchmarkRegistry`, `BenchmarkPoint` | [registry.py](registry.py) |
-| Discover comparisons | `list_benchmarks`, `get_benchmark`, `register_benchmarks`, `ModuleBenchmark`, `TensorBenchmark` | [discovery.py](discovery.py) |
+| Discover comparisons | `list_benchmarks`, `get_benchmark`, `register_benchmarks`, `ModuleBenchmark`, `TensorBenchmark`, `GroupBenchmark` | [discovery.py](discovery.py) |
+| Measure completed work across group members | `GroupBenchmark.case`, `GroupBenchmark.reference_outputs` | [groups.py](groups.py) |
 | Compare named tensor results from the same operands | `tensor_case` | [tensors.py](tensors.py) |
 | Prepare local modules with common weights, inputs and gradients | `ModuleSource`, `local_module_case`, `local_contract` | [modules.py](modules.py) |
 | Select a module's local coordinates from complete logical tensors | `project_parameters`, `project_reference` | [projection.py](projection.py) |
@@ -200,6 +201,45 @@ sample and checks for mutation, dtype, placement and nonfinite outputs.
 An operation may explicitly accept nonfinite inputs to evaluate a finite
 flag. Its outputs still must be finite.
 
+## Compare process groups
+
+Pass a source implementing `list_group_benchmarks()` to the same discovery
+functions. For example, check an asymmetric exchange on CPU without a
+distributed runtime, then measure a borrowed group on all participating ranks.
+
+```python
+from tierweave import communication
+from tierweave.benchmarking import get_benchmark, run_benchmark
+
+exchange = get_benchmark(communication, "communication.differentiable_all_to_all")
+settings = dict(rows=1, columns=8, split_mode="variable", seed=42)
+expected = exchange.reference_outputs(rank=0, size=3, **settings)
+assert set(expected) == {"output", "input_gradient"}
+
+def measure(group):
+    case = exchange.case(process_group=group, device="cpu", performance_baseline="functional", **settings)
+    return run_benchmark(case, ["functional", *exchange.candidates], verify_timed=True)
+```
+
+The caller initializes the group (default WORLD) and maintains its lifetime.
+Members call the same cases in the same order. A group has at least two
+members. The default CPU reference evaluates one rank at a time, using
+`reference_dtype="float64"` or optionally `"float32"` for floating-point
+arithmetic. `reference_outputs` takes a group-local `rank` and `size` and
+reconstructs the declared generated inputs. No group is needed to check
+the equations. See [operation settings](../communication/README.md#built-in-comparisons).
+
+Before execution the group checks the settings, selected implementation
+signatures, trial counts and order. Preparation exclusions are collective.
+Reset, votes, validation and summary traffic occur outside the timer.
+Each duration is the maximum completed time across ranks for that sample.
+The report retains one representative output owner's checks, prioritizes
+failed checks and lists all failed global ranks. A non-owner or barrier has
+only a completion check. An invalid result on any rank prevents ranking.
+Diagnostics use bounded JSON packets (64 KiB per rank). The runner never
+exchanges Python objects through pickle. A native transport failure propagates.
+Configure a finite process-group timeout for peers still inside the operation.
+
 ## Binding and configuration
 
 - Each registry belongs to its caller. A document can select only an explicitly
@@ -222,7 +262,7 @@ flag. Its outputs still must be finite.
 - With a named experiment, `overrides` accepts a mapping or JSON string.
   Preserve existing fields and parameter types. A workload can opt into
   additional override keys with `register(..., optional_parameters=...)`.
-  Built-in component and tensor comparisons declare two optional strings,
+  Built-in component, tensor and group comparisons declare two optional strings,
   `reference_dtype` and `performance_baseline`.
   Invalid axes, unknown fields,
   duplicate JSON keys and changes to the workload ID are rejected.

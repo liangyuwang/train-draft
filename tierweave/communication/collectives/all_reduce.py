@@ -5,7 +5,8 @@ Implementation index (backend/device):
 
 Detailed conditions are registered below using the shared common.py defaults.
 """
-from .common import reduction, register
+from ..comparisons import Plan, Trial, comparison
+from .common import reduction, reduction_equations, register
 
 
 def all_reduce(bound, tensor, *, op="sum", async_op=False):
@@ -13,3 +14,19 @@ def all_reduce(bound, tensor, *, op="sum", async_op=False):
 
 
 register("torch_all_reduce", "all_reduce", all_reduce, reductions=("sum", "max"), coalescing=True)
+
+
+@comparison("all_reduce", rows=8, columns=16, dtype="float32", reduction="sum", async_op=False)
+def _all_reduce_inputs(*, rows, columns, dtype, reduction, async_op):
+    reference, formula, functional = reduction_equations(rows, columns, reduction)
+
+    def prepare(ctx):
+        tensor = ctx.inplace((rows, columns))
+
+        def run():
+            ctx.wait(ctx.bound.all_reduce(tensor, op=reduction, async_op=async_op))
+            return {"output": tensor}
+
+        return Trial(run)
+
+    return Plan(reference, formula, prepare, functional, reduction=reduction, async_op=async_op)

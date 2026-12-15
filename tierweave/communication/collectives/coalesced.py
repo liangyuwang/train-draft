@@ -14,7 +14,9 @@ from typing import Any, NamedTuple
 
 from ...core.communication import CommunicationCall
 from ...core.graph import wait_for_works
+from ..backends.nccl import _nccl_version, coalescing_group_error, coalescing_library_error
 from ..catalog import register_communication_implementation
+from ..comparisons import Plan, Trial, comparison
 from ..contracts import CommunicationConditions, CommunicationImplementation
 from .common import DTYPES
 
@@ -102,6 +104,97 @@ register_communication_implementation(CommunicationImplementation(
         "Tensors are contiguous, nonoverlapping CUDA storage on one device and match the declared calls.",
         "Caller verifies native coalescing hooks and retains aggregate Work even when submission reports a failure.",
     )), submit_coalesced_collectives, default=False)
+
+
+def _complete_submission(submission):
+    """Drain even a partially submitted batch before reporting the launch error."""
+    if submission.work is not None:
+        try:
+            wait_for_works((submission.work,))
+        except BaseException as error:
+            if submission.failure is not None:
+                raise submission.failure from error
+            raise
+    if submission.failure is not None:
+        raise submission.failure
+    if submission.work is None:
+        raise RuntimeError("Collective batch returned no aggregate completion")
+
+
+@comparison("collective_batch", rows=8, columns=16, dtype="float32", batch_size=2, kind="all_reduce_sum", root=0)
+def _batch_inputs(*, rows, columns, dtype, batch_size, kind, root):
+    if type(batch_size) is not int or batch_size < 2:
+        raise ValueError("A collective batch requires at least two members")
+    if kind not in ("reduce", "broadcast", "all_reduce_sum", "all_reduce_max"):
+        raise ValueError("Unsupported collective batch kind")
+    rooted = kind in ("reduce", "broadcast")
+    if not rooted and root != 0:
+        raise ValueError("Only rooted batch members can select a root")
+    reduction = {"broadcast": "none", "all_reduce_max": "max"}.get(kind, "sum")
+    shape = (rows, columns)
+
+    def observe(ctx, tensors):
+        import torch
+
+        return {} if kind == "reduce" and ctx.rank != root else {"output": torch.stack(tensors)}
+
+    def reference(ctx):
+        import torch
+
+        def result(index):
+            if kind == "broadcast":
+                return ctx.tensor(root, shape, index)
+            values = torch.stack([ctx.tensor(rank, shape, index) for rank in range(ctx.size)])
+            return values.amax(0) if reduction == "max" else values.sum(0, dtype=ctx.dtype)
+
+        return observe(ctx, [result(i) for i in range(batch_size)])
+
+    def formula(ctx):
+        values = None
+        for rank in range(ctx.size):
+            items = [ctx.tensor(rank, shape, i) for i in range(batch_size)]
+            if kind == "broadcast":
+                if rank == root:
+                    return observe(ctx, items)
+            elif values is None:
+                values = items
+            else:
+                values = [a.maximum(b) if reduction == "max" else a + b for a, b in zip(values, items, strict=True)]
+        return observe(ctx, values)
+
+    def prepare(ctx):
+        import torch
+        import torch.distributed as dist
+
+        native = ctx.name != "functional"
+        if native and ctx.registration.execute is submit_coalesced_collectives:
+            manager = getattr(dist.distributed_c10d, "_coalescing_manager", None)
+            error = (coalescing_group_error(dist.get_backend(ctx.group), ctx.group)
+                     or coalescing_library_error(torch.__version__, _nccl_version(torch), manager))
+            if error:
+                return error
+        target = ctx.spec.ranks[root] if rooted else None
+        tensors = tuple(ctx.inplace(shape, i) for i in range(batch_size))
+        calls = tuple(CommunicationCall(i, ctx.spec.name, kind, shape, dtype, root=target) for i in range(batch_size))
+
+        def run():
+            if native:
+                _complete_submission(ctx.registration.execute(tensors, calls, handle=ctx.group, dist=dist))
+            else:
+                # The unbatched reference completes the same ordered operations.
+                for tensor in tensors:
+                    if kind == "broadcast":
+                        ctx.wait(dist.broadcast(tensor, src=target, group=ctx.group, async_op=True))
+                    elif kind == "reduce":
+                        ctx.wait(dist.reduce(tensor, dst=target, group=ctx.group, async_op=True))
+                    else:
+                        op = dist.ReduceOp.MAX if reduction == "max" else dist.ReduceOp.SUM
+                        ctx.wait(dist.all_reduce(tensor, op=op, group=ctx.group, async_op=True))
+            return tensors
+
+        return Trial(run, observe=lambda values: observe(ctx, values))
+
+    return Plan(reference, formula, prepare, functional=prepare, reduction=reduction, async_op=True, bind_group=False)
 
 
 __all__ = ("CoalescedSubmission", "submit_coalesced_collectives")

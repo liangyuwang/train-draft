@@ -22,6 +22,9 @@ Reduce and all-reduce have different output placement and are separate
 operations. MoE dispatch and combine also have separate semantic identities
 within one routing protocol. Equivalent implementations are compared within an
 operation using matching payload, group, layout and completion conditions.
+Use [built-in comparisons](../README.md#built-in-comparisons) to check
+and measure them. The declaration next to each operation owns its input
+geometry, equations and completion boundary.
 
 Ordinary calls use a prepared [BoundCommunication](../binding.py). The
 [registry](../registry.py) exposes support conditions and explicit selection;

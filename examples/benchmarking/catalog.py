@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tierweave import communication
 from tierweave.benchmarking import BenchmarkRegistry, register_benchmarks
 from tierweave.benchmarking.modules import operation_candidates
 from tierweave.modeling import gpt
@@ -41,6 +42,7 @@ def build_registry() -> BenchmarkRegistry:
     registry = BenchmarkRegistry()
     register_benchmarks(registry, gpt)
     register_benchmarks(registry, optimizers)
+    register_benchmarks(registry, communication)
 
     def named(workload, factory, fields, *, candidate=None, registered=None, baseline=None):
         def build(point, *, seed, device):

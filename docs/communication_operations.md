@@ -174,8 +174,9 @@ reductions. Autograd variants additionally require gradient checks.
 Record actual selection metadata, installed versions and timing scope with each
 measurement. Asynchronous submission latency is distinct from data-ready
 completion. Standalone communication timings, fused component timings and model
-step timings are separate observations. The registry enables reproducible
-selection and filtering; it does not add benchmarking or automatic tuning.
+step timings are separate observations. The [built-in comparisons](benchmarking.md#compare-communication-primitives)
+use the same registry for candidate discovery and explicit selection.
+Their results do not change production selection.
 
 See the [source map](../tierweave/communication/README.md),
 [runtime profiling](runtime_profiling.md) and [validation record](validation.md).

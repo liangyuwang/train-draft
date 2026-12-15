@@ -50,6 +50,8 @@ tierweave/
     registry.py            Metadata listing and explicit implementation selection
     catalog.py             Inert registration storage without native library imports
     binding.py             Prepared operations over borrowed process groups
+    comparisons.py         Operation-owned comparison recipes and completed trial contracts
+    group_inputs.py        Match registered implementations to private rank-local inputs
     backends/              PyTorch transport adaptation and NCCL setup evidence
     collectives/           Functional operations and differentiable variants
       moe_routing.py       Expert routing protocol; DeepEP dispatch/combine
@@ -150,7 +152,8 @@ tierweave/
     torch_support.py       Case setup helpers for caller-supplied Torch devices and environment metadata
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
-    discovery.py           Discover module and tensor comparisons from a caller-supplied registry
+    discovery.py           Discover module, tensor and group comparisons from a caller-supplied registry
+    groups.py              Agree on distributed trials and report completed per-sample maxima
     modules.py             Shared local module preparation and gradient observations
     tensors.py             Compare named numerical results using canonical operands
     projection.py          Project logical tensors onto local shards and token positions
@@ -204,7 +207,7 @@ the feature-level rules below. Standard-library imports are omitted.
 Production packages declare capabilities through their own APIs and
 registries. They contain no benchmark files and cannot import benchmarking
 or repository tools. The [generic runner](../tierweave/benchmarking/README.md)
-depends only on `core` within TierWeave. Callers pass a component or tensor registry
+depends only on `core` within TierWeave. Callers pass a component, tensor or group registry
 to [discovery](../tierweave/benchmarking/discovery.py). Each operation owns
 its defaults, input setup and independent equation. The
 [example catalog](../examples/benchmarking/catalog.py) combines these built-ins

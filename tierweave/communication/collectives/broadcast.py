@@ -5,6 +5,7 @@ Implementation index (backend/device):
 
 Detailed conditions are registered below using the shared common.py defaults.
 """
+from ..comparisons import Plan, Trial, comparison
 from .common import register
 
 
@@ -13,3 +14,30 @@ def broadcast(bound, tensor, *, src, async_op=False):
 
 
 register("torch_broadcast", "broadcast", broadcast, coalescing=True)
+
+
+@comparison("broadcast", rows=8, columns=16, dtype="float32", root=0, async_op=False)
+def _broadcast_inputs(*, rows, columns, dtype, root, async_op):
+    shape = (rows, columns)
+
+    def reference(ctx):
+        return {"output": ctx.tensor(root, shape)}
+
+    def formula(ctx):
+        return {"output": [ctx.tensor(i, shape) for i in range(ctx.size)][root]}
+
+    def functional(ctx):
+        tensor = ctx.tensor(ctx.rank, shape)
+        return Trial(lambda: {"output": ctx.gather(tensor)[root]})
+
+    def prepare(ctx):
+        tensor = ctx.inplace(shape)
+        source = ctx.spec.ranks[root]
+
+        def run():
+            ctx.wait(ctx.bound.broadcast(tensor, src=source, async_op=async_op))
+            return {"output": tensor}
+
+        return Trial(run)
+
+    return Plan(reference, formula, prepare, functional, async_op=async_op)
