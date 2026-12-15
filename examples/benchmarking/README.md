@@ -200,3 +200,65 @@ torchrun --standalone --nproc-per-node=4 scripts/benchmark.py run examples/bench
 The product of DP, TP and CP must equal the group size. EP partitions
 independent token lanes. `optimizer_shard_size=0` uses the full replica
 group and `1` keeps a complete optimizer copy per replica.
+
+## Score full contexts and replay mixed serving requests
+
+Run the optional [online manifest](online.json) on CPU.
+
+```sh
+python scripts/benchmark.py run examples/benchmarking/online.json --format text
+```
+
+The [workloads](workloads/online.py) use identical FP32 weights in a two-layer
+GPT with SDPA and in an uncached CPU eager model. The scoring experiments
+compare selection after downloading complete logits with `score_full`
+returning just the requested positions, token log probabilities or top-k
+log probabilities and IDs. Positions include repeated and reversed entries.
+Both paths use zero KV pages.
+
+`serving_mixed` submits a single burst with two prompt lengths and two greedy
+generation limits. It changes concurrent admission from one to `batch_size`.
+The timer includes scheduler startup and shutdown, request completion and
+retirement. Every published token must match the final result and the full
+sequence must match eager generation. Result metadata records time to first
+token and inter-token intervals in seconds at the publishing queue. Output
+tokens per second use the interval from submission to the last token
+publication. Only timed bursts contribute to these metrics.
+
+## Publish weights across roles
+
+Run the [handoff manifest](handoff.json) with at least two participating ranks.
+
+```sh
+torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run examples/benchmarking/handoff.json --distributed --format text
+```
+
+The [handoff workload](workloads/handoff.py) maps group rank zero to a
+training store and every other rank to an independent inference replica.
+Both budgets transfer the same FP32 GPT weights. `full` allows the whole
+outgoing payload at once. `bounded` caps staging at `max_staging_bytes`
+per rank. This cap excludes model storage and transport internals.
+
+Preparation binds the transfer plan, publishes version zero and commits
+version one locally. Each measurement republishes version one into fresh
+inference stores through the final collective commit. The report uses
+the maximum duration across ranks. Checks outside timing verify reader
+retirement, preserved version-zero contents and every version-one tensor
+against independent local loading.
+
+## Compare communication and compute schedules
+
+```sh
+torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run examples/benchmarking/overlap.json --distributed --format text
+```
+
+The [schedule comparison](workloads/overlap.py) runs the same two independent
+FP32 all-reduce sums and matrix product under three dependency policies.
+`serial` completes both reductions before the projection. `overlap` lets the
+projection run independently while keeping the reductions serialized.
+`multi_queue` also enables concurrent queues when the runtime admits them.
+CPU/Gloo excludes the third policy. Every rank checks both reduced buffers
+and the projection against FP64 results. Groups and input restoration are
+outside the timed region. Compare completed graph durations. Confirm actual
+kernel overlap with a device trace before attributing any timing difference
+to concurrency.

@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "scoring_logits",
+      "workload": "inference.scoring",
+      "parameters": {"batch_size": 2, "sequence_length": 8, "mode": "logits"},
+      "baseline": "full_logits",
+      "candidates": ["selected"]
+    },
+    {
+      "name": "scoring_token_log_probs",
+      "workload": "inference.scoring",
+      "parameters": {"batch_size": 2, "sequence_length": 8, "mode": "token_log_probs"},
+      "baseline": "full_logits",
+      "candidates": ["selected"]
+    },
+    {
+      "name": "scoring_top_k",
+      "workload": "inference.scoring",
+      "parameters": {"batch_size": 2, "sequence_length": 8, "mode": "top_k", "top_k": 4},
+      "baseline": "full_logits",
+      "candidates": ["selected"]
+    },
+    {
+      "name": "serving_mixed",
+      "workload": "inference.serving",
+      "parameters": {"batch_size": 2, "prompt_length": 7, "steps": 4, "page_size": 4, "chunk_size": 3},
+      "baseline": "serial",
+      "candidates": ["batched"]
+    }
+  ]
+}

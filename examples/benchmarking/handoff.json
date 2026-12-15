@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "weight_handoff",
+      "workload": "inference.weight_handoff",
+      "parameters": {"hidden_size": 16, "max_staging_bytes": 2048},
+      "baseline": "full",
+      "candidates": ["bounded"]
+    }
+  ]
+}

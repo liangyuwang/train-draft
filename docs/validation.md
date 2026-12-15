@@ -1,5 +1,65 @@
 # Validation boundaries
 
+## Prepared components and composed benchmark workloads
+
+On 2026-12-15, CPU tests ran on macOS arm64 with Python 3.11.10 and
+PyTorch 2.5.1, using one CPU thread per process. Without site packages,
+the CLI discovered 38 built-in comparisons, including 19 distributed
+comparisons. The GPT registry reported 48 declared implementations and
+one covered selector (`auto`). These counts describe declarations.
+All 14 local CPU defaults and 23 default example points passed under
+the CLI with seed 2026, one warmup and two verified samples. The full
+suite passed 2,920 of 2,971 tests with the same 51 skips as the earlier
+communication run. Without site packages the focused suite passed 134
+of 206 tests and skipped 72.
+
+- [Parallel components](../tests/test_parallel_component_comparisons.py)
+  exercised TP, CP, SP and EP with Gloo, including a four-rank TP × CP
+  rectangle. A separate two-rank `parallel_moe_gelu` run with 128 experts,
+  widths 16 and 32, and `routing="spread"` passed 259 checks on each
+  participant and retained the full representative report. [Exchange tests](../tests/test_communication_benchmark.py)
+  covered inverse routing with empty senders and receivers.
+- [Attention inference](../tests/test_attention_inference_benchmark.py)
+  compared cached attention and K/V contents against full-history eager
+  evaluation. [Low-precision tests](../tests/test_low_precision_comparisons.py)
+  ran all 20 component candidates with CPU substitutes for native kernels.
+  The [paged backend tests](../tests/test_inference_flashinfer.py) used real
+  page management and a substitute for the native FlashInfer interface.
+- The [five heterogeneous cases](../examples/benchmarking/heterogeneous.json)
+  and [six two-rank training cases](../examples/benchmarking/parallel_training.json)
+  passed. A four-rank run of `training_tp_sp` with `cp=2` also passed.
+  [Negative tests](../tests/test_parallel_training_benchmark.py) distinguished
+  a wrong second moment on just one owner rank.
+- [Scoring and mixed serving](../examples/benchmarking/online.json),
+  [handoff](../examples/benchmarking/handoff.json) and
+  [overlap](../examples/benchmarking/overlap.json) passed their eligible
+  CPU comparisons. Fault injection detected reordered top-k IDs, stale
+  generations and an incorrect reduction. CPU excludes concurrent NCCL queues.
+
+### Cross-precision training diagnostic
+
+The following additional probe intentionally keeps the default absolute
+drift budget of 0.001. It returns a failing comparison on this CPU.
+
+```sh
+python scripts/benchmark.py training-step --workload gpt --warmup 1 --repeats 2 \
+  --candidate '{"precision.weight_dtype":"bfloat16"}'
+```
+
+At seed 2026, both configurations passed all 202 checks against their
+respective eager calculations. The initial masters and moments agreed
+exactly. Of 193 cross-configuration checks, 14 exceeded the budget.
+Six elements in five master tensors exceeded it, all at positions where
+the gradients changed sign. AdamW's first nonzero update after a zero-gradient
+prime amplified these differences. Maximum master drift was 0.001487.
+Nine published tensors exceeded the budget, with maximum drift 0.007694.
+Every BF16 publication matched the exact BF16 cast of its own FP32 master.
+This distinguishes precision drift from an incorrect cast or publication.
+The diagnostic does not establish convergence or justify a looser tolerance.
+
+No native GPU, NCCL, FlashInfer, DeepEP, FlashComm or Transformer Engine
+performance or numerical results were obtained in this run.
+
 ## Built-in communication comparisons
 
 On 2026-12-15 the [group comparisons](benchmarking.md#compare-communication-primitives)

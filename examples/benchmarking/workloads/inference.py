@@ -279,6 +279,33 @@ def run_decode_trace(
             "samples_seconds": samples}, outputs
 
 
+def _greedy_burst(serving, requests, clock=perf_counter):
+    """Time one burst at publication even if the consumer reads all results later."""
+    class TimedQueue(Queue):
+        def __init__(self, capacity):
+            super().__init__(maxsize=capacity)
+            self.published = []
+
+        def _put(self, event):
+            super()._put(event)
+            if isinstance(event, TokenEvent):
+                self.published.append((clock(), event))
+
+    queues = [TimedQueue(params.max_new_tokens + 1) for _, params in requests]
+    # Install the queues before the scheduler can publish the first token.
+    with serving._condition:
+        started = clock()
+        handles = []
+        for index, (prompt, params) in enumerate(requests):
+            handle = serving.submit(prompt, params, request_id=f"greedy-{index}")
+            handle._events = queues[index]
+            handles.append(handle)
+    results = [handle.result() for handle in handles]
+    for handle in handles:
+        handle.retired.result()
+    return started, results, queues
+
+
 def run_greedy_serving(
     engine: Any, prompts: Any, *, steps: int, warmup: int, prefill_chunk_size: int,
     clock: Callable[[], float] = perf_counter,
@@ -289,35 +316,15 @@ def run_greedy_serving(
     if prompts.ndim != 2 or min(prompts.shape) < 1:
         raise ValueError("Serving prompts must be a nonempty [batch, query] tensor")
 
-    class TimedQueue(Queue):
-        def __init__(self, capacity):
-            super().__init__(maxsize=capacity)
-            self.published = []
-
-        def _put(self, event):
-            super()._put(event)
-            if isinstance(event, TokenEvent):
-                self.published.append(clock())
-
     rows = prompts.tolist()
     count = 1 + warmup + steps
     params = SamplingParams(max_new_tokens=count, seed=0)
-    queues = [TimedQueue(count + 1) for _ in rows]
     with InferenceServing(engine, max_pending=len(rows), max_batch_size=len(rows),
                           prefill_chunk_size=prefill_chunk_size, token_budget=engine.max_batch_tokens) as serving:
-        # Release a single burst to the real scheduler. Install the timed
-        # queues before it can publish any token, including the first one.
-        with serving._condition:
-            started = clock()
-            handles = []
-            for index, prompt in enumerate(rows):
-                handle = serving.submit(prompt, params, request_id=f"greedy-{index}")
-                handle._events = queues[index]
-                handles.append(handle)
-        results = [handle.result() for handle in handles]
+        started, results, queues = _greedy_burst(serving, [(row, params) for row in rows], clock)
     ttft, inter_token = [], []
     for result, queue in zip(results, queues):
-        times = queue.published
+        times = [time for time, _ in queue.published]
         if result.finish_reason != "length" or len(times) != count or len(result.token_ids) != count:
             raise AssertionError("Greedy serving trace must publish every requested token")
         ttft.append(times[0] - started)

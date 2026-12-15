@@ -12,9 +12,12 @@ from tierweave.modeling.gpt.components.attention.softmax import CAUSAL_SOFTMAX_O
 from tierweave.training import optimizers
 
 from .workloads.gradient_accumulation import gradient_accumulation_case
+from .workloads.handoff import register_handoff
 from .workloads.inference_stages import decode_candidates, decode_case, kv_cache_case, prefill_case
 from .workloads.nanogpt import nanogpt_training_case, prefix_model
+from .workloads.online import register_online
 from .workloads.optimizer import adamw_case
+from .workloads.overlap import register_overlap
 from .workloads.parallel_training import register_parallel_training
 from .workloads.training_step import training_step_case
 from .workloads.transformer_block import transformer_block_case
@@ -107,4 +110,7 @@ def build_registry() -> BenchmarkRegistry:
     training("gpt", ("hidden_size", "num_layers"))
     training("linear", ("width",))
     register_parallel_training(registry)
+    register_online(registry)
+    register_handoff(registry)
+    register_overlap(registry)
     return registry

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "communication_overlap",
+      "workload": "runtime.communication_overlap",
+      "parameters": {"elements": 65536, "rows": 256, "width": 256},
+      "baseline": "serial",
+      "candidates": ["overlap", "multi_queue"]
+    }
+  ]
+}
