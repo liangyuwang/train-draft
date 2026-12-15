@@ -1,6 +1,7 @@
 """Compare numerical accuracy and wall time. Select a declaration or an interactive case.
 
     python scripts/benchmark.py list
+    python scripts/benchmark.py compare before.json after.json --max-regression-percent 5
     python scripts/benchmark.py training-optimizer --help
     torchrun --standalone --nproc-per-node=2 scripts/benchmark.py tp-optimizer --help
     python scripts/benchmark.py decode-graph --help
@@ -39,6 +40,11 @@ def arguments(argv=None):
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="case", required=True)
+    comparison = commands.add_parser("compare", help="Compare two saved JSON timing reports")
+    comparison.add_argument("baseline", type=Path)
+    comparison.add_argument("current", type=Path)
+    comparison.add_argument("--max-regression-percent", type=float, help="Optional maximum increase in median time")
+    comparison.add_argument("--format", choices=("text", "json"), default="text")
     builtin_help = "Select declared component, optimizer and communication benchmarks"
     manifest_help = "Defaults to built-in declarations with --builtin, otherwise examples/benchmarking/defaults.json"
     listing = commands.add_parser("list", help="Validate and list built-in, example or custom experiments")
@@ -114,7 +120,7 @@ def arguments(argv=None):
             else:
                 command.add_argument("--heads", type=int, default=4)
     args = parser.parse_args(argv)
-    if args.case == "list":
+    if args.case in ("list", "compare"):
         return args
     if args.case != "options":
         if args.implementation and (args.bench_mode != "performance" or args.case == "run" and not args.name):
@@ -372,6 +378,13 @@ def main(argv=None) -> int:
     args = arguments(argv)
     try:
         from tierweave.benchmarking import format_report
+
+        if args.case == "compare":
+            from tierweave.benchmarking import compare_reports
+
+            result = compare_reports(args.baseline, args.current, max_regression_percent=args.max_regression_percent)
+            print(result.format_text() if args.format == "text" else json.dumps(result.to_dict(), allow_nan=False))
+            return int(not result.passed)
 
         if args.case in ("list", "run"):
             with redirect_stdout(sys.stderr):

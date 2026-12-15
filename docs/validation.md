@@ -1,5 +1,35 @@
 # Validation boundaries
 
+## Benchmark isolation and performance evaluation
+
+On 2026-12-15, macOS arm64, Python 3.11.10 and PyTorch 2.5.1 CPU with
+one thread per process, the full suite passed 2,962 of 3,013 tests with
+51 skips and no failures. After tightening [historical report validation](../tests/test_benchmark_history.py),
+all 332 focused benchmark and parallel comparison tests passed. Without
+site packages, 36 of 45 focused tests passed and nine skipped. The CLI
+listed all 38 built-in declarations in that environment.
+
+- [Isolation tests](../tests/test_prepared_module_benchmark.py) checked
+  import boundaries and factory identity. A review of changed function
+  bodies against `8bf9129` found changes confined to discovery, private
+  comparison fixtures and benchmark execution. Ordinary component,
+  optimizer and communication calls gained no benchmark checks or probes.
+- [Execution modes](benchmarking.md#execution-modes) passed for all 14 CPU
+  built-ins, including an accuracy run with no timed samples. Performance
+  and combined runs with one warmup and two samples passed for the same
+  14 points and 23 default example points. Each eligible timing received
+  separate resource evidence with `--resources`.
+- Two-rank CPU/Gloo stable runs exercised AllReduce with two selected
+  implementations and All-to-All with per-rank resource collection.
+  [Timing tests](../tests/test_benchmark_measurement.py) and
+  [resource tests](../tests/test_benchmark_resources.py) checked boundaries
+  with controlled clocks and simulated CUDA event and allocator interfaces.
+- The [comparison command](benchmarking.md#compare-saved-reports) matched
+  31 timed rows and listed 18 exclusions from real built-in reports generated
+  at `8bf9129` and the updated workspace. These short runs check compatibility
+  only. They provide no evidence of a speedup or an absolute runtime overhead
+  bound. Native CUDA events, allocator peaks and GPU performance remain unverified.
+
 ## Prepared components and composed benchmark workloads
 
 On 2026-12-15, CPU tests ran on macOS arm64 with Python 3.11.10 and

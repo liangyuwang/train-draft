@@ -17,6 +17,7 @@ The runner imports no model or training code.
 | Select a module's local coordinates from complete logical tensors | `project_parameters`, `project_reference` | [projection.py](projection.py) |
 | Run a file or an in-memory manifest across seeds | `run_manifest`, `BenchmarkSuiteReport` | [suite.py](suite.py) |
 | Time an implementation and check its results | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
+| Compare [saved JSON reports](../../docs/benchmarking.md#compare-saved-reports) | `compare_reports`, `HistoryComparison` | [history.py](history.py) |
 | Collect [resource observations](../../docs/benchmarking.md#resource-observations) | `Measurement(resources=True)`, `PreparedBenchmark.resource_bytes` | [resources.py](resources.py) |
 | Choose a [timing profile](../../docs/benchmarking.md#timing-profiles) | `Measurement` | [measurement.py](measurement.py) |
 | Declare and rank [comparable metrics](../../docs/benchmark_metrics.md) | `Metric`, `metric_values`, `rank_metrics` | [metrics.py](metrics.py) |
@@ -30,9 +31,9 @@ Pass `mode="accuracy"`, `"performance"` or `"both"` to either runner.
 See [execution modes](../../docs/benchmarking.md#execution-modes).
 In pure performance mode `run_benchmark` measures exactly the supplied names.
 Use `prepare_timing` when preparing the accuracy fixture requires extra work.
-It must preserve inputs, state and completion checks. Omitting `mode` with default measurement settings in the
-Python API preserves the original single-pass ordering and `verify_timed`
-behavior for existing callers. The CLI always selects a mode.
+It must preserve inputs, state and completion checks. Omitting `mode` with
+default measurement settings in the Python API preserves the original
+single-pass ordering and `verify_timed` behavior for existing callers. The CLI always selects a mode.
 
 ## Run a comparison
 
@@ -300,9 +301,10 @@ The runner calls it once, validates its output and invokes
 The callback must check an independent expected result. A named manifest
 can also measure the implementation under `case.timed_reference`.
 
-A failed reference blocks its candidates. Mismatches retain timings and have
-no speedup. Each point needs at least one passing candidate and no mismatches
-to pass. Optional exclusions retain their reasons. The median speedup is the
+A failed reference preflight blocks its candidates. Mismatches retain available
+timings and have no speedup. Numerical modes require at least one passing
+candidate and no mismatches. Pure performance requires at least one completed
+measurement and no validation failures. Optional exclusions retain their reasons. The median speedup is the
 selected performance baseline median divided by the candidate median.
 Both must be passing timings from the same case. A passing result establishes
 only the declared checks. See the [coverage inventory](../../docs/benchmarking.md).

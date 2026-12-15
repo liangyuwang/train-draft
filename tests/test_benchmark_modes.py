@@ -1,6 +1,7 @@
 """Ensure independent numerical observations and completed timing runs."""
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
+import importlib.util
 import io
 import json
 import unittest
@@ -71,6 +72,7 @@ class BenchmarkModes(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_benchmark(self.case, ["fast"], mode="performance", verify_timed=True)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
     def test_cli_selects_only_requested_implementation_including_eager(self):
         for name in ("sdpa", "eager"):
             with redirect_stdout(io.StringIO()) as out:

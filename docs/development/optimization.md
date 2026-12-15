@@ -168,7 +168,9 @@ to find the supplied experiments. Runtime profiling supplies optional diagnostic
   A reference can use full tensors and higher precision without implementing
   every low-precision backend. It has no speed target. Include it in timing
   whenever it meets the same measurement conditions as the other implementations.
-  Choose the speed baseline independently and only rank passing measurements.
+  Speed rankings require no baseline. An optional speed ratio needs a
+  separately selected timing baseline. Only rank eligible timings with
+  matching metric definitions. Label performance-only runs as unchecked.
 - **Configuration effects.** When a registered control varies, record both
   validated inputs, their declared effects and the actual resolved settings.
   Use [registry comparisons](../public_interfaces.md#compare-declared-effects)

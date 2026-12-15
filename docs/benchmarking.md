@@ -91,6 +91,37 @@ A missing scope means unknown. Tensor extents, arena capacity and allocation
 peaks overlap. Keep them separate. Communication inputs and logical outputs
 describe local payloads and exclude wire protocol overhead.
 
+## Compare saved reports
+
+Save the same command's JSON output at each revision in the same environment.
+The optional limit applies separately to each implementation. A workload
+does not need to select a performance baseline.
+
+```sh
+python scripts/benchmark.py run --builtin --name causal_attention_training --mode performance --implementation sdpa --profile stable > before.json
+# Run the same command on the next revision, saving to after.json.
+python scripts/benchmark.py compare before.json after.json
+python scripts/benchmark.py compare before.json after.json --max-regression-percent 5 --format json
+```
+
+The command accepts a single report or a suite. It reads data only and works
+without PyTorch. It matches workload, label, seed and implementation, checks
+recorded execution conditions, device, software, precision, group layout,
+completion scope and sampling policy, and allows revision and dirty state to
+differ. A report without explicit mode or profile uses the original `both`
+and `quick` defaults. Missing timing evidence, different eligibility, duplicate
+points and failed checks prevent comparison. An untimed reference or an
+implementation excluded on both sides appears in the exclusion list.
+
+For each row, change is `100 × (current median − previous median) / previous median`.
+Medians come from completed raw wall times. Positive values indicate a slowdown.
+The command exits with a failure for an incompatible report or an increase
+strictly above the chosen limit. Without a limit the comparison is descriptive.
+Pure performance reports remain unchecked for numerical accuracy. A warmup
+warning means at least one round reached its cap before stabilizing.
+A threshold does not establish statistical significance. Host load, clock
+settings and runtime conditions absent from the reports still require control.
+
 ## Numerical references and performance baselines
 
 **A reference defines the expected mathematical result. It has no speed
