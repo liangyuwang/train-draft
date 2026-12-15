@@ -150,3 +150,21 @@ implementations through the component registry. The training cases use
 registered option constraints and effect descriptions. To run a different
 suite, [build a registry](../../tierweave/benchmarking/README.md) in your own
 project. Neither the package nor the examples impose an official scoring policy.
+
+## Standalone experiments
+
+Use the same [CLI](../../scripts/benchmark.py) for the four experiments
+with dedicated timing boundaries and report formats. The previous script
+paths have been retired. Append `--help` to inspect each command.
+
+| Command after `python scripts/benchmark.py` | Experiment |
+| --- | --- |
+| `training-optimizer` | [Complete single-rank training steps](experiments/training_optimizer.py) and native optimizer dispatch |
+| `tp-optimizer` | [Tensor-parallel training steps](experiments/tp_optimizer.py) under torchrun with two or four ranks |
+| `decode-graph` | [Eager and graph decode](experiments/decode_graph.py), replay and streaming latency |
+| `python-overhead` | [Execution overhead](experiments/python_overhead.py) and optional cProfile output |
+
+For cross-checkout runs, select a trusted framework checkout with
+`--source-root` in a fresh process. The experiment code stays with the CLI.
+See [profiling](../../docs/runtime_profiling.md) and [decode graphs](../../docs/native_graphs.md)
+for complete commands and hardware requirements.

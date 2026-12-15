@@ -1259,7 +1259,7 @@ opt-in two-GPU NCCL run. This host had no CUDA devices or NCCL backend.
 
 ## Overlap of device-reduced owner updates (2026-12-12)
 
-The [completed-step benchmark](../scripts/benchmark_training_optimizer.py) compared
+The [completed-step benchmark](../examples/benchmarking/experiments/training_optimizer.py) compared
 `53741cb` and framework source digest `ff54c5e09ac4` on an arm64 Mac using
 PyTorch 2.5.1, one Torch thread and two executor CPU workers. One rank trained
 64 FP32 matrices of shape 64×64 (0.262M elements) in eight mixed AdamW/Muon
@@ -1290,7 +1290,7 @@ ran 2,409 tests with 47 skips and zero failures.
 
 ## Training communication and buffer planning (2026-12-12)
 
-The [TP optimizer benchmark](../scripts/benchmark_tp_optimizer.py) compared
+The [TP optimizer benchmark](../examples/benchmarking/experiments/tp_optimizer.py) compared
 `425ab2e` with the refactor (framework source digest `36c0a8f5a685`). Four
 Mac CPU/Gloo processes ran TP2 × DP2 with alternating shard owners, 32 FP32
 Muon matrices of shape 32×32, two microbatches, CPU master/state and a global
@@ -1656,7 +1656,7 @@ Full unittest discovery ran 2,327 tests in 138 seconds, with 44 skips and
 zero failures. Coverage included same-size module replacements, same-address
 tensor layout changes, a fault after KV writes and multi-rank Gloo inference.
 
-The [decode latency benchmark](../scripts/benchmark_decode_graph.py)
+The [decode latency benchmark](../examples/benchmarking/experiments/decode_graph.py)
 reported `not_run` because this host has no NVIDIA GPU. End-to-end acceptance
 requires completed decode latency and greedy inter-token latency on the
 same NVIDIA workload as the baseline.
@@ -1684,7 +1684,7 @@ The measurements below compare `54b5ce6` with `e2b0704` on Apple M4 CPU.
 Training has since restored the separate resident reader task and per-field
 Python attribute lookup. Both checkouts used Python 3.11.10, PyTorch 2.5.1,
 one Torch intra-op thread and two backend CPU workers. They ran the
-[same training probe](../scripts/profile_python_overhead.py) with 24 layers,
+[same training probe](../examples/benchmarking/experiments/python_overhead.py) with 24 layers,
 hidden size 16, 32 microbatches, batch size 2, sequence length 8, trace off,
 three warmups and 11 timed steps. Times are median drained step wall times.
 
@@ -1740,7 +1740,7 @@ three-rank Gloo, including mixed outputs and receive allocation failure before
 the first send. The [TP tests](../tests/test_inference_tp.py) cover leader-only
 output and collectively rejected row selections.
 
-The [benchmark](../scripts/benchmark_decode_graph.py) reports full-logits
+The [benchmark](../examples/benchmarking/experiments/decode_graph.py) reports full-logits
 decode latency, greedy time to first token and intervals between published
 tokens. On this Apple Silicon host it returned `not_run` because NVIDIA CUDA
 was unavailable.
@@ -1760,7 +1760,7 @@ The tests also cover ordinary batch sizes, failed replay and storage retirement
 following failed setup or close. [Cache tests](../tests/test_inference_cache.py)
 cover preparation before forward and the lifetime of a reservation's views.
 
-The [latency benchmark](../scripts/benchmark_decode_graph.py) reported
+The [latency benchmark](../examples/benchmarking/experiments/decode_graph.py) reported
 `not_run` on this Apple Silicon host. GPU numerical parity, native replay and
 end-to-end decode latency remain unmeasured here. The
 [performance acceptance procedure](native_graphs.md#decode-latency-acceptance)
@@ -1774,7 +1774,7 @@ change a live model after preparation and retry on the same sequence. The
 [graph tests](../tests/test_cuda_graph_calls.py) exercise same-address stride
 changes, stream switches and release of borrowed tensor wrappers. The
 [FlashInfer tests](../tests/test_inference_flashinfer.py) check page crossings
-and the contents of the host staging buffers. The [latency benchmark](../scripts/benchmark_decode_graph.py)
+and the contents of the host staging buffers. The [latency benchmark](../examples/benchmarking/experiments/decode_graph.py)
 reported `not_run` on this host because it requires an NVIDIA GPU.
 
 The following measurements compare PR revision `abcafd2` with `54b5ce6` on
@@ -1817,7 +1817,7 @@ modules with zero errors. `git diff --check` passed.
   token-identical.
 - With `torch_rms_norm`, logits RMSE against an fp32 full-sequence reference
   was 0.0054/0.0128/0.0189. For `rms_norm` it was 0.0057/0.0131/0.0197.
-- The [decode benchmark](../scripts/benchmark_decode_graph.py) defaults use 12
+- The [decode benchmark](../examples/benchmarking/experiments/decode_graph.py) defaults use 12
   layers and hidden size 768. Graph decode median latency fell from
   3.01/3.09/3.13/3.15 ms to 1.67/1.66/1.85/1.90 ms. The cases are batch 1 and 4,
   each with 128 and 512 prompt tokens. Graph serving inter-token medians fell
@@ -1865,7 +1865,7 @@ links and `git diff --check` passed.
 - The [CUDA tests](../tests/test_inference_flashinfer_graph_cuda.py) now also
   check that default auto selection prepares and actually replays decode graphs.
   They remain skipped here. No GPU numerical or latency result follows from CPU
-  doubles; use the [end-to-end benchmark](../scripts/benchmark_decode_graph.py)
+  doubles; use the [end-to-end benchmark](../examples/benchmarking/experiments/decode_graph.py)
   on an NVIDIA GPU for performance acceptance.
 
 Automatic selection covers local engines and independent DP replicas.
@@ -1917,7 +1917,7 @@ not assume that identical page counts imply an identical scheduling plan.
 Graph mode supplies host planning metadata to fixed native device buffers;
 ordinary wrappers retain their existing device inputs. Capturing append adds
 bounded K/V input copies, so fewer Python dispatches do not establish a net
-speedup. Use the [same end-to-end benchmark](../scripts/benchmark_decode_graph.py)
+speedup. Use the [same end-to-end benchmark](../examples/benchmarking/experiments/decode_graph.py)
 for NVIDIA GPU acceptance. Its replay probe still expects one Attention region
 per layer; preparation and probes remain outside timing. No GPU numerical or
 performance result is claimed from this validation.
@@ -1957,7 +1957,7 @@ errors. Changed Markdown links and `git diff --check` passed.
   unconfirmed drain. Existing default low-precision paths remain covered.
 - The [benchmark tests](../tests/test_decode_graph_benchmark.py) check full-call
   timing and its untimed actual-replay probe; silent fallback fails the probe.
-  A local smoke run of [the script](../scripts/benchmark_decode_graph.py) returned
+  A local smoke run of [the script](../examples/benchmarking/experiments/decode_graph.py) returned
   `not_run: Requires an NVIDIA GPU` with exit code 2, as intended.
 
 [Real CUDA decode tests](../tests/test_inference_flashinfer_graph_cuda.py) and

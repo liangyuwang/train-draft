@@ -272,12 +272,12 @@ exercise the supported boundaries.
 Run in an existing compatible NVIDIA GPU/FlashInfer environment:
 
 ```sh
-python scripts/benchmark_decode_graph.py \
+python scripts/benchmark.py decode-graph \
   --batch-sizes 1 4 --histories 128 512 \
   --steps 64 --warmup 8 --repeats 3 > /tmp/decode-graph.json
 ```
 
-The [script](../scripts/benchmark_decode_graph.py) recreates engines with identical
+The [script](../examples/benchmarking/experiments/decode_graph.py) recreates engines with identical
 weights, precision and CPU token traces, alternating eager/graph order. Timing
 covers complete `engine.decode` through CPU logits return, including metadata,
 planning, host dispatch and transfer. Setup/capture, prefill and warmup are

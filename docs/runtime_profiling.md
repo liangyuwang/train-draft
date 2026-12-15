@@ -74,10 +74,10 @@ durations.
 ## Comparing runs
 
 For a CPU training step with identity Transformer blocks, run the
-[Python overhead probe](../scripts/profile_python_overhead.py) from the checkout:
+[Python overhead probe](../examples/benchmarking/experiments/python_overhead.py) from the checkout:
 
 ```sh
-python scripts/profile_python_overhead.py --device cpu --case training-noop \
+python scripts/benchmark.py python-overhead --device cpu --case training-noop \
     --training-layers 24 --training-microbatches 32 --warmup 3 --samples 13 \
     --iterations 1 --output /tmp/training-noop.json
 ```
@@ -115,7 +115,7 @@ do not attach tensors or other objects that retain training storage.
 
 ### Optimizer step comparisons
 
-The [optimizer benchmark](../scripts/benchmark_training_optimizer.py) times
+The [optimizer benchmark](../examples/benchmarking/experiments/training_optimizer.py) times
 completed single-rank training steps with fixed seeds, FP32 math,
 resident weights, CPU master weights and optimizer state.
 The `dense` workload runs a four-layer nanoGPT with per-head attention Muon.
@@ -132,7 +132,7 @@ fused AdamW calls. Use `--save-state` to compare published weights, masters,
 gradients and moments to floating-point tolerances after the timed steps.
 
 ```sh
-python scripts/benchmark_training_optimizer.py --source-root /path/to/checkout \
+python scripts/benchmark.py training-optimizer --source-root /path/to/checkout \
     --workload matrices --device cuda --bucket-matrices 4 --matrix-batch-mib 0 \
     --warmup 4 --samples 11 --verify-dispatch --output /tmp/optimizer-step.json
 ```
@@ -145,7 +145,7 @@ matrix shapes entering Muon's orthogonalization phase. CUDA runs synchronize
 at each sample boundary. CPU runs include all training work on the fallback
 backend.
 
-The [distributed optimizer benchmark](../scripts/benchmark_tp_optimizer.py)
+The [distributed optimizer benchmark](../examples/benchmarking/experiments/tp_optimizer.py)
 runs the complete step with TP2. Four ranks add DP2, with alternating shard
 owners across replicas. Each input is projected by independent row-sharded
 matrices, and the loss sums squared errors over the resulting output shards.
@@ -157,7 +157,7 @@ maximum elapsed time among ranks. Control barriers and the optional dispatch
 tracing run outside the timing interval.
 
 ```sh
-torchrun --standalone --nproc-per-node=4 scripts/benchmark_tp_optimizer.py \
+torchrun --standalone --nproc-per-node=4 scripts/benchmark.py tp-optimizer \
     --device cuda --layout whole --group-mib 256 --matrix-batch-mib 16 \
     --verify-dispatch --output /tmp/tp-optimizer.json
 ```

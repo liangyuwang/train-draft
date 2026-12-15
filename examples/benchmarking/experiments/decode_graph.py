@@ -1,7 +1,7 @@
 """Measure end-to-end dense GPT decode latency with eager and whole-model CUDA execution.
 
 Run from the repository root in an existing NVIDIA GPU / FlashInfer environment:
-    python scripts/benchmark_decode_graph.py --batch-sizes 1 4 --histories 128 512
+    python scripts/benchmark.py decode-graph --batch-sizes 1 4 --histories 128 512
 
 Both modes reuse identical weights and prompts. The fixed-input decode trace
 measures completed CPU logits. A separate greedy serving trace measures time
@@ -20,16 +20,16 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
-import sys
 from time import perf_counter
 from typing import Any
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(prog="benchmark.py decode-graph", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--histories", type=int, nargs="+", default=[128, 512])
     parser.add_argument("--steps", type=int, default=64)
@@ -243,16 +243,11 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
-def main() -> None:
-    args = arguments()
-    sys.path.insert(0, str(ROOT))
+def main(argv=None) -> None:
+    args = arguments(argv)
     result = benchmark(args)
     print(json.dumps(result, indent=2))
     if result["status"] != "completed":
         raise SystemExit(2)
     if result.get("accepted") is False:
         raise SystemExit(1)
-
-
-if __name__ == "__main__":
-    main()

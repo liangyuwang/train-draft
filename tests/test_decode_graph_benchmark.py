@@ -12,7 +12,7 @@ from unittest.mock import patch
 from examples.benchmarking.workloads.inference import (
     compare_decode_logits, compare_greedy_sequences, run_decode_trace, run_greedy_serving,
 )
-from scripts.benchmark_decode_graph import arguments, summarize, verify_replay
+from examples.benchmarking.experiments.decode_graph import arguments, summarize, verify_replay
 
 
 class DecodeBenchmarkConfigTests(unittest.TestCase):
@@ -51,7 +51,7 @@ class DecodeBenchmarkConfigTests(unittest.TestCase):
 class DecodeBenchmarkTraceTests(unittest.TestCase):
     def test_failed_logit_steps_preserve_latency_and_cli_failure_report(self):
         import torch
-        from scripts import benchmark_decode_graph as cli
+        from examples.benchmarking.experiments import decode_graph as cli
 
         logits = [torch.tensor([[[1., 2.]]])] * 2
         identical = compare_decode_logits(logits, logits, atol=0, rtol=0)

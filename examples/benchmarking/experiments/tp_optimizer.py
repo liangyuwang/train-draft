@@ -17,8 +17,8 @@ import platform
 import sys
 import time
 
-from benchmark_training_optimizer import compiled_graph_count, state_digest, verify_dispatch
-from profile_python_overhead import source_metadata, summarize
+from .training_optimizer import compiled_graph_count, state_digest, verify_dispatch
+from .python_overhead import source_metadata, summarize
 
 
 @contextmanager
@@ -110,9 +110,9 @@ def workload(args, device, control):
         yield engine, step
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="benchmark.py tp-optimizer", description=__doc__)
+    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--layout", choices=("whole", "heads"), default="whole")
     parser.add_argument("--matrices", type=int, default=32)
@@ -125,7 +125,7 @@ def main():
     parser.add_argument("--samples", type=int, default=13)
     parser.add_argument("--verify-dispatch", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     root = args.source_root.resolve()
     if min(*args.shape, args.matrices, args.warmup, args.samples, args.group_mib) <= 0 or args.shape[0] % 4 or args.matrix_batch_mib < 0:
         parser.error("all sizes must be positive, OUT divisible by four, and the batching budget nonnegative")
@@ -199,7 +199,3 @@ def main():
             print(f"{args.layout} {record['step_ms']['median']:.3f} ms/completed step")
     finally:
         dist.destroy_process_group()
-
-
-if __name__ == "__main__":
-    main()

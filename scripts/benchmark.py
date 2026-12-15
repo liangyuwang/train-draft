@@ -1,6 +1,10 @@
 """Compare numerical accuracy and wall time. Select a declaration or an interactive case.
 
     python scripts/benchmark.py list
+    python scripts/benchmark.py training-optimizer --help
+    torchrun --standalone --nproc-per-node=2 scripts/benchmark.py tp-optimizer --help
+    python scripts/benchmark.py decode-graph --help
+    python scripts/benchmark.py python-overhead --help
     python scripts/benchmark.py run --builtin --format text
     torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run --builtin --distributed --format text
     python scripts/benchmark.py run --name nanogpt_training --format text
@@ -326,6 +330,16 @@ def _experiments(args):
 
 
 def main(argv=None) -> int:
+    # These experiments may select a different framework checkout. Dispatch
+    # before arguments() imports TierWeave, using only known entry points.
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("training-optimizer", "tp-optimizer", "decode-graph", "python-overhead"):
+        from importlib import import_module
+
+        experiment = import_module("examples.benchmarking.experiments." + argv[0].replace("-", "_"))
+        experiment.main(argv[1:])
+        return 0
+
     args = arguments(argv)
     try:
         from tierweave.benchmarking import format_report

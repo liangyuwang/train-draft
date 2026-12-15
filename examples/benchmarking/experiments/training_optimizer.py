@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from profile_python_overhead import source_metadata, summarize
+from .python_overhead import source_metadata, summarize
 
 
 @contextmanager
@@ -215,9 +215,9 @@ def compiled_graph_count():
     return counters.get("stats", {}).get("unique_graphs")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="benchmark.py training-optimizer", description=__doc__)
+    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--workload", choices=("dense", "matrices"), required=True)
     parser.add_argument("--bucket-matrices", type=int, default=4, help="Matrices per matrix-bank bucket")
     parser.add_argument("--matrix-width", type=int, default=32, help="Side length of each square matrix")
@@ -237,7 +237,7 @@ def main():
     parser.add_argument("--verify-dispatch", action="store_true",
                         help="Record actual submissions and matrix shapes in a separate, untimed step")
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if min(args.samples, args.warmup, args.bucket_matrices, args.cpu_workers, args.matrix_width) < 1:
         parser.error("samples, warmup, bucket-matrices and cpu-workers must be positive")
     if args.workload == "dense" and args.cpu_workers != 2:
@@ -309,7 +309,3 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     print(f"{args.workload} {record['step_ms']['median']:.3f} ms/step, {sum(optimizer_tasks.values())} optimizer tasks")
-
-
-if __name__ == "__main__":
-    main()

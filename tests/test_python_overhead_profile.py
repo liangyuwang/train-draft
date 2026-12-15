@@ -12,7 +12,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "profile_python_overhead.py"
+SCRIPT = ROOT / "scripts" / "benchmark.py"
 
 
 class PythonOverheadProfileTests(unittest.TestCase):
@@ -26,21 +26,23 @@ class RejectTorch(importlib.abc.MetaPathFinder):
         if fullname == 'torch' or fullname.startswith('torch.'):
             raise AssertionError('help must not import torch')
 sys.meta_path.insert(0, RejectTorch())
-sys.argv = [sys.argv[1], '--help']
+sys.argv = [sys.argv[1], sys.argv[2], '--help']
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
-        result = subprocess.run([sys.executable, "-B", "-c", source, str(SCRIPT)],
-                                cwd=ROOT, text=True, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--source-root", result.stdout)
-        self.assertIn("--cprofile", result.stdout)
+        for command, option in (("training-optimizer", "--source-root"), ("tp-optimizer", "--layout"),
+                                ("decode-graph", "--histories"), ("python-overhead", "--cprofile")):
+            with self.subTest(command=command):
+                result = subprocess.run([sys.executable, "-B", "-c", source, str(SCRIPT), command],
+                                        cwd=ROOT, text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(option, result.stdout)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_noop_training_reports_logical_and_submitted_tasks(self):
         with TemporaryDirectory() as directory:
             output = Path(directory) / "measurement.json"
             result = subprocess.run([
-                sys.executable, "-B", str(SCRIPT), "--case", "training-noop", "--device", "cpu", "--trace",
+                sys.executable, "-B", str(SCRIPT), "python-overhead", "--case", "training-noop", "--device", "cpu", "--trace",
                 "--training-layers", "2", "--training-microbatches", "3", "--warmup", "1",
                 "--samples", "1", "--iterations", "1", "--output", str(output),
             ], cwd=ROOT, text=True, capture_output=True, timeout=30)
@@ -66,7 +68,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             (checkout / ".baseline-revision").write_text(revision + "\n")
             output = base / "measurement.json"
             result = subprocess.run([
-                sys.executable, "-B", str(SCRIPT), "--source-root", str(checkout),
+                sys.executable, "-B", str(SCRIPT), "python-overhead", "--source-root", str(checkout),
                 "--case", "chain", "--tasks", "4", "--warmup", "1", "--samples", "2",
                 "--chain-iterations", "1", "--output", str(output),
             ], cwd=ROOT, text=True, capture_output=True, timeout=30)

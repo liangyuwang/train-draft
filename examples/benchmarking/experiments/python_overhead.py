@@ -1,11 +1,10 @@
 """Measure warmed runtime/step overhead in an explicitly selected source checkout.
 
-This is a fixed comparison workload, not an autotuner. CPU timings include
-worker scheduling and real tensor work; they are not pure Python interpreter
-time. CUDA wall timings include completion. Optional cProfile diagnostics run
-separately and only observe the calling thread, not backend worker threads.
+CPU timings include worker scheduling and real tensor work. CUDA wall
+timings include completion. Optional cProfile diagnostics run separately
+and only observe the calling thread.
 
-Example: python scripts/profile_python_overhead.py --source-root /path/to/checkout
+    python scripts/benchmark.py python-overhead --source-root /path/to/checkout \
     --device cpu --output /tmp/python-baseline.json --cprofile /tmp/python-baseline.prof
 
 Use --case training-noop to time a resident, retain-mode step with identity
@@ -41,8 +40,9 @@ class Case:
 
 
 def arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser = argparse.ArgumentParser(prog="benchmark.py python-overhead", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--case", action="append", choices=("chain", "wide", "training", "training-noop"),
                         help="Repeat to select cases; default runs all six cases")
@@ -317,7 +317,3 @@ def main(argv: list[str] | None = None) -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(output, indent=2) + "\n")
     print(args.output.resolve())
-
-
-if __name__ == "__main__":
-    main()

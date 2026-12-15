@@ -165,7 +165,7 @@ class StructureCheckerTests(unittest.TestCase):
                         "import benchmarks.modeling as cases\n"
                         "from benchmarks import training\n"
                         "from scripts import benchmark\n"
-                        "def deferred(): return modules.import_module('scripts.benchmark_decode_graph')\n"
+                        "def deferred(): return modules.import_module('scripts.benchmark')\n"
                         "cases = load('benchmarks')\n"
                         "import scripts.benchmark as cli\n"
                         "from benchmarks.training import *\n"
