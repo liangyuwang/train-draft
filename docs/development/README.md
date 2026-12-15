@@ -13,7 +13,9 @@ Use these guides together when changing the project:
 
 | Decision | Guide |
 | --- | --- |
-| Where code belongs, when to introduce an abstraction, and what a refactor should remove | [Design and change boundaries](design.md) |
+| Which principles guide an architectural decision | [Design philosophy](design.md#design-philosophy) |
+| Where to add a compute operation, communication operation or model module | [Registration and ownership](design.md#register-extensions-with-their-owners) |
+| Where code belongs, when to introduce an abstraction, and what a refactor should remove | [Design and change boundaries](design.md#one-framework-explicit-owners) |
 | How to justify a shared optimization and preserve ordering, memory and completion | [Safe optimization and performance evidence](optimization.md) |
 | How to admit a registered implementation to a shared workload, check numerical alignment and measure completed work | [Benchmark comparison rules](optimization.md#benchmark-comparison-rules) |
 | How to scope work, manage experiments, validate and deliver changes | [Development workflow](workflow.md) |

@@ -8,6 +8,7 @@ READMEs locate code; feature documents explain its contracts; the
 
 | Need | Read |
 | --- | --- |
+| Understand TierWeave's six design principles | [Design philosophy](development/design.md#design-philosophy) |
 | Understand execution, ownership and data flow | [Architecture](architecture.md) |
 | Locate a layer or check allowed dependencies | [Package structure](package_structure.md) |
 | Locate CUDA/NCCL assumptions and checkpoint migration boundaries | [CUDA dependency map](cuda_dependencies.md) |
@@ -24,6 +25,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Topic | Contract or guide |
 | --- | --- |
 | GPT composition and component replacement | [Reference GPT](gpt.md) |
+| Adding operators or modules | [Development rule](development/design.md#register-extensions-with-their-owners), [MoE and Attention examples](component_backends.md#when-a-registration-needs-companion-changes) and [communication group checklist](component_backends.md#trace-a-components-communication-groups) |
 | Kernel catalogue, dependencies, modes and capability declarations | [Component backends](component_backends.md) |
 | Logical parameters, physical packing and gradient interpretation | [Parameter layouts](parameter_layouts.md) |
 | Storage, computation and communication precision | [Precision](precision.md) |
@@ -45,6 +47,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Proposed SSD tier, cold-state priorities and checkpoint boundary | [SSD offload design](ssd_offload.md) (not implemented) |
 | Whole-parameter buckets and arena allocation | [Bucket layout](bucket_layout.md) |
 | Configurable ZeRO-1 ownership groups | [Optimizer sharding](optimizer_sharding.md) |
+| Review the proposed DP, ZeRO-1, FSDP, HSDP and optimizer refactor | [Training sharding design and migration plan](training_sharding.md) |
 | Optimizer algorithms and extension contracts | [Optimizers](optimizers.md) |
 | Profile-based partitioning and placement | [Planning](planning.md) |
 | Ordinary/virtual pipeline composition and transfers | [Pipeline](pipeline.md) |

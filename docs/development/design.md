@@ -5,6 +5,82 @@ contains detailed contracts; the [package map](../package_structure.md) records
 current owners and imports. A design rule is not evidence that every historical
 interface has already been migrated.
 
+## Design philosophy
+
+Six principles guide TierWeave. Apply them together when choosing a public
+contract, a storage layout or an execution strategy. The feature guides and
+[validation record](../validation.md) describe how far each implementation goes.
+The [training sharding proposal](../training_sharding.md) illustrates how
+the principles apply to a refactor.
+
+### Full-stack LLM support
+
+Design for the life of a model across training, checkpoint recovery, inference,
+serving and rollout. Preserve logical parameter identities and committed weight
+versions across those boundaries. A training job and an inference service can
+choose different layouts, processes and schedules. Share the mechanisms for
+[moving weights](../../tierweave/orchestration/README.md) while leaving objectives,
+request state and KV cache policy with their respective owners.
+
+### CUDA and NCCL independence
+
+Express shared contracts in terms of devices, participants, operations,
+resources and completion. Bind device and transport requirements in the
+backend that can check them. Keep CPU execution and metadata inspection usable
+without initializing an accelerator. A specialized implementation can require
+CUDA or NCCL explicitly. Track remaining assumptions and porting work in the
+[dependency inventory](../cuda_dependencies.md).
+
+### Heterogeneous Native
+
+Plan computation, storage and transfers together. Choose the placement of
+weights, gradients, masters and optimizer state independently, down to the
+block or component. Account for shared host memory, staging space, bandwidth
+contention and the time each buffer remains live. A transfer slot becomes
+reusable only after its last user completes. Preserve direct execution when
+the selected layout already supplies the required data.
+See [resource topology](../resource_topology.md).
+
+### Parallelism Composable
+
+Describe which logical elements each participant holds, which contributions
+must be combined and which ranks execute each operation. Resolve these facts
+per parameter and invocation. For example, experts and dense weights can have
+different replica groups within the same pipeline stage. Preserve mathematical
+units when repartitioning. Validate the combined layout, collective order and
+resource requirements before admitting a combination of parallel strategies.
+See [parallel contracts](../parallel_contracts.md).
+
+### Benchmark Native
+
+Design a way to check correctness and measure completed work alongside each
+operation. Keep comparison declarations with the owning implementation and
+experiment execution outside the production path. Define the numerical reference
+independently of the timing baseline. Record inputs, initial state, precision,
+environment, completion boundary and exclusions so a comparison can be repeated.
+Keep estimates, measured results and untested cases distinct in the
+[coverage inventory](../benchmarking.md).
+
+### Agent Native
+
+Make both development and optimization navigable by people and software agents.
+Maintain [source maps](../../tierweave/README.md) that lead from a task to its
+owner, contract and checks. Expose supported choices, constraints, effects and
+rejection reasons through [queryable metadata](../public_interfaces.md). Use
+the production compiler for plan inspection so a candidate can be checked
+across ranks before allocating model state.
+
+The [extension rules](#register-extensions-with-their-owners) give an agent
+the same starting point as a contributor. From a source map, find a sibling
+implementation, follow its format and trace the declarations to every caller
+that must change.
+
+An agent can propose a change, compare plans, select experiments and report
+the evidence for a decision. Keep validation, resource admission, execution
+and publication under the framework's explicit contracts. Preserve the
+baseline and record enough context to reproduce a decision or revert a
+configuration. Mark unknown costs and unverified capabilities explicitly.
+
 ## One framework, explicit owners
 
 Keep one `tierweave` namespace. Modeling, training and inference are peers;
@@ -37,6 +113,30 @@ Each mutable lifecycle needs one owner. Extraction should leave that owner
 clear, rather than distributing its state machine among forwarding objects.
 Sharing implementation also does not require sharing physical stores, devices
 or processes. See [weight and KV boundaries](../inference_design.md).
+
+## Register extensions with their owners
+
+Give each kind of extension a predictable location and format. For a new
+selectable model component, register its factory directly in the appropriate
+family under `modeling`. A component that fits the existing slot and execution
+contracts needs no name-specific branch in the engine or scheduler.
+
+| Extension | Where it belongs | What to declare |
+| --- | --- | --- |
+| Model compute operation | Define the equation in the [component family](../../tierweave/modeling/gpt/components/README.md#family-file-format). Put native kernel and operand adaptation in [modeling backends](../../tierweave/modeling/backends/README.md). | Document inputs, outputs, gradients and equivalence conditions. Give comparable implementations of the same calculation a shared `operation` ID and an independent reference. |
+| Communication operation | Group implementations by semantics in [communication/collectives](../../tierweave/communication/collectives/README.md). | [Register metadata and execution](../../tierweave/communication/README.md#extensions-and-profiling-boundaries) together with `register_communication_implementation(info, execute)`. Specify payload layout, supported conditions, ordering and completion. |
+| Model module | For GPT, choose the functional directory, then the mathematical family in [modeling/gpt/components](../../tierweave/modeling/gpt/components/README.md). | [Register a factory](../component_backends.md#register-another-implementation) with `@register_component(kind, name, ...)`. Declare modes, parameter layout, precision, state and communication. Select it through `GPTComponents` or `@use_components`. |
+
+Keep private helpers local. For a new built-in, update the file index, exports
+and source map so a reader can find it from its registered name. Check that
+catalogue queries expose the declaration without loading optional kernels.
+
+[Trace every communication group](../component_backends.md#trace-a-components-communication-groups).
+In the change description, name the participants, the topology code that
+supplies the group and the caller that binds it. Say which groups are
+reused and update the affected setup and
+adapter code alongside the module when requirements change. See the
+[MoE and Attention examples](../component_backends.md#when-a-registration-needs-companion-changes).
 
 ## Small implementations and useful abstractions
 

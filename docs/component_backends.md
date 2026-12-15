@@ -968,6 +968,12 @@ and device comes from running a comparison under the
 
 ## Register another implementation
 
+Start with the [extension rules](development/design.md#register-extensions-with-their-owners)
+and the nearest [family file](../tierweave/modeling/gpt/components/README.md#family-file-format).
+The local example below preserves the existing slot interface. For changes
+to the objective or participant groups, see the
+[MoE and Attention examples](#when-a-registration-needs-companion-changes).
+
 ```python
 from tierweave.core.precision import AdapterComputePrecision
 from tierweave.modeling.gpt import ComponentContract, register_component
@@ -1031,3 +1037,66 @@ and group adapters; these are not implied by registering a library name.
 TE CP, DeepEP and FlashComm have dedicated adapters for the subsets documented
 above. The initial local [inference engine](inference_design.md) has its own
 explicit cache contract and does not reuse these training communication adapters.
+
+## When a registration needs companion changes
+
+These two examples describe how to develop new components. The proposed
+variants are not built-ins.
+
+### MoE with a load-balancing loss
+
+Register the factory with `@register_component("mlp", ...)` in `ffn/`. Start
+from the [MoE family](../tierweave/modeling/gpt/components/ffn/moe.py). Document
+the routing probabilities, tokens counted, normalization and coefficient.
+Give a training comparison that includes the new objective its own operation
+ID, even if the hidden states match an existing implementation.
+
+The default `mlp` slot returns one hidden-state tensor. Returning a pair
+would break the residual addition and the
+[functional training adapter](../tierweave/training/adapters/functional.py).
+Use a compatible [Block and Model](gpt.md#compose-blocks-and-models) and
+explicitly carry the differentiable contribution through the training adapter
+to the objective. Training owns the weighting and accumulation. Count each
+contribution once across microbatches and recomputation. Avoid a mutable
+module-level loss accumulator.
+
+If the loss needs global token statistics, declare the reduction and
+[trace its group](#trace-a-components-communication-groups).
+Check the loss and router gradients against an independent reference.
+Include cases with a zero coefficient and with recomputation.
+
+### Attention with a new parallel layout
+
+Register `@register_component("attention", ...)` alongside
+[softmax Attention](../tierweave/modeling/gpt/components/attention/softmax.py)
+when the equation is unchanged. For a new mathematical family, add a sibling
+file in `attention/`. Specify local input and output layouts, global positions,
+parameter shards and how backward combines contributions. Declare cached
+inference support separately. For example, a different K/V exchange over
+the same CP ranks can reuse the group while changing the protocol signature.
+
+### Trace a component's communication groups
+
+For **any component that communicates**, record which groups it uses and
+which setup and binding sites change. Follow the group from declaration to use.
+
+1. **Declare the protocol.** In [`ComponentContract.communication`](#precision-and-communication-contracts),
+   give each logical group slot its adapter, payloads and versioned forward
+   protocol. For training, include backward and account for communication
+   repeated during recomputation.
+2. **Resolve the participants.** Reuse a group if its membership, rank order
+   and roles match. Otherwise update the caller's topology and supply the same
+   complete `GroupRegistry` on every rank before `ProcessGroups.create`.
+   Determine parameter replica groups and optimizer partitions separately.
+3. **Bind during construction.** Pass the `GroupSpec` and native handle to the
+   factory. See `training_topology` and `build_local_model` in the
+   [training example](../examples/training/distribution.py). Expose the
+   [module declarations](module_parallelism.md#module-communication-declarations).
+   `bind_component_contract` checks the logical mapping. Group creation stays
+   outside `forward`.
+4. **Check execution.** The [native training adapter](../tierweave/training/adapters/parallel.py)
+   accepts one outer participant group per atomic invocation. Split independent
+   groups into separate invocations or supply a dedicated adapter when needed.
+   Reuse existing collectives where possible. Verify ordering and completion
+   across ranks, rejection of incorrect bindings, and agreement of outputs and
+   gradients with the reference.

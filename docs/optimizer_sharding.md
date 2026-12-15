@@ -1,5 +1,9 @@
 # Configurable ZeRO-1 sharding scope
 
+This page describes the implemented whole-parameter policy. The
+[training sharding proposal](training_sharding.md) covers finer update
+partitions, sharded model weights and the optimizer refactor.
+
 `plan_bucket_layout(..., optimizer_shard_groups=...)` chooses how far optimizer
 state is sharded within each parameter replica group. The default assigns one
 owner to each complete parameter bucket across that full group. An explicit

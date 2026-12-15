@@ -1,8 +1,10 @@
 # TierWeave
 
-TierWeave combines a shared heterogeneous execution runtime with a PyTorch
-training and inference engines. It provides explicit parameter ownership, bounded offload and
-dependency-driven execution, with replaceable model components.
+TierWeave's PyTorch training and inference engines share a heterogeneous
+execution runtime. They provide explicit parameter ownership, bounded offload
+and dependency-driven execution with replaceable model components.
+The [design philosophy](docs/development/design.md#design-philosophy) guides
+how these pieces fit together across the LLM stack.
 
 The current implementation supports resident/streamed weights, configurable
 optimizer sharding, CPU/GPU state placement, recompute/retain, ordinary and

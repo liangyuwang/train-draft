@@ -24,6 +24,8 @@ route for each responsibility. `training.planning` chooses placements and
 ownership; `training.compilation` lowers selected plans to tasks;
 `training.engine` selects, certifies and executes them. `training.inspection`
 uses that same compilation path with metadata-only inputs.
+The [training sharding proposal](training_sharding.md) describes how a
+bucket could span several update owners and how to schedule sharded weights.
 
 ## Inference boundary
 
@@ -50,9 +52,10 @@ extensions. See
 
 ## Identity, execution and placement
 
-- `ParameterSpec.key` identifies one numerical optimization unit. Aliases and
-  repeated uses share that key. Muon units contain complete matrices; leading
-  dimensions may batch independent matrices.
+- `ParameterSpec.key` identifies a registered local parameter. Aliases and
+  repeated uses share that key. Explicit [optimizer units](optimizers.md#tp-task-execution)
+  can span several TP storage keys or divide a logical parameter into
+  independent matrices.
 - `Invocation.id` identifies an execution site. Multiple sites can reference
   the same parameters. The graph compiler adds microbatch identity.
 - `ParameterProfile` describes unique storage; `InvocationProfile` describes
