@@ -7,6 +7,7 @@ read/write semantics; runtime-backed allocations hold physical storage.
 | Source | Responsibility |
 | --- | --- |
 | [cache.py](cache.py) | `PagedKVCache` and `CacheReservation`: bounded page ownership and atomic batch append |
+| [attention.py](attention.py) | Single-layer paged state for repeated Attention calls against the same committed prefix |
 | [__init__.py](__init__.py) | Public state exports |
 
 Cache and reservation remain together because they share the same page ledger
@@ -52,3 +53,12 @@ the cache before returning the pages and retiring the cache backends.
 reservation in this cache by identity. Commit and rollback retire that identity
 with the reservation. Foreign and caller-created mappings retain their own
 model-facing computation semantics.
+
+`prepare_attention_cache` supplies a private cache for a fixed batch and a
+single `KVCacheSpec`. On one consuming stream, call `reset(length, phase)`
+for a live view. After a successful initial prefill, `commit_prefix()`
+publishes that history. Further resets roll back the previous append,
+reserve a fresh view and fill the new positions with NaNs so skipped writes
+are visible. `close()` retires any active view and releases the cache.
+Both commit and rollback await stream completion. Explicit FlashInfer uses
+the same [paged backend](../backends/flashinfer.py) as the inference adapter.

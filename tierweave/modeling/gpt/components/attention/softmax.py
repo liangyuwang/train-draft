@@ -87,6 +87,7 @@ from ..utils import (
     _validate_process_group,
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
 )
+from .inference import CAUSAL_INFERENCE
 
 
 CAUSAL_SOFTMAX_OPERATION = "causal_softmax_attention.v1"
@@ -317,6 +318,7 @@ def auto_attention(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "sdpa", modes=("training", "prefill", "decode"), backend="torch",
+    comparisons=(CAUSAL_INFERENCE,),
     operation=CAUSAL_SOFTMAX_OPERATION,
     contracts=_matching_contracts(
         "tierweave.attention.sdpa", modes=("training", "prefill", "decode"),
@@ -334,6 +336,7 @@ def sdpa_attention(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "eager", modes=("training", "prefill", "decode"), backend="torch",
+    comparisons=(CAUSAL_INFERENCE,),
     operation=CAUSAL_SOFTMAX_OPERATION, benchmark=_CAUSAL_BENCHMARK,
     contracts=_matching_contracts(
         "tierweave.attention.eager", modes=("training", "prefill", "decode"),
@@ -355,6 +358,7 @@ def eager_attention(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "flashinfer", modes=("prefill", "decode"), backend="flashinfer",
+    comparisons=(CAUSAL_INFERENCE,),
     dependencies=("torch", "flashinfer-python"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     contracts=_matching_contracts(
         "tierweave.attention.flashinfer", modes=("prefill", "decode"), dtypes=("float16", "bfloat16"),
@@ -519,6 +523,7 @@ def _check_flash_attention_tensor(qkv: Any) -> None:
 
 @register_component(
     "attention", "flash_attn", modes=("training", "prefill"), backend="flash_attn",
+    comparisons=(CAUSAL_INFERENCE,),
     operation=CAUSAL_SOFTMAX_OPERATION,
     contracts=_matching_contracts(
         "tierweave.attention.flash_attn2", modes=("training", "prefill"), dtypes=("float16", "bfloat16"),
@@ -1218,6 +1223,7 @@ def _check_flash_attention4_tensor(qkv: Any) -> None:
 
 @register_component(
     "attention", "flash_attn4", modes=("training", "prefill"), backend="flash_attn4",
+    comparisons=(CAUSAL_INFERENCE,),
     operation=CAUSAL_SOFTMAX_OPERATION,
     contracts=_matching_contracts(
         "tierweave.attention.flash_attn4", modes=("training", "prefill"), dtypes=("float16", "bfloat16"),

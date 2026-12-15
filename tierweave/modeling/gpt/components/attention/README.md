@@ -8,6 +8,7 @@ matching configurations, weights and logical input layouts.
 | File | Main entries and responsibility |
 | --- | --- |
 | [softmax.py](softmax.py) | `auto_attention`, `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_{fp8,nvfp4}_attention` and corresponding `_quantized_attention` factories, FlashAttention factories, native TP, CP and joint TP × CP, official PyTorch TP/SP and Transformer Engine CP |
+| [inference.py](inference.py) | Comparison shared by local prefill and cached prefill/decode implementations |
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
 | [__init__.py](__init__.py) | Public attention factories |
 
@@ -76,8 +77,7 @@ for a complete call.
 ### Check a parallel implementation against eager
 
 Use the same `attention.causal.training` declaration for a logical reference
-with training, prefill or decode operands. Timed module comparisons still
-cover full-sequence training. Eager projects the complete QKV and applies a
+with training, prefill or decode operands. The training case measures full sequences. Eager projects the complete QKV and applies a
 single global causal mask. Its score and softmax arithmetic is FP32 even
 when the projections and result use FP64.
 
@@ -124,6 +124,20 @@ the latest query to `reference_outputs`. The `prefill` mode returns every
 position and `decode` returns only the last position. Compare the latter
 with the one-token result from the candidate's head-sharded cache. Replaying
 the full prefix leaves the candidate's state untouched.
+
+## Compare attention inference
+
+The [inference comparison](inference.py) on `eager`, `sdpa`, `flash_attn`,
+`flash_attn4` and `flashinfer` measures one local call. The first two
+implementations support all modes. FlashAttention accepts uncached prefill.
+FlashInfer requires an explicit paged cache. The model sees the same
+`AttentionState` protocol as in normal inference.
+
+The untimed eager reference receives the complete sequence and original
+projection weights promoted to FP32 or FP64. Its final `sequence_length`
+outputs correspond to the current query. Cached cases also compare all
+stored keys and values in logical position order. See the
+[CLI and Python examples](../../../../../docs/benchmarking.md#compare-attention-inference).
 
 ## Compare Gated DeltaNet implementations
 

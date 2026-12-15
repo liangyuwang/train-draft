@@ -114,6 +114,17 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         self.assertEqual(self.invoke("run", "--builtin", "--name", "transformer_block_training", expected=1), "")
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_builtin_cached_decode_injects_a_real_cache(self):
+        params = {"cache": True, "mode": "decode", "sequence_length": 1, "history_length": 7, "page_size": 4}
+        report, = json.loads(self.invoke("run", "--builtin", "--name", "causal_attention_inference",
+                                         "--override", json.dumps({"parameters": params}),
+                                         "--warmup", "1", "--repeats", "2"))["reports"]
+        results = {r["candidate"]: r for r in report["results"]}
+        for name in ("eager", "sdpa"):
+            self.assertEqual(results[name]["status"], "passed")
+            self.assertEqual({check["name"] for check in results[name]["checks"]}, {"output", "key", "value"})
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_builtin_runs_only_selected_experiments_and_applies_named_overrides(self):
         args = ("run", "--builtin", "--warmup", "0", "--repeats", "1")
         body = json.loads(self.invoke(*args))

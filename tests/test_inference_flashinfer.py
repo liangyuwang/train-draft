@@ -325,6 +325,36 @@ class FlashInferBackendTests(unittest.TestCase):
         first.commit()
         second.commit()
 
+    def test_attention_benchmark_checks_native_paged_append_and_decode_against_full_history(self):
+        from functools import partial
+        from tierweave.benchmarking import get_benchmark, run_benchmark
+        from tierweave.inference import prepare_attention_cache
+        from tierweave.inference.backends.flashinfer import FlashInferBackend
+        from tierweave.modeling import gpt
+
+        benchmark = get_benchmark(gpt, "attention.causal.inference")
+        get_info = gpt.get_component_info
+
+        def with_cpu_fixture(kind, name):
+            info = get_info(kind, name)
+            return replace(info, devices=("cpu",)) if name == "flashinfer" else info
+
+        backend = partial(FlashInferBackend, workspace_bytes=256)
+        with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
+                mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
+                mock.patch("tierweave.inference.backends.flashinfer.FlashInferBackend", backend), \
+                mock.patch("torch.cuda.device", return_value=nullcontext()), \
+                mock.patch.object(gpt, "get_component_info", with_cpu_fixture):
+            for mode, query in (("prefill", 4), ("decode", 1)):
+                case = benchmark.case(mode=mode, dtype="float16", hidden_size=8, num_heads=2, page_size=2,
+                                      cache=True, history_length=3, sequence_length=query,
+                                      resources=prepare_attention_cache)
+                report = run_benchmark(case, ["flashinfer"], warmup=1, repeats=2, verify_timed=True)
+                self.assertEqual(report.results[1].status, "passed")
+                self.assertEqual(self.appends[-1][2], list(range(3, 3 + query)) * 2)
+                self.assertGreater(report.results[1].metadata["cache_backend_bytes"], 512)
+        self.assertEqual(len(self.appends), 8)
+
     def test_fake_library_runs_prepared_gpt_engine_without_retaining_model_state(self):
         from tierweave.inference import InferenceEngine, gpt_adapter
         from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt

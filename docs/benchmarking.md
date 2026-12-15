@@ -144,6 +144,7 @@ return a failing exit status when the requested device or runtime is unavailable
 
 | Surface and entry | Controls and actual effect declarations | Correctness and alignment | Time evidence | Resource evidence | Remaining gap |
 | --- | --- | --- | --- | --- | --- |
+| [Local attention inference](#compare-attention-inference) | Query length, history length, page size, mode, dtype and head geometry. | [Test](../tests/test_attention_inference_benchmark.py) checks query outputs and logical K/V against full-history eager. | **Case** includes both projections and any KV writes. | KV storage and prepared backend bytes. | Native GPU timings and allocator peaks. |
 | [Prefill, decode and KV paging](../examples/benchmarking/workloads/inference_stages.py) | Fixed FP32 model and token order. Vary chunking, cached attention or page size separately. | [Stage tests](../tests/test_inference_stages_benchmark.py) check all measured logits against uncached eager, committed lengths, pages and cleanup. | [Three cases](#measure-prefill-decode-and-kv-paging) time through CPU logits. [Trace helper](../examples/benchmarking/workloads/inference.py) also exposes per-step times. | Observed live pages and allocated KV pool bytes. | Native GPU timing, allocator peaks and distributed replicas. |
 | Full/token scoring through [`score_full`, `ScoreSelection`](../tierweave/inference/README.md#scoring-token-positions) | Positions, temperature, token IDs/top-k. Full-vocabulary normalization. `num_pages=0` removes persistent KV. | [Engine Test](../tests/test_inference_engine.py). Selected outputs versus full logits, zero-page and live-cache isolation. | Tests/OPD Records. No cached-versus-uncached scoring Case. | Zero KV allocation is structural. Forward/selected-output workspace peak unmeasured. | Completed scoring time and output/workspace bytes at matched selected positions. |
 | Prefix sharing through [`prefix_reuse_case`](../examples/benchmarking/workloads/inference.py) | Branch count, prompt/decode lengths and page size. Explicit fork within one weight version. | [Prefix reuse](../tests/test_prefix_reuse_benchmark.py) and [FlashInfer CPU doubles](../tests/test_inference_flashinfer_graph.py) check logits, shared pages, partial-page copies and cleanup. | **Case** measuring independent prefill versus fork. CPU [Record](validation.md#explicit-prefix-reuse-benchmark). | Observed live-page counts, fixed KV-pool bytes and [logical reference budgets](../tests/test_inference_memory_declarations.py). | Native GPU timings/allocator peaks. Serving cache-hit search and KV offload are unimplemented. |
@@ -504,6 +505,44 @@ The report gives each tensor's maximum absolute error and count of elements
 outside the chosen `rtol` and `atol`.
 See the [validation record](validation.md#local-attention-training-benchmark)
 for a measured CPU comparison.
+
+### Compare attention inference
+
+The built-in `causal_attention_inference` measures one module call, including
+QKV projection, causal attention, any cache writes and output projection.
+The default runs uncached prefill. Use `cache=true` for paged prefill,
+add `history_length` to append to a prefix and select `mode="decode"`
+with `sequence_length=1` for single-token decode. All rows share the same
+prefix length. The following call crosses a page boundary.
+
+```sh
+python scripts/benchmark.py run --builtin --name causal_attention_inference \
+  --override '{"parameters":{"cache":true,"history_length":8,"sequence_length":1,"mode":"decode"}}' \
+  --format text
+```
+
+The CLI supplies the cache factory. In Python, pass it explicitly for cached calls.
+
+```python
+from tierweave.benchmarking import get_benchmark, run_benchmark
+from tierweave.inference import prepare_attention_cache
+from tierweave.modeling import gpt
+
+attention = get_benchmark(gpt, "attention.causal.inference")
+case = attention.case(cache=True, history_length=7, sequence_length=4,
+                      resources=prepare_attention_cache, performance_baseline="sdpa")
+report = run_benchmark(case, ["eager", "sdpa"], verify_timed=True)
+```
+
+Eager and SDPA support all three calls. FlashAttention 2 and 4 require
+uncached prefill. For `flashinfer`, select cached execution on compatible
+NVIDIA hardware with FP16 or BF16. Each implementation builds its own
+prefix. Cache allocation, prefix computation, reservation, planning and
+observation occur outside the timed call. Each sample writes fresh slots
+at the same absolute positions. The untimed CPU reference replays the
+complete history without a cache. Checks cover the requested suffix
+and, for cached calls, all logical K/V entries. Recorded storage covers
+KV pages and declared backend buffers, excluding private native scratch.
 
 ### Compare embedding, dense FFN and LM head
 

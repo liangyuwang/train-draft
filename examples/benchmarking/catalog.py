@@ -6,6 +6,7 @@ from pathlib import Path
 from tierweave import communication
 from tierweave.benchmarking import BenchmarkRegistry, register_benchmarks
 from tierweave.benchmarking.modules import operation_candidates
+from tierweave.inference import prepare_attention_cache
 from tierweave.modeling import gpt
 from tierweave.modeling.gpt.components.attention.softmax import CAUSAL_SOFTMAX_OPERATION
 from tierweave.training import optimizers
@@ -40,7 +41,7 @@ def _parameters(point, fields):
 def build_registry() -> BenchmarkRegistry:
     """Combine built-in comparisons and example workloads without allocating models."""
     registry = BenchmarkRegistry()
-    register_benchmarks(registry, gpt)
+    register_benchmarks(registry, gpt, resources={"attention.causal.inference": prepare_attention_cache})
     register_benchmarks(registry, optimizers)
     register_benchmarks(registry, communication)
 

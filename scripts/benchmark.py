@@ -218,6 +218,12 @@ def _world(device):
         yield dist.get_rank()
 
 
+def _attention_cache(*args, **kwargs):
+    from tierweave.inference import prepare_attention_cache
+
+    return prepare_attention_cache(*args, **kwargs)
+
+
 def _experiments(args):
     from tierweave import communication
     from tierweave.benchmarking import (
@@ -228,6 +234,7 @@ def _experiments(args):
     from importlib.util import find_spec
 
     sources = [communication]
+    resources = {}
     builtin = args.builtin or (args.distributed and args.manifest is None)
     if builtin:
         # The default distributed sweep contains only primitives. Other
@@ -237,13 +244,15 @@ def _experiments(args):
             from tierweave.modeling import gpt
 
             sources.insert(0, gpt)
+            resources[gpt] = {"attention.causal.inference": _attention_cache}
         if not args.distributed and find_spec("tierweave.training") is not None:
             from tierweave.training import optimizers
 
             sources.append(optimizers)
     if builtin and args.manifest is None:
         registry = BenchmarkRegistry()
-        benchmarks = [item for source in sources for item in register_benchmarks(registry, source)]
+        benchmarks = [item for source in sources
+                      for item in register_benchmarks(registry, source, resources=resources.get(source))]
         if args.case == "run" and args.name is None:
             # Preserve the single-process defaults. A distributed default run
             # uses only operations with a candidate for the requested backend.
