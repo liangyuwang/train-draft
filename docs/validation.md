@@ -503,6 +503,36 @@ disabled, 137 dependency-free tests passed.
   reuse and page cleanup using a test engine. These checks did not measure
   throughput or peak allocator memory.
 
+## Local GPT scheduling windows
+
+On 2026-12-14 the [two-layer GPT case](../tierweave/training/engine/README.md#compare-completed-training-steps)
+ran in the working tree based on `09e5bee` on Apple M1, macOS 26.0.1,
+Python 3.11.13, PyTorch 2.8.0, one Torch thread and two backend workers.
+Default shape and seed 2026 gave four microbatches of eight sequences of
+length eight, hidden width 16, 24 parameter tensors and eight buckets.
+Each row changes one control from 1 to 2, with two warmups and five timed
+second steps per side. Times are medians in milliseconds with observed ranges.
+
+| Window and common placement | 1 | 2 | Peak leased host staging bytes, 1 → 2 |
+| --- | ---: | ---: | ---: |
+| `prefetch_depth`, streamed weights | 30.607 (29.830–31.439) | 29.661 (29.021–30.804) | 14,144 → 17,536 |
+| `grad_transfer_window`, CPU gradients | 30.716 (29.590–31.242) | 28.629 (28.207–38.075) | 8,768 → 17,536 |
+| `optimizer_window`, resident weights and local gradients | 27.813 (27.290–27.857) | 27.217 (26.548–28.574) | 3,392 → 6,592 |
+
+Each pair passed the whole-model PyTorch and publication checks with zero
+observed cross-configuration drift. The streamed workload completed 32
+weight staging tasks per step. CPU accumulation completed 16 contribution
+transfers. Both the slot capacities and the actual dependency maps changed
+in all three comparisons. The optimizer comparison kept the same edge counts.
+With resident weights, increasing prefetch depth from 64 to 128 changed neither
+the nonempty slot capacities nor the dependencies. The command returned 1
+with a failed `window_effect` check, retained samples and no speedup.
+
+Timing ranges overlap on this CPU. These observations do not establish a
+stable throughput improvement or GPU overlap. Focused regression ran 533
+tests with five skips and no failures. With site packages disabled, 85 tests
+ran with 22 skips and no failures.
+
 ## Completed training step comparisons
 
 On 2026-12-14 the [training-step case](../tierweave/training/engine/README.md#compare-completed-training-steps)
@@ -512,6 +542,8 @@ Torch thread and two backend workers. Runs used the working tree based on
 and five timed samples per implementation. Each row has its own baseline.
 Both sides include task tracing and exclude the first update. Times below
 are medians with the observed minimum and maximum in parentheses.
+These Linear measurements predate the switch to planned buckets. Use a fresh
+baseline with the current layout when evaluating a performance change.
 
 | Changed setting | Baseline (ms) | Candidate (ms) | Observed candidate behavior |
 | --- | ---: | ---: | --- |

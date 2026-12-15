@@ -15,7 +15,7 @@ parallelism and other feature contracts.
 | Work | Read first | Main entry |
 | --- | --- | --- |
 | Run steps, register phases, reuse or certify plans | [engine](engine/README.md) | `TrainingEngine` |
-| Compare weight streaming, gradient placement or BF16 gradient storage across complete updates | [engine benchmark](engine/README.md#compare-completed-training-steps) | `training_step_case` |
+| Compare placement, scheduling windows and gradient storage on complete Linear or GPT updates | [engine benchmark](engine/README.md#compare-completed-training-steps) | `training_step_case` |
 | Expose a completed step's compute weights for online handoff | [weight source](engine/weight_source.py) | `weight_source(engine, parameter_shards=...)` |
 | Save and restore complete named training states | [checkpointing](checkpointing/README.md) | `CheckpointManager`, `ParameterStoreState`, `RNGState` |
 | Allocate or mutate parameters, gradients and optimizer state | [state](state/README.md) | `ParameterStore`, `BucketLayoutPlan` |

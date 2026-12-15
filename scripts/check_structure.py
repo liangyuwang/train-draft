@@ -49,6 +49,9 @@ TRAINING_DEPENDENCIES = {
     "engine": frozenset({"adapters", "compilation", "optimizers", "pipeline", "policy", "state"}),
     "inspection": frozenset({"adapters", "compilation", "engine", "optimizers", "pipeline", "policy", "state"}),
 }
+# A workload may build the layout it will measure. The engine still consumes
+# a caller-supplied plan and cannot select its own placement.
+TRAINING_DEPENDENCIES["engine.benchmark"] = TRAINING_DEPENDENCIES["engine"] | {"planning"}
 TRAINING_FACADES = frozenset({"tierweave.training", "tierweave.training.contracts"})
 IGNORED_DIRECTORIES = frozenset({
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
@@ -408,7 +411,8 @@ def check_repository(root: Path) -> Report:
                       f"training.{owner} cannot depend on aggregate facade {target}; import the owning module")
             else:
                 destination_owner = target.split(".")[2]
-                allowed = TRAINING_DEPENDENCIES.get(owner)
+                module = source.module.removeprefix("tierweave.training.")
+                allowed = TRAINING_DEPENDENCIES.get(module, TRAINING_DEPENDENCIES.get(owner))
                 if allowed is None or (destination_owner != owner and destination_owner not in allowed):
                     error(source.relative_path, line, "training-layer",
                           f"training.{owner} cannot depend on training.{destination_owner}: {target}; "

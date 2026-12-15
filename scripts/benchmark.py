@@ -36,7 +36,7 @@ def arguments(argv=None):
         ("attention-training", "Compare causal attention forward and backward"),
         ("prefix-reuse", "Compare independent prefill and explicit KV fork on a small FP32 GPT"),
         ("gradient-accumulation", "Measure storage, rounding and drift for FP32 and BF16 gradients"),
-        ("training-step", "Compare a completed training step while varying one registered option"),
+        ("training-step", "Compare completed training steps under registered configurations"),
     ):
         command = commands.add_parser(name, help=description, description=description,
                                       formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -48,11 +48,14 @@ def arguments(argv=None):
         command.add_argument("--atol", type=float)
         command.add_argument("--min-speedup", type=float, help="Require a minimum median speedup for each measured candidate")
         if name == "training-step":
+            command.add_argument("--workload", choices=("linear", "gpt"), default="linear", help="Training workload")
             command.add_argument("--option", choices=("offload.weight", "offload.grad", "precision.grad_storage_dtype"),
-                                 default="offload.weight", help="Registered setting to vary against the baseline")
+                                 help="Shortcut setting to vary; defaults to offload.weight without JSON configurations")
+            command.add_argument("--reference", help="Reference JSON object, defaults to workload defaults")
+            command.add_argument("--candidate", help="Candidate JSON object, expanded independently from workload defaults")
             command.add_argument("--microbatches", type=int, default=4, help="Gradient accumulation microbatches")
             command.add_argument("--batch-size", type=int, default=8, help="Examples per microbatch")
-            command.add_argument("--width", type=int, default=16, help="Input and output width of the linear layer")
+            command.add_argument("--width", type=int, default=16, help="Linear input/output width or GPT hidden width")
         elif name == "gradient-accumulation":
             command.add_argument("--elements", type=int, default=4096, help="Elements in one gradient")
             command.add_argument("--contributions", type=int, default=8, help="Ordered additions per sample")
@@ -86,8 +89,13 @@ def arguments(argv=None):
     if args.case == "prefix-reuse":
         if args.branches < 2 or args.prompt_length < 1 or args.steps < 0 or args.page_size < 1:
             parser.error("prefix reuse requires branches >= 2, positive prompt length/page size, and steps >= 0")
-    if args.case == "training-step" and min(args.microbatches, args.batch_size, args.width) < 1:
-        parser.error("training step requires positive microbatches, batch size and width")
+    if args.case == "training-step":
+        if min(args.microbatches, args.batch_size, args.width) < 1:
+            parser.error("training step requires positive microbatches, batch size and width")
+        if args.reference is not None and args.candidate is None:
+            parser.error("--reference requires --candidate")
+        if args.option is not None and (args.reference is not None or args.candidate is not None):
+            parser.error("--option cannot be combined with --reference or --candidate")
     return args
 
 
@@ -108,8 +116,10 @@ def benchmark_case(args):
     if args.case == "training-step":
         from tierweave.training.engine.benchmark import training_step_case
 
-        yield training_step_case(option=args.option, microbatches=args.microbatches, batch_size=args.batch_size,
-                                 width=args.width, device=args.device, seed=args.seed, **tolerances), (args.option,)
+        case = training_step_case(workload=args.workload, option=args.option, reference=args.reference,
+                                  candidate=args.candidate, microbatches=args.microbatches, batch_size=args.batch_size,
+                                  width=args.width, device=args.device, seed=args.seed, **tolerances)
+        yield case, (case.variable,)
         return
     if args.case == "gradient-accumulation":
         from tierweave.training.state.benchmark import gradient_accumulation_case

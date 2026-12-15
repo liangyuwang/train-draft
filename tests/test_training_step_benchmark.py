@@ -38,7 +38,7 @@ class TrainingStepBenchmarkTests(unittest.TestCase):
     def measure(self, option="offload.weight", *, warmup=1, repeats=2, **options):
         case = training_step_case(option=option, microbatches=2, batch_size=2, width=4, **options)
         with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="BF16 gradient storage|Block 'linear' stores gradients in BF16"
+            warnings.filterwarnings("ignore", message="BF16 gradient storage|Block 'model' stores gradients in BF16"
                                     "|CPU gradient offload", category=RuntimeWarning)
             return run_benchmark(case, [case.variable], warmup=warmup, repeats=repeats)
 

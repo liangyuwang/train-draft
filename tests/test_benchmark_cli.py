@@ -140,12 +140,49 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertEqual(len(candidate["seconds"]), 1)
         self.assertTrue(candidate["checks"])
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_training_step_json_configurations_report_all_effective_changes(self):
+        cases = (
+            ("gpt", ("--reference", '{"offload.weight":true,"engine.prefetch_depth":1}',
+                     "--candidate", '{"offload.weight":true,"engine.prefetch_depth":2}'),
+             {"engine.prefetch_depth": (1, 2)}),
+            ("linear", ("--candidate", '{"offload.grad":true,"engine.grad_transfer_window":1}'),
+             {"offload.grad": (False, True), "engine.grad_transfer_window": (2, 1)}),
+        )
+        for workload, configurations, expected in cases:
+            with self.subTest(workload=workload):
+                status, report = self.invoke("training-step", "--workload", workload, *configurations,
+                                             "--microbatches", "2", "--batch-size", "2", "--width", "8")
+                self.assertEqual(status, 0)
+                self.assertEqual(report["reference"], "baseline")
+                self.assertEqual(report["variable"], "configuration")
+                changes = report["conditions"]["configuration"]["changes"]
+                self.assertEqual({change["name"]: (change["reference"], change["candidate"]) for change in changes},
+                                 expected)
+                candidate = report["results"][-1]
+                self.assertEqual(candidate["candidate"], "configuration")
+                self.assertEqual(candidate["status"], "passed")
+                self.assertEqual(len(candidate["seconds"]), 1)
+                self.assertTrue(candidate["checks"])
+
+    def test_training_step_invalid_json_fails_with_diagnostic(self):
+        for candidate in ("{", "[]", '{"unknown.setting":true}'):
+            output, errors = io.StringIO(), io.StringIO()
+            with self.subTest(candidate=candidate), redirect_stdout(output), redirect_stderr(errors):
+                status = main(["training-step", "--candidate", candidate, "--warmup", "0", "--repeats", "1"])
+                self.assertEqual(status, 1)
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn("benchmark:", errors.getvalue())
+
     def test_invalid_configuration_fails_before_execution(self):
         for args in (("prefix-reuse", "--branches", "1"), ("prefix-reuse", "--steps", "-1"),
                      ("rms-norm", "--atol", "nan"), ("attention-training", "--repeats", "0"),
                      ("attention-training", "--min-speedup", "inf"), ("rms-norm", "--min-speedup", "0"),
                      ("training-step", "--width", "0"), ("training-step", "--microbatches", "0"),
-                     ("training-step", "--batch-size", "-1"), ("training-step", "--option", "offload.master_weight")):
+                     ("training-step", "--batch-size", "-1"), ("training-step", "--option", "offload.master_weight"),
+                     ("training-step", "--workload", "unknown"), ("training-step", "--reference", "{}"),
+                     ("training-step", "--option", "offload.weight", "--candidate", "{}"),
+                     ("training-step", "--option", "offload.grad", "--reference", "{}", "--candidate", "{}")):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 main(args)
 

@@ -24,6 +24,7 @@ python scripts/benchmark.py attention-training --shape 2 8 64 --heads 4
 python scripts/benchmark.py prefix-reuse --branches 8 --prompt-length 32 --steps 3 --page-size 16
 python scripts/benchmark.py gradient-accumulation --elements 4096 --contributions 8
 python scripts/benchmark.py training-step --option offload.weight --microbatches 4 --batch-size 8 --width 16
+python scripts/benchmark.py training-step --workload gpt --reference '{"offload.weight":true,"engine.prefetch_depth":1}' --candidate '{"offload.weight":true,"engine.prefetch_depth":2}'
 ```
 
 Each command writes one JSON report to stdout. Use `--device`, `--seed`,
@@ -39,13 +40,23 @@ uses a small FP32 GPT with SDPA and fixed decode inputs.
 The [gradient workload](../training/state/README.md#compare-gradient-storage)
 checks each storage recipe independently and reports drift from FP32.
 The [completed training step](../training/engine/README.md#compare-completed-training-steps)
-uses one FP32 linear layer on a single rank with recomputation and CPU AdamW.
+offers `--workload linear` (the default) and a two-layer `--workload gpt`, both
+single-rank FP32 workloads with recomputation and CPU AdamW.
+The GPT workload uses sequence length 8 and vocabulary size 32. The `--width`
+argument sets its hidden width (a multiple of four) or the linear layer's input/output width.
 Choose `--option offload.weight` (the default), `offload.grad`, or
 `precision.grad_storage_dtype` to vary one registered setting against `baseline`.
-Each trial starts from the same state, performs an untimed first update with
-the same nonzero, exactly representable gradients, and times the second update
-with a warm plan cache through training-state and weight publication.
-Setup, reset and numerical checks stay outside that timing.
+BF16 gradient storage is currently supported only by the linear workload.
+For configuration comparisons, use `--candidate` and optionally `--reference`
+with JSON objects instead of `--option`. Each side starts from the same defaults.
+Repeat shared overrides in both objects. The GPT example holds weight offload
+enabled while changing only prefetch depth. Supported settings also include
+`engine.optimizer_window` and `engine.grad_transfer_window`.
+JSON comparisons use `configuration` as both the variable and candidate name.
+See `conditions.configuration.effective_changes` for controls that actually differ.
+Each trial times the second update with a warm plan cache through training-state
+and weight publication. Setup, state reset, the first update and numerical
+checks stay outside that timing.
 `--rtol` and `--atol` control only the comparison against the baseline.
 Independent checks of each precision recipe still apply.
 The report records the configuration change, logical tensor bytes and named

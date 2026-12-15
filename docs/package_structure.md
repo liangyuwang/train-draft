@@ -106,7 +106,9 @@ tierweave/
     __init__.py            Stable public training exports
     contracts.py           Compatibility exports for configuration and step records
     engine/                Lifecycle, phase guards, template cache and distributed agreement
-      benchmark.py         Local AdamW step comparisons for placement and gradient precision
+      benchmark.py         Complete local Linear and GPT step comparisons with planned storage
+      _benchmark_config.py Registry validation and effective workload settings
+      _benchmark_workloads.py Seeded batches and whole-model PyTorch references
     state/                 Parameter storage, ownership/layout, gradients and publication
       benchmark.py         FP32/BF16 gradient accumulation and storage comparison
     checkpointing/         Logical/layout state contracts, PyTorch DCP adapter and coordinated resume
@@ -265,6 +267,7 @@ allowed; the table lists the other training features each may import.
 | `policy` | `adapters`, `optimizers`, `state` |
 | `compilation` | `adapters`, `optimizers`, `pipeline`, `policy`, `state` |
 | `engine` | `adapters`, `compilation`, `optimizers`, `pipeline`, `policy`, `state` |
+| `engine.benchmark` | Same as `engine`, plus `planning` to build the workload's bucket layout |
 | `inspection` | `adapters`, `compilation`, `engine`, `optimizers`, `pipeline`, `policy`, `state` |
 
 For example, state cannot import engine, compilation cannot import inspection,

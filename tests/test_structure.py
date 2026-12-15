@@ -374,7 +374,7 @@ class StructureCheckerTests(unittest.TestCase):
 
     def test_training_reverse_dependencies_are_rejected_at_the_source(self):
         for source, target in (
-            ("state", "engine"), ("engine", "inspection"),
+            ("state", "engine"), ("engine", "inspection"), ("engine", "planning"),
             ("pipeline", "compilation"), ("planning", "engine"),
             ("optimizers", "policy"), ("adapters", "state"),
             ("compilation", "inspection"),
@@ -390,6 +390,12 @@ class StructureCheckerTests(unittest.TestCase):
                 self.assertEqual((violations[0].path, violations[0].line), (path, 1))
                 self.assertIn(f"training.{source}", violations[0].message)
                 self.assertIn(f"training.{target}", violations[0].message)
+
+    def test_step_benchmark_can_plan_workloads_without_changing_engine_dependencies(self):
+        files = self.training_packages()
+        files["tierweave/training/engine/benchmark.py"] = "from ..planning.api import Value\n"
+        report = self.check(files)
+        self.assertTrue(report.ok, report.diagnostics)
 
     def test_training_rules_cover_named_module_star_and_dynamic_imports(self):
         forms = (

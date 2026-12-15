@@ -1,0 +1,142 @@
+"""Composed policies and multi-block GPT steps retain independent reference checks."""
+import importlib.util
+import json
+import unittest
+from unittest.mock import patch
+
+from tierweave.benchmarking import run_benchmark
+from tierweave.training.engine.benchmark import training_step_case
+from tierweave.training.engine.engine import TrainingEngine
+
+
+class TrainingStepConfigurationTests(unittest.TestCase):
+    def test_each_side_uses_its_own_defaults_and_namespaced_changes(self):
+        reference = {"offload.weight": True, "engine.prefetch_depth": 1}
+        candidate = {"offload.grad": True, "engine.optimizer_window": 1, "engine.grad_transfer_window": 1}
+        for left, right in ((reference, json.dumps(candidate)), (json.dumps(reference), candidate)):
+            with self.subTest(reference=type(left).__name__):
+                case = training_step_case(reference=left, candidate=right)
+                self.assertEqual((case.reference, case.variable), ("baseline", "configuration"))
+                changes = {item["name"]: (item["reference"], item["candidate"])
+                           for item in case.conditions["configuration"]["changes"]}
+                self.assertEqual(changes, {"offload.weight": (True, False), "offload.grad": (False, True),
+                    "engine.prefetch_depth": (1, 2), "engine.optimizer_window": (2, 1),
+                    "engine.grad_transfer_window": (2, 1)})
+        precision = training_step_case(candidate={"offload.weight": True, "precision.grad_storage_dtype": "bfloat16"})
+        self.assertEqual({item["name"] for item in precision.conditions["configuration"]["changes"]},
+                         {"offload.weight", "precision.grad_storage_dtype"})
+
+    def test_ambiguous_invalid_and_unsupported_comparisons_are_rejected(self):
+        invalid = (
+            dict(option="offload.weight", candidate={"offload.grad": True}),
+            dict(reference={"offload.weight": True}), dict(candidate={}),
+            dict(candidate={"precision.grad_storage_dtype": "float32"}),
+            dict(candidate={"engine.grad_transfer_window": 3}),
+            dict(workload="gpt", width=7, candidate={"offload.grad": True}),
+            dict(reference={"offload.grad": True}, candidate={"offload.grad": True}),
+            dict(candidate='{"offload.weight":true,"offload.weight":false}'),
+            dict(candidate="{"), dict(candidate="[]"), dict(candidate={"unknown": 1}),
+            dict(candidate={"engine.check_finite": False}), dict(candidate={"offload.master_weight": False}),
+            dict(candidate={"precision.weight_dtype": "float16"}), dict(candidate={"engine.prefetch_depth": 0}),
+            dict(candidate={"offload.grad": True, "precision.grad_storage_dtype": "bfloat16"}),
+            dict(workload="gpt", option="precision.grad_storage_dtype"),
+            dict(workload="gpt", candidate={"precision.grad_storage_dtype": "bfloat16"}),
+            dict(workload="unknown", candidate={"offload.weight": True}),
+        )
+        for options in invalid:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                training_step_case(**options)
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+class GPTStepConfigurationTests(unittest.TestCase):
+    def measure(self, **options):
+        case = training_step_case(workload="gpt", width=16, batch_size=2, microbatches=2,
+            reference={"offload.weight": True, "engine.prefetch_depth": 1},
+            candidate={"offload.weight": True, "engine.prefetch_depth": 2}, **options)
+        return run_benchmark(case, [case.variable], warmup=0, repeats=1)
+
+    def test_streamed_gpt_windows_update_all_parameters_and_preserve_rng(self):
+        import torch
+
+        rng = torch.get_rng_state().clone()
+        report = self.measure()
+        self.assertEqual([result.status for result in report.results], ["reference", "passed"])
+        for result in report.results:
+            metadata = result.metadata
+            counts = metadata["update_counts"]
+            self.assertTrue(metadata["plan_reused"])
+            self.assertGreater(metadata["buckets"], 1)
+            self.assertEqual(metadata["arena_bytes"]["cpu"], sum(metadata["tensor_bytes"].values()))
+            for prefix in ("blocks.0.", "blocks.1."):
+                self.assertTrue(any(prefix in name for name in counts))
+            self.assertEqual(metadata["version"], 2)
+            self.assertTrue(all(value == {"version": 2, "master_version": 2, "optimizer_step": 2}
+                                for value in counts.values()))
+            self.assertGreater(metadata["weight_stages"], 4)
+            self.assertEqual(metadata["cpu_gradient_batches"], 0)
+            self.assertEqual(metadata["tensor_bytes"]["resident"], 0)
+            self.assertGreater(metadata["tensor_bytes"]["master"], 4 * 16 * 16)
+            self.assertEqual(len(result.seconds), 1)
+        self.assertEqual([r.metadata["staging_slots"]["host.weights"]["count"] for r in report.results], [1, 2])
+        effect = next(c for c in report.results[1].checks if c.name == "window_effect")
+        self.assertTrue(effect.metrics["dependencies_changed"])
+        self.assertTrue(effect.metrics["staging_slots_changed"])
+        self.assertEqual(report.results[-1].checks, self.measure().results[-1].checks)
+        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+        json.dumps(report.to_dict(), allow_nan=False)
+
+    def test_window_without_active_slots_or_edges_cannot_claim_speedup(self):
+        case = training_step_case(microbatches=1, reference={"engine.prefetch_depth": 4},
+                                  candidate={"engine.prefetch_depth": 8})
+        report = run_benchmark(case, [case.variable], warmup=0, repeats=1)
+        result = report.results[1]
+        self.assertNotIn("host.weights", result.metadata["staging_slots"])
+        self.assertEqual(result.status, "mismatch")
+        self.assertEqual([c.name for c in result.checks if not c.passed], ["window_effect"])
+        self.assertEqual(len(result.seconds), 1)
+        self.assertIsNone(report.to_dict()["results"][1]["median_speedup"])
+
+    def test_gradient_transfer_window_applies_to_every_block(self):
+        case = training_step_case(workload="gpt", microbatches=2, batch_size=2,
+                                  reference={"offload.grad": True, "engine.grad_transfer_window": 1},
+                                  candidate={"offload.grad": True, "engine.grad_transfer_window": 2})
+        report = run_benchmark(case, [case.variable], warmup=0, repeats=1)
+        self.assertEqual(report.results[1].status, "passed")
+        for count, result in enumerate(report.results, 1):
+            self.assertEqual(result.metadata["staging_slots"]["host.gradients"]["count"], count)
+            self.assertEqual(result.metadata["cpu_gradient_batches"], 2 * len(result.metadata["blocks"]))
+
+    def test_one_bucket_may_change_capacity_without_schedule_changes(self):
+        case = training_step_case(candidate={"engine.optimizer_window": 1})
+        report = run_benchmark(case, [case.variable], warmup=0, repeats=1)
+        result = report.results[1]
+        self.assertEqual(result.status, "passed")
+        effect = next(c for c in result.checks if c.name == "window_effect")
+        self.assertTrue(effect.metrics["staging_slots_changed"])
+        self.assertFalse(effect.metrics["dependencies_changed"])
+
+    def test_shared_gpt_parameter_faults_cannot_hide_behind_cross_policy_agreement(self):
+        original = TrainingEngine.train_step
+        for field in ("first_moment", "gradient"):
+            with self.subTest(field=field):
+                def corrupt(engine, *args, **kwargs):
+                    result = original(engine, *args, **kwargs)
+                    if result.version == 2:
+                        key = next(name for name in engine.store.entries if "blocks." in name)
+                        entry = engine.store.entries[key]
+                        tensor = entry.gradient if field == "gradient" else entry.optimizer_state[field]
+                        tensor.add_(1)
+                    return result
+
+                with patch.object(TrainingEngine, "train_step", corrupt):
+                    report = self.measure(rtol=1e6, atol=1e6)
+                result = report.results[-1]
+                self.assertEqual(result.status, "mismatch")
+                self.assertTrue(any(not check.passed for check in result.checks))
+                self.assertEqual(len(result.seconds), 1)
+                self.assertIsNone(report.to_dict()["results"][-1]["median_speedup"])
+
+
+if __name__ == "__main__":
+    unittest.main()
