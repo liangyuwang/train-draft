@@ -1,7 +1,7 @@
 """Metadata-first catalogue facade; builtin loading has no native side effects."""
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Collection, Sequence
 
 from . import catalog
 from .catalog import CommunicationRegistration
@@ -61,9 +61,9 @@ def default_operations(backend: str, *, provider: str = "torch.distributed") -> 
 
 
 def default_implementations(operations: Sequence[str], *,
-                            provider: str = "torch.distributed") -> dict[tuple[str, str], str]:
+                            backends: Collection[str]) -> dict[tuple[str, str], str]:
     _ensure_builtins()
-    return catalog.default_implementations(operations, provider=provider)
+    return catalog.default_implementations(operations, backends=backends)
 
 
 __all__ = ("CommunicationRegistration", "register_communication_backend", "register_communication_implementation",

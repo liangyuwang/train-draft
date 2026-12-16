@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Sequence
 
 from .contracts import CommunicationBackend, CommunicationImplementation
 
@@ -97,10 +97,10 @@ def default_operations(backend: str, *, provider: str = "torch.distributed") -> 
                         if selected == backend and _implementations[name].info.provider == provider))
 
 
-def default_implementations(operations: Sequence[str], *, provider: str) -> dict[tuple[str, str], str]:
+def default_implementations(operations: Sequence[str], *, backends: Collection[str]) -> dict[tuple[str, str], str]:
     """Snapshot operation/backend defaults before any rank binds its local groups."""
     return {(operation, backend): name for (operation, backend), name in _defaults.items()
-            if operation in operations and (provider, backend) in _backends}
+            if operation in operations and backend in backends}
 
 
 __all__ = ("CommunicationRegistration", "register_communication_backend", "register_communication_implementation",

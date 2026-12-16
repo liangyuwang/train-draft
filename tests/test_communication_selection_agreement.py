@@ -23,6 +23,7 @@ class CommunicationSelectionAgreementTests(unittest.TestCase):
                                  template=SimpleNamespace(coalescing_settings=("off", 8, 1048576)))
 
         def gather(output, packet, group):
+            self.assertEqual(packet[12], expected)
             other = list(packet)
             other[0] = 1
             other[12] = (("world", "another_all_reduce"),)
@@ -32,8 +33,11 @@ class CommunicationSelectionAgreementTests(unittest.TestCase):
              patch("torch.distributed.get_world_size", return_value=2), \
              patch("torch.distributed.all_gather_object", side_effect=gather), \
              patch.object(engine, "_certify_pipeline", side_effect=AssertionError("late agreement")):
-            with self.assertRaisesRegex(ValueError, "communication implementation selections"):
-                engine._select_distributed_plan(cached, "default", 1, object(), None)
+            for digest in (None, bytes(32)):
+                engine.communicator.selection_digest = digest
+                expected = digest if digest is not None else engine.communicator.selection_signature
+                with self.assertRaisesRegex(ValueError, "communication implementation selections"):
+                    engine._select_distributed_plan(cached, "default", 1, object(), None)
 
 
 if __name__ == "__main__":

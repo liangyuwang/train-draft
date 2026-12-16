@@ -225,7 +225,9 @@ class _CommunicationOperations:
         offer = (False, "Capability could not be established")
         coalescing_offer = (False, "Capability could not be established", ())
         settings = (("off", 8, 1048576) if cached is None else cached.template.coalescing_settings)
-        selection_signature = getattr(self.communicator, "selection_signature", ())
+        selection_signature = getattr(self.communicator, "selection_digest", None)
+        if selection_signature is None:
+            selection_signature = getattr(self.communicator, "selection_signature", ())
         try:
             if error is None:
                 offer = self._communication_offer()

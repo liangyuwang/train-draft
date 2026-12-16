@@ -73,6 +73,10 @@ class RoutingComparisonTests(unittest.TestCase):
             self.assertIn("capacity", plan.prepare(ctx))
             hint.assert_called_once_with(world, 3, 128, num_topk=2, use_fp8_dispatch=False,
                                          allow_hybrid_mode=True, allow_multiple_reduction=True)
+            for invalid in (None, -1, float("nan"), True):
+                hint.return_value = invalid
+                with self.assertRaisesRegex(RuntimeError, "invalid BF16 buffer capacity"):
+                    plan.prepare(ctx)
             hint.side_effect = TypeError("unexpected native API")
             with self.assertRaisesRegex(RuntimeError, "failed to determine"):
                 plan.prepare(ctx)

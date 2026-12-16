@@ -6,6 +6,8 @@ own backend calls; this module owns routes, leases and task completion.
 from __future__ import annotations
 
 from datetime import timedelta
+import hashlib
+import json
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -19,7 +21,9 @@ from ..core.cache import VersionedDict
 from ..communication.binding import bind_communication
 from ..communication.collectives.coalesced import NCCL_BATCH, NCCL_PRIMITIVES
 from ..communication.registry import default_implementations, get_communication_implementation
-from ..communication.backends.torch_distributed import create_group, destroy_group, validate_group_backend
+from ..communication.backends.torch_distributed import (
+    GROUP_BACKENDS, create_group, destroy_group, validate_group_backend,
+)
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
 from .coalescing import (
     CoalescingCapability, probe_coalescing_capability, submit_collective_batch,
@@ -450,7 +454,7 @@ class Communicator:
             raise ValueError("Communication topology declarations require nonempty names")
         if set(self.topologies) - (groups.specs.keys() | cpu_names):
             raise ValueError("Topology declarations reference unknown communication groups; configure CPU route metadata first")
-        defaults = default_implementations(_RUNTIME_OPERATIONS)
+        defaults = default_implementations(_RUNTIME_OPERATIONS, backends=GROUP_BACKENDS)
         operation_names = {*defaults.values(), NCCL_BATCH.info.name}
         operation_names.update(name for values in (self.implementations, self.cpu_implementations)
                                for selections in values.values() for name in selections.values())
@@ -463,6 +467,10 @@ class Communicator:
             tuple(sorted(defaults.items())),
             tuple(get_communication_implementation(name).signature for name in sorted(operation_names)),
         )
+        # Bind all route and contract details once. Per-step consensus exchanges
+        # a fixed-size digest, independent of registry size or group count.
+        encoded = json.dumps(self._selection_signature, separators=(",", ":"), allow_nan=False)
+        self._selection_digest = hashlib.sha256(encoded.encode("utf-8")).digest()
         self._bindings: dict[tuple[bool, str], tuple[Any, Any, Any]] = {}
         self._prepared_routes_token: Any = None
         self._prepared_routes: tuple[Any, ...] = ()
@@ -490,6 +498,11 @@ class Communicator:
     def selection_signature(self) -> tuple[Any, ...]:
         """Global immutable choices and implementation contracts for agreement."""
         return self._selection_signature
+
+    @property
+    def selection_digest(self) -> bytes:
+        """Stable cross-rank identity of the complete immutable selection."""
+        return self._selection_digest
 
     def _route_binding(self, cpu: bool, group: str, spec: GroupSpec, handle: Any, dist: Any) -> Any:
         """Bind one live route once; replaced handles/specs invalidate that entry."""

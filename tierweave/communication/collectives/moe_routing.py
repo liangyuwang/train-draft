@@ -148,7 +148,10 @@ def validate_deep_ep_buffer(buffer: Any, group: Any, *, max_tokens_per_rank: int
     except (ImportError, TypeError, ValueError) as error:
         # A failed native query cannot establish that the buffer is too small.
         raise RuntimeError("DeepEP failed to determine the required BF16 buffer capacity") from error
-    if buffer.num_bytes < minimum:
+    capacity = buffer.num_bytes
+    if type(minimum) is not int or minimum <= 0 or type(capacity) is not int or capacity < 0:
+        raise RuntimeError("DeepEP reported an invalid BF16 buffer capacity")
+    if capacity < minimum:
         raise ValueError("EPBuffer capacity is smaller than the configured BF16 routing requirement")
     return deep_ep.topk_idx_t
 

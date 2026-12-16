@@ -13,16 +13,16 @@ from ..contracts import CommunicationBackend
 from ..catalog import register_communication_backend
 
 
-_GROUP_BACKENDS = MappingProxyType({
+GROUP_BACKENDS = MappingProxyType({
     name: CommunicationBackend(
         name, "torch.distributed", devices, ("torch>=2.5",),
         ("Caller initializes the distributed world and explicitly owns created subgroup handles.",))
     for name, devices in (("nccl", ("cuda",)), ("gloo", ("cpu",)))
 })
 _DEFAULT_GROUP_BACKENDS = MappingProxyType({
-    device: info.name for info in _GROUP_BACKENDS.values() for device in info.devices
+    device: info.name for info in GROUP_BACKENDS.values() for device in info.devices
 })
-for _info in _GROUP_BACKENDS.values():
+for _info in GROUP_BACKENDS.values():
     register_communication_backend(_info)
 
 
@@ -33,9 +33,9 @@ def describe_group_backend(backend: str) -> CommunicationBackend:
     registrations. Registering unrelated metadata does not enable a new native
     transport implementation. Runtime group lifetime checks remain with callers.
     """
-    if not isinstance(backend, str) or backend not in _GROUP_BACKENDS:
+    if not isinstance(backend, str) or backend not in GROUP_BACKENDS:
         raise ValueError(f"Unsupported PyTorch communication backend {backend!r}")
-    return _GROUP_BACKENDS[backend]
+    return GROUP_BACKENDS[backend]
 
 
 def default_group_backend(device_type: str) -> str:

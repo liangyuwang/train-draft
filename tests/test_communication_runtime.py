@@ -6,8 +6,9 @@ from unittest.mock import patch
 
 from tierweave.communication import catalog
 from tierweave.communication.binding import bind_communication
+from tierweave.communication.contracts import CommunicationBackend
 from tierweave.communication.registry import (
-    get_communication_implementation, register_communication_implementation,
+    get_communication_implementation, register_communication_backend, register_communication_implementation,
     resolve_communication_implementation,
 )
 from tierweave.core.communication import GroupRegistry, GroupSpec, ParallelTopology, P2PTransfer
@@ -139,6 +140,8 @@ class CommunicationRuntimeTests(unittest.TestCase):
         self.assertIn(info.signature, communicator.selection_signature[-1])
         peer = ProcessGroups(self.topology, 1, groups.handles, "gloo")
         self.assertEqual(communicator.selection_signature, Communicator(peer).selection_signature)
+        self.assertEqual(communicator.selection_digest, Communicator(peer).selection_digest)
+        self.assertEqual(len(communicator.selection_digest), 32)
         bound = bind_communication(SimpleNamespace(ranks=(0, 1), backend="nccl"),
                                    group_spec=groups.specs["world"], dist_module=self.dist, global_rank=0)
         self.assertNotIn("collective_batch", bound.implementations)
@@ -151,12 +154,25 @@ class CommunicationRuntimeTests(unittest.TestCase):
         with patch.dict(catalog._defaults, {("all_reduce", "gloo"): custom.name}):
             selected = Communicator(groups)
             self.assertNotEqual(selected.selection_signature, original.selection_signature)
+            self.assertNotEqual(selected.selection_digest, original.selection_digest)
             self.assertIn(custom.signature, selected.selection_signature[-1])
             selected.all_reduce(self.context(), _Tensor(), group="left")
             self.assertEqual(self.events[0][0], "selected")
         with patch.dict(catalog._defaults, {("all_reduce", "nccl"): custom.name}), \
              patch("tierweave.runtime.distributed.probe_coalescing_capability", side_effect=AssertionError):
             self.assertFalse(Communicator(groups).coalescing_capability("cuda:0").supported)
+
+    def test_unbound_backend_metadata_does_not_change_native_agreement(self):
+        groups = self.groups()
+        original = Communicator(groups)
+        info = get_communication_implementation("torch_all_reduce")
+        backend = CommunicationBackend("metadata_only", "torch.distributed", ("cpu",))
+        custom = replace(info, name="test.runtime.metadata_only",
+                         conditions=(replace(info.conditions[0], backend=backend.name, devices=backend.devices),))
+        with patch.dict(catalog._backends), patch.dict(catalog._implementations), patch.dict(catalog._defaults):
+            register_communication_backend(backend)
+            register_communication_implementation(custom, _custom_all_reduce, default=True)
+            self.assertEqual(Communicator(groups).selection_digest, original.selection_digest)
 
     def test_declaring_compatibility_does_not_authorize_bypassing_a_custom_primitive(self):
         custom = replace(get_communication_implementation("torch_all_reduce"), name="test.runtime.compatible")

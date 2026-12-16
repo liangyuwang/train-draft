@@ -224,8 +224,11 @@ coalescing eligibility is an explicit protocol promise; runtime owns whether a
 certified batch can use it.
 
 `torch_nccl_coalesced` is an explicit `collective_batch` implementation and is
-excluded from default `BoundCommunication` operations. The runtime records the
-registry's operation and backend defaults in its global selection signature.
+excluded from default `BoundCommunication` operations. The runtime records
+defaults for backends supported by its group adapter in the global selection
+signature. The communicator computes a SHA-256 digest of the full signature
+once during construction. Training exchanges that digest at each step and
+retains the full signature locally for inspection and graph certification.
 The [batch implementation](collectives/coalesced.py) declares the exact
 primitive registrations it can submit, the supported call kinds and dtypes.
 Selecting a custom primitive for those operations disables native batching
