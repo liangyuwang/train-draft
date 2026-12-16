@@ -1,5 +1,57 @@
 # Validation boundaries
 
+## Local validation at scale
+
+Four disjoint unittest batches covered all 367 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,271 tests, 3,220 passed and 51 were skipped.
+
+On 2026-12-16, the [training-scale manifest case](benchmarking.md#measure-training-plan-scale)
+compared revision `8a649c5` and the indexed validator. One logical group
+declared 100 FP32 scalar all-reduces per rank with no P2P calls. A temporary
+driver alternated the two versions in fresh Python 3.11.10 processes
+with `-B -S` on macOS arm64, four samples per version and size. Times
+cover a complete call to `validate_manifests` in milliseconds, with the
+median and range. Median peak RSS includes imports and the driver.
+
+| Logical ranks | Original ms | Indexed ms | Original RSS MiB | Indexed RSS MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.256 (0.255–0.257) | 0.261 (0.258–0.262) | 41.30 | 41.14 |
+| 8 | 1.378 (1.358–1.414) | 1.317 (1.281–1.347) | 41.30 | 41.28 |
+| 64 | 16.313 (15.976–16.718) | 9.917 (9.709–10.017) | 45.17 | 45.31 |
+| 256 | 146.710 (145.796–148.312) | 43.431 (43.401–43.778) | 60.41 | 60.70 |
+| 1,024 | 1,901.676 (1,870.472–1,949.550) | 244.433 (240.606–260.465) | 118.95 | 119.17 |
+
+The single-rank median increased by 5 microseconds. At 1,024 ranks the
+index added about 0.23 MiB to median process peak RSS while avoiding
+the scan of every possible rank pair.
+
+For that largest case the old peer loop made 104,755,200 extra record visits.
+[Regression tests](../tests/test_communication.py) check zero pairs for
+pure DP and two pairs for a sparse exchange on the same number of ranks.
+The [joint graph test](../tests/test_joint_schedule.py) detects a cycle
+through the first and last participants of two eight-rank collectives.
+Temporary differential checks compared 45,730 manifest validations and
+240 joint graph cases to their previous implementations. Results and
+exceptions matched, including message text and completion-node assignments
+in the manifest comparison.
+
+A separate two-process CPU/Gloo probe on PyTorch 2.5.1 timed plan selection
+in the [FP32 FSDP test](../tests/test_fsdp_gloo.py) with a 5 × 3 weight,
+two microbatches per rank and one PyTorch thread per worker. A barrier
+preceded each sample. On the first selection, a warm hit and revalidation
+after one rank dropped its certification, the slower worker took 1.93,
+0.47 and 1.37 ms. Per-process peak RSS reached 257.3 MiB. The selection
+packet serialized to 304–305 bytes per rank. Both full checks included
+a 4,200-byte packet per rank. Pickling its certificate, manifest, graph
+description and recipe digests separately gave 779, 960, 2,484 and 80
+bytes. Shared references affect the combined size. The warm hit exchanged
+only the selection packet.
+
+These single observations describe local preflight and Python payload
+sizes. The protocol still gathers full plans on a cold or invalidated
+entry. Cluster bandwidth, GPU execution and training throughput remain
+unmeasured.
+
 ## Stage 6 unequal blocks
 
 Four disjoint unittest batches covered all 367 test modules on macOS arm64
@@ -444,7 +496,8 @@ The layout planner assigned 32 one-GiB matrices. At DP 1,024 the mean
 master load was 32 MiB. [Cuts within each matrix](training_sharding.md#shard-groups-replicas-and-capacity)
 at shard degree 1,024 would give every rank that load. The validator
 received a separate single group of 100 all-reduces per rank, with zero
-P2P peers. Increasing rank count still increases the current pair scan.
+P2P peers. The [later comparison](#local-validation-at-scale) replaces
+this original pair scan with declared-peer matching.
 
 The uneven three-Block input gives 22 MiB per rank under hypothetical
 64-way cuts. The first two full views total 1,152 MiB. Assuming 4 ms for

@@ -276,6 +276,25 @@ class JointScheduleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same joint ordinal"):
             validate_joint_graphs(mesh, descriptions, manifests)
 
+    def test_collective_completion_waits_for_every_participant_launch(self):
+        mesh = ParallelMesh(8, 1)
+        calls = (CommunicationCall(0, "world", "all_reduce_sum", (2,), "float32"),
+                 CommunicationCall(1, "world", "all_reduce_sum", (2,), "float32", domain="cpu"))
+        manifests = dict.fromkeys(range(8), calls)
+
+        def graph(device=(), host=()):
+            return RankGraphDescription({"device": device, "host": host}, {"device": 0, "host": 1},
+                                        communication_domains={"host": "cpu"})
+
+        descriptions = dict.fromkeys(manifests, graph())
+        descriptions[0] = graph(host=("device",))
+        validate_joint_graphs(mesh, descriptions, manifests)
+        # The individual rank graphs are acyclic. Only merging both remote
+        # waits through the two world completions exposes this cycle.
+        descriptions[7] = graph(device=("host",))
+        with self.assertRaisesRegex(ValueError, "dependency cycle"):
+            validate_joint_graphs(mesh, descriptions, manifests)
+
     def test_parameter_metadata_is_immutable_and_validated(self):
         shape = [4, 8]
         parameter = ParameterPlacement("weight", 0, "dense_dp/0", 0, shape)

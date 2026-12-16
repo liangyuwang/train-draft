@@ -1,5 +1,8 @@
 """Pure-Python communication-plan validation; no PyTorch installation needed."""
 import unittest
+from unittest.mock import patch
+
+import tierweave.core.communication as communication
 
 from tierweave.core import CommunicationCall, GroupSpec, P2PMessage, ParallelMesh, validate_manifests
 
@@ -97,6 +100,41 @@ class ManifestTests(unittest.TestCase):
         validate_manifests(self.groups, {0: (send,), 1: (receive,)})
         with self.assertRaisesRegex(ValueError, "P2P signature"):
             validate_manifests(self.groups, {0: (send,), 1: (self.call(operation="recv", peer=0, shape=(8,)),)})
+
+    def test_only_declared_peer_pairs_are_matched_in_group_order(self):
+        group = GroupSpec("world", "world", tuple(reversed(range(1024))))
+        common = self.call()
+        manifests = dict.fromkeys(group.ranks, (common,))
+        observed = []
+        pairs = communication._peer_pairs
+
+        def observe(spec, directed):
+            for pair in pairs(spec, directed):
+                observed.append(pair)
+                yield pair
+
+        with patch.object(communication, "_peer_pairs", new=observe):
+            validate_manifests((group,), manifests)
+            self.assertEqual(observed, [])
+            manifests[0] += (self.call(1, operation="send", peer=4),
+                             self.call(3, operation="recv", peer=900),
+                             self.call(5, operation="recv", peer=4))
+            manifests[4] += (self.call(7, operation="recv", peer=0), self.call(8, operation="send", peer=0))
+            manifests[900] += (self.call(2, operation="send", peer=0),)
+            validate_manifests((group,), manifests)
+            self.assertEqual(observed, [(900, 0), (4, 0)])
+        # Both declarations at the earlier endpoints disappear. Keep the first
+        # diagnostic in group order even when only the later endpoint remains.
+        manifests[4] = manifests[900] = (common,)
+        with self.assertRaisesRegex(ValueError, "Unmatched P2P count: 900, 0"):
+            validate_manifests((group,), manifests)
+
+    def test_peer_streams_with_the_same_endpoints_stay_in_their_declared_groups(self):
+        groups = (*self.groups, GroupSpec("extra", "pipeline", (0, 1)))
+        send = self.call(1, operation="send", peer=1)
+        recv = self.call(2, operation="recv", peer=0, group="extra")
+        with self.assertRaisesRegex(ValueError, "Unmatched P2P count"):
+            validate_manifests(groups, {0: (send,), 1: (recv,)})
 
     def test_bidirectional_exchange_is_one_atomic_completion(self):
         left = CommunicationCall(3, "world", "batch_p2p", (), "batch", transfers=(

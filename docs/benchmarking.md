@@ -538,8 +538,13 @@ validation and plan identity. `plan_json_bytes` measures a separate compact
 UTF-8 export. `peak_process_rss_bytes` includes imports and export on macOS
 and Linux and is `null` elsewhere. `baseline_pair_scan` derives the original
 loop's work for one pass from each group and its actual rank-list lengths.
-`p2p_peers` counts distinct unordered peers per group in the manifests.
-See the [measurements and limits](validation.md#stage-0-training-baseline).
+`manifest_index.call_list_visits` counts one indexed entry per top-level
+call, with the P2P subset in `manifest_index.p2p_entries`. One atomic batch
+counts as one entry. `p2p_peers` counts the distinct unordered peer pairs
+visited per group. These are structural counts for the indexing and matching
+pass. They exclude collective signature comparisons, split checks and
+dependency validation. See the [original baseline](validation.md#stage-0-training-baseline)
+and [indexed comparison](validation.md#local-validation-at-scale).
 
 ### Compare local optimizer calculations
 

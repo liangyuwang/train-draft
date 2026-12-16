@@ -109,6 +109,7 @@ def _manifest(dp: int) -> dict:
     validate_manifests((group,), manifests)
     return {"status": "validated", "validation_seconds": perf_counter() - start,
             "calls_per_rank": len(calls), "p2p_peers": 0,
+            "manifest_index": {"call_list_visits": dp * len(calls), "p2p_entries": 0},
             "baseline_pair_scan": _pair_scan((group,), {r: len(calls) for r in group.ranks})}
 
 
@@ -127,12 +128,14 @@ def _preview(args, blocks: int) -> dict:
     plan = preview.to_dict()
     groups = model.mesh.groups()
     lengths, peers = {}, set()
+    p2p_entries = 0
     for rank in plan["ranks"]:
         source = rank["rank"]
         lengths[source] = len(rank["manifest"])
         for call in rank["manifest"]:
             peer = call["transfers"][0]["peer"] if call.get("transfers") else call["peer"]
-            if peer is not None:
+            if call["operation"] in {"send", "recv", "batch_p2p"}:
+                p2p_entries += 1
                 peers.add((call["group"], min(source, peer), max(source, peer)))
     fields = ("rank", "cpu_backing_bytes", "resident_compute_weight_bytes", "compute_gradient_bytes",
               "device_owner_master_bytes", "device_owner_optimizer_state_bytes")
@@ -148,6 +151,7 @@ def _preview(args, blocks: int) -> dict:
         "groups": len(groups), "membership_entries": sum(len(g.ranks) for g in groups),
         "tasks": plan["summary"]["tasks"], "effective_edges": plan["summary"]["effective_edges"],
         "manifest_calls": sum(lengths.values()), "p2p_peers": len(peers),
+        "manifest_index": {"call_list_visits": sum(lengths.values()), "p2p_entries": p2p_entries},
         "baseline_pair_scan": _pair_scan(groups, lengths), "fields_by_rank": resources,
     }
     if args.case == "uneven":

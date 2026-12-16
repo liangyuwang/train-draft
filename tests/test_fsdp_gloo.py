@@ -138,9 +138,11 @@ def _compare(rank, group, groups, shape, explicit, mismatch, budget=None):
                     assert source.numel() == width
                 return submit(ctx, call, output, source)
 
-            with patch.object(comm, "shard_collective", new=observe):
+            with patch.object(comm, "shard_collective", new=observe), patch.object(
+                    engine, "_certify_pipeline", wraps=engine._certify_pipeline) as certify:
                 result = engine.train_step(batches, loss, loss_scale=1 / 8, controls={"rate": rate},
                                            control_group=dist.group.WORLD)
+            assert certify.call_count == (1 if step == 0 else 0)
             assert operations == calls and operations[-1] == reduce
             gc.collect()
             assert not any(ref() is not None for ref in temporary)
@@ -160,8 +162,15 @@ def _compare(rank, group, groups, shape, explicit, mismatch, budget=None):
         before = deepcopy((entry.master, dict(entry.optimizer_state)))
         if rank == 1:
             batches[-1].target.fill_(float("nan"))
-        with unittest.TestCase().assertRaises(FloatingPointError):
-            engine.train_step(batches, loss, control_group=dist.group.WORLD)
+        # A cache hit with a different certification generation on just one
+        # rank must force both participants to check the full graphs again.
+        if explicit and rank == 1:
+            cached, = engine._plan_cache.values()
+            cached.certified_version = 1
+        with patch.object(engine, "_certify_pipeline", wraps=engine._certify_pipeline) as certify:
+            with unittest.TestCase().assertRaises(FloatingPointError):
+                engine.train_step(batches, loss, control_group=dist.group.WORLD)
+        assert certify.call_count == int(explicit)
         check_storage()
         assert entry.version == engine.version == 2
         torch.testing.assert_close((entry.master, dict(entry.optimizer_state)), before, atol=0, rtol=0)

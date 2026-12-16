@@ -5,6 +5,7 @@ execution state and does not import a tensor library.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -643,6 +644,19 @@ def validate_splits(splits: Sequence[int] | None, count: int, size: int) -> None
             raise ValueError("Split sizes must be nonnegative and sum to dimension zero")
 
 
+def _peer_pairs(spec: GroupSpec, directed: Mapping[tuple[int, int], Sequence[CommunicationCall]]):
+    """Include one-sided declarations and preserve group order for deterministic diagnostics."""
+    if not directed:
+        return
+    position = {rank: i for i, rank in enumerate(spec.ranks)}
+    pairs = set()
+    for source, destination in directed:
+        i, j = position[source], position[destination]
+        pairs.add((i, j) if i < j else (j, i))
+    for i, j in sorted(pairs):
+        yield spec.ranks[i], spec.ranks[j]
+
+
 def validate_manifests(
     groups: Sequence[GroupSpec], manifests: Mapping[int, Sequence[CommunicationCall]],
     *, communication_concurrency: bool = True,
@@ -671,7 +685,10 @@ def validate_manifests(
         _rank_value(rank)
     if set(manifests) != world:
         raise ValueError("A manifest is required for every global rank")
-    if any(set(spec.ranks) - world for spec in groups):
+    # The per-group sequences also index membership, including idle ranks.
+    collectives = {spec.name: {rank: [] for rank in spec.ranks} for spec in groups}
+    peers = {spec.name: defaultdict(list) for spec in groups}
+    if any(not world.issuperset(members) for members in collectives.values()):
         raise ValueError("Every subgroup rank must belong to the declared world")
     # Keys include the local order rather than assuming matching peers assigned
     # the same number to their send and receive. Pair-index matching below is
@@ -694,29 +711,31 @@ def validate_manifests(
                 raise ValueError(f"Rank {rank} coalesced members reorder communication")
         for call in calls:
             spec = specs.get(call.group)
-            if spec is None or rank not in spec.ranks:
+            members = collectives.get(call.group)
+            if members is None or rank not in members:
                 raise ValueError(f"Rank {rank} is not a member of {call.group}")
             if call.operation not in supported or not call.dtype or any(n < 0 for n in call.shape):
                 raise ValueError("Invalid communication signature")
             if call.operation in SHARD_COLLECTIVES and call.rank_order != spec.ranks:
                 raise ValueError(f"Shard rank_order differs from process group {spec.name}")
-            if call.operation in {"reduce", "broadcast"} and call.root not in spec.ranks:
+            if call.operation in {"reduce", "broadcast"} and call.root not in members:
                 raise ValueError("Collective root is not in its group")
-            if any(member.operation in {"reduce", "broadcast"} and member.root not in spec.ranks
+            if any(member.operation in {"reduce", "broadcast"} and member.root not in members
                    for member in call.coalesced):
                 raise ValueError("Coalesced collective root is not in its group")
-            if call.operation in {"send", "recv"} and (call.peer not in spec.ranks or call.peer == rank):
+            if call.operation in {"send", "recv"} and (call.peer not in members or call.peer == rank):
                 raise ValueError("P2P peer must be another member of its group")
             if call.operation == "batch_p2p" and any(
-                message.peer not in spec.ranks or message.peer == rank for message in call.transfers
+                message.peer not in members or message.peer == rank for message in call.transfers
             ):
                 raise ValueError("P2P batch peer must be another member of its group")
+            if call.operation in p2p_operations:
+                peer = call.transfers[0].peer if call.transfers else call.peer
+                peers[call.group][rank, peer].append(call)
+            else:
+                members[rank].append(call)
     for spec in groups:
-        sequences = {
-            rank: [call for call in manifests[rank]
-                   if call.group == spec.name and call.operation not in p2p_operations]
-            for rank in spec.ranks
-        }
+        sequences = collectives[spec.name]
         first = sequences[spec.ranks[0]]
         if any(len(calls) != len(first) for calls in sequences.values()):
             raise ValueError(f"Collective count mismatch for {spec.name}")
@@ -753,33 +772,28 @@ def validate_manifests(
                         receive = sequences[destination][index].output_splits
                         if send is None or receive is None or send[destination_index] != receive[source_index]:
                             raise ValueError(f"All-to-all split mismatch: {source} -> {destination}")
-        for first_index, source in enumerate(spec.ranks):
-            for destination in spec.ranks[first_index + 1:]:
-                left = [call for call in manifests[source]
-                        if call.group == spec.name and call.operation in p2p_operations
-                        and (call.transfers[0].peer if call.transfers else call.peer) == destination]
-                right = [call for call in manifests[destination]
-                         if call.group == spec.name and call.operation in p2p_operations
-                         and (call.transfers[0].peer if call.transfers else call.peer) == source]
-                if len(left) != len(right):
-                    raise ValueError(f"Unmatched P2P count: {source}, {destination}")
-                for index, (send, receive) in enumerate(zip(left, right)):
-                    if send.domain != receive.domain or send.communication_queue != receive.communication_queue:
-                        raise ValueError(f"P2P communication queue/domain mismatch: {source}, {destination}")
-                    if send.operation == "batch_p2p" or receive.operation == "batch_p2p":
-                        if (send.operation != receive.operation or len(send.transfers) != len(receive.transfers)
-                                or any(
-                                    {a.direction, b.direction} != {"send", "recv"}
-                                    or (a.shape, a.dtype) != (b.shape, b.dtype)
-                                    for a, b in zip(send.transfers, receive.transfers)
-                                )):
-                            raise ValueError(f"P2P batch signature/order mismatch: {source}, {destination}")
-                    elif ({send.operation, receive.operation} != {"send", "recv"}
-                          or (send.shape, send.dtype) != (receive.shape, receive.dtype)):
-                        raise ValueError(f"P2P signature mismatch: {source}, {destination}")
-                    node = ("p2p", spec.name, source, destination, index)
-                    completion_nodes[source, send.order] = node
-                    completion_nodes[destination, receive.order] = node
+        for source, destination in _peer_pairs(spec, peers[spec.name]):
+            left = peers[spec.name].get((source, destination), ())
+            right = peers[spec.name].get((destination, source), ())
+            if len(left) != len(right):
+                raise ValueError(f"Unmatched P2P count: {source}, {destination}")
+            for index, (send, receive) in enumerate(zip(left, right)):
+                if send.domain != receive.domain or send.communication_queue != receive.communication_queue:
+                    raise ValueError(f"P2P communication queue/domain mismatch: {source}, {destination}")
+                if send.operation == "batch_p2p" or receive.operation == "batch_p2p":
+                    if (send.operation != receive.operation or len(send.transfers) != len(receive.transfers)
+                            or any(
+                                {a.direction, b.direction} != {"send", "recv"}
+                                or (a.shape, a.dtype) != (b.shape, b.dtype)
+                                for a, b in zip(send.transfers, receive.transfers)
+                            )):
+                        raise ValueError(f"P2P batch signature/order mismatch: {source}, {destination}")
+                elif ({send.operation, receive.operation} != {"send", "recv"}
+                      or (send.shape, send.dtype) != (receive.shape, receive.dtype)):
+                    raise ValueError(f"P2P signature mismatch: {source}, {destination}")
+                node = ("p2p", spec.name, source, destination, index)
+                completion_nodes[source, send.order] = node
+                completion_nodes[destination, receive.order] = node
     _validate_completion_order(manifests, completion_nodes, communication_concurrency=communication_concurrency)
 
 

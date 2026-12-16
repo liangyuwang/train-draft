@@ -25,6 +25,7 @@ class TrainingScaleTests(unittest.TestCase):
         self.assertEqual(result["joint_graphs"], "passed")
         self.assertEqual((result["tasks"], result["effective_edges"], result["manifest_calls"]), (124, 413, 16))
         self.assertEqual(result["p2p_peers"], 0)
+        self.assertEqual(result["manifest_index"], {"call_list_visits": 16, "p2p_entries": 0})
         self.assertEqual(result["baseline_pair_scan"], {"group_pairs": 3, "call_list_visits": 48})
         self.assertGreater(result["plan_json_bytes"], 0)
         fields = result["fields_by_rank"]
@@ -55,6 +56,7 @@ class TrainingScaleTests(unittest.TestCase):
         result = report("pipeline", 4, "--blocks", "5")
         self.assertEqual(result["joint_graphs"], "passed")
         self.assertEqual((result["world_size"], result["p2p_peers"]), (8, 4))
+        self.assertEqual(result["manifest_index"], {"call_list_visits": result["manifest_calls"], "p2p_entries": 16})
         self.assertEqual(result["baseline_pair_scan"], {"group_pairs": 52, "call_list_visits": 1456})
         fields = result["fields_by_rank"]
         # Each lane sees its local expert. Each stage owns two experts per block.
@@ -81,6 +83,7 @@ class TrainingScaleTests(unittest.TestCase):
         result = json.loads(subprocess.check_output([*command, "--case", "manifest", "--dp", "8"]))
         self.assertEqual(result["status"], "validated")
         self.assertEqual(result["baseline_pair_scan"], {"group_pairs": 28, "call_list_visits": 5600})
+        self.assertEqual(result["manifest_index"], {"call_list_visits": 800, "p2p_entries": 0})
         group = GroupSpec("world", "world", tuple(range(1024)))
         self.assertEqual(training_scale._pair_scan((group,), dict.fromkeys(group.ranks, 100)),
                          {"group_pairs": 523776, "call_list_visits": 104755200})

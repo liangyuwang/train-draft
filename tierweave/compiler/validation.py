@@ -106,13 +106,15 @@ def validate_joint_graphs(
     if any(type(mode) is not bool for mode in modes) or len(set(modes)) != 1:
         raise ValueError("All rank graphs must agree on the communication concurrency mode")
     communication_concurrency = modes[0]
-    validate_manifests(mesh.groups(), manifests, communication_concurrency=communication_concurrency)
+    groups = mesh.groups()
+    validate_manifests(groups, manifests, communication_concurrency=communication_concurrency)
     identities: dict[int, dict[str, tuple[object, ...]]] = {}
     ordinal_batches: dict[int, tuple[int, ...]] = {}
     participants: dict[tuple[int, str], set[int]] = {}
     expected_participants: dict[tuple[int, str], set[int]] = {}
-    groups = {group.name: group for group in mesh.groups()}
+    members = {group.name: set(group.ranks) for group in groups}
     dependencies: dict[str, tuple[str, ...]] = {}
+    collective_launches: dict[str, list[str]] = {}
     for rank, description in descriptions.items():
         local = {key: tuple(deps) for key, deps in description.dependencies.items()}
         communication = dict(description.communication_tasks)
@@ -201,12 +203,12 @@ def validate_joint_graphs(
             operation_key = (call.order, call.group)
             if call.operation == "fused":
                 identity = (call.group, "fused", call.fused)
-                expected_participants[operation_key] = set(groups[call.group].ranks)
+                expected_participants[operation_key] = members[call.group]
             elif call.operation == "coalesced":
                 identity = (call.group, "coalesced", tuple(member.root for member in call.coalesced),
                             tuple((member.order, member.operation, member.shape, member.dtype, member.domain)
                                   for member in call.coalesced), call.dtype, call.domain)
-                expected_participants[operation_key] = set(groups[call.group].ranks)
+                expected_participants[operation_key] = members[call.group]
             elif call.operation == "batch_p2p":
                 # The manifest validator verifies complementary message order.
                 # Preserve that order in the canonical identity and collapse
@@ -231,7 +233,7 @@ def validate_joint_graphs(
                 if call.operation in SHARD_COLLECTIVES:
                     # Group-local rank order is already checked against each process group.
                     identity += (call.output_shape, call.reduction, call.temporary_bytes)
-                expected_participants[operation_key] = set(groups[call.group].ranks)
+                expected_participants[operation_key] = members[call.group]
             simultaneous = identities.setdefault(call.order, {})
             if call.group in simultaneous:
                 if simultaneous[call.group] != identity:
@@ -243,7 +245,7 @@ def validate_joint_graphs(
                             member.operation in {"reduce", "broadcast"} for member in call.coalesced))
                     if (not shardable or other[1] != call.operation
                             or other[3:] != identity[3:]
-                            or set(groups[other_group].ranks).intersection(groups[call.group].ranks)):
+                            or not members[other_group].isdisjoint(members[call.group])):
                         raise ValueError("Joint ordinals must identify one global communication operation "
                                          "or matching reductions, publications or shard collectives on disjoint groups")
                 simultaneous[call.group] = identity
@@ -259,13 +261,21 @@ def validate_joint_graphs(
             return f"launch/rank{rank}/{key}"
 
         for key, deps in local.items():
-            dependencies[launch(key)] = tuple(dict.fromkeys((
+            start = launch(key)
+            dependencies[start] = tuple(dict.fromkeys((
                 *(completion(dep) for dep in deps), *(launch(dep) for dep in launches[key]),
             )))
             merged = completion(key)
-            dependencies[merged] = tuple(dict.fromkeys((*dependencies.get(merged, ()), launch(key))))
+            if key in communication:
+                # Ordinals are unique on a rank. Append each participant
+                # once instead of copying the growing tuple on every rank.
+                collective_launches.setdefault(merged, []).append(start)
+            else:
+                dependencies[merged] = (start,)
     if any(participants[order] != expected for order, expected in expected_participants.items()):
         raise ValueError("Every participant in a communication operation must use the same joint ordinal")
+    dependencies.update((node, tuple(starts)) for node, starts in collective_launches.items())
+    del collective_launches
     deterministic_topological_order(dependencies)
 
 

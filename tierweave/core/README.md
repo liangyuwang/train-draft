@@ -10,7 +10,7 @@ The main shared exports are listed in [__init__.py](__init__.py).
 | --- | --- |
 | [graph.py](graph.py) | `Task`, `TaskContext`, `TaskGraph`, prepared `GraphExecutionPlan`, backend and completion protocols |
 | [task_values.py](task_values.py) | `TaskValue`: explicit dependency joins, result aliases and exact tuple/list element references |
-| [communication.py](communication.py) | `GroupSpec`, `GroupRegistry`, `ParallelTopology`, communication manifests and their validation; ranks and roots are global |
+| [communication.py](communication.py) | `GroupSpec`, `GroupRegistry`, `ParallelTopology`, communication manifests and [indexed peer matching](../../docs/training_sharding.md#current-costs-visible-in-source). Ranks and roots are global |
 | [collectives.py](collectives.py) | Shared CPU collective routes and payload/source descriptions |
 | [fused.py](fused.py) | `FusedOpContract`, resource scheduling policy and completion-order requirements |
 | [topology.py](topology.py), [pipeline_layout.py](pipeline_layout.py) | Physical memory/transfer topology and placement of logical pipeline chunks |

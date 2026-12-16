@@ -954,13 +954,22 @@ copies. Network traffic, peak host memory and elapsed time require separate
 observations. A warm cache hit skips the full graph exchange when the
 certification generation agrees.
 
-The [manifest validator](../tierweave/core/communication.py) currently
-enumerates every pair in each group for point-to-point (P2P) matching and
-rescans both call lists. For `g` group members with `C` calls per rank this
-loop examines `g × (g − 1) × C` records. With 1,024 ranks and 100 calls each,
-that is 523,776 pairs and 104,755,200 record visits even without P2P.
-This source-level count covers one validation pass. The all-to-all split
-checks still need to verify every declared source and destination.
+The [manifest validator](../tierweave/core/communication.py) indexes calls
+during signature validation. Each group has one collective sequence per
+member, including idle members. Point-to-point (P2P) calls append to a
+directed peer list. Visit only declared pairs in group order, including a
+pair declared by just one side. This preserves peer-local call order and
+the first mismatch diagnostic. All-to-all split checks still compare every
+declared source and destination.
+
+For `g` members with `C` calls each, the original P2P loop examined
+`g × (g − 1) × C` records. At 1,024 ranks with 100 all-reduces each, the
+index receives 102,400 calls and the peer loop visits zero pairs. The
+[joint graph validator](../tierweave/compiler/validation.py) reuses group
+membership sets and collects every launch feeding a shared completion
+before freezing its predecessors. These local changes leave the exchanged
+metadata and certification protocol intact. See the
+[scale comparison](validation.md#local-validation-at-scale).
 
 ### Preserve correctness as the world grows
 
@@ -1024,7 +1033,9 @@ uses the model's existing communication and contribution contracts.
 CPU coverage. [Expert parallelism](validation.md#stage-6-expert-parallelism)
 covers separate replica groups and single-owner experts.
 [Unequal Block cases](validation.md#stage-6-unequal-blocks) compare
-forward windows and enforce the executable full-view budget.
+forward windows and enforce the executable full-view budget. The
+[scalability track](#scalability-work-and-test-matrix) covers local
+validation independently of the storage policy.
 
 ```mermaid
 flowchart TD
@@ -1206,8 +1217,10 @@ the bucket planner and the production validator. Run the
 [scale experiment](benchmarking.md#measure-training-plan-scale) under an explicit
 host budget. Keep [structural controls](../tests/test_training_scale.py) and
 [measured results](validation.md#stage-0-training-baseline) separate. Record
-uncompiled cases and their limiting resource. Scaling the validator and
-reducing the size of the agreement protocol remain future work.
+uncompiled cases and their limiting resource. [Indexed validation and
+two-rank control measurements](validation.md#local-validation-at-scale)
+cover the local changes. A smaller exchange still needs evidence on the
+intended topology before changing the protocol.
 
 | Change | Evidence and acceptance |
 | --- | --- |
