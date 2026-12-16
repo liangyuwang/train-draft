@@ -49,6 +49,8 @@ class MetricTests(unittest.TestCase):
                 row("failed", .2, rate, status="measurement_failed"),
                 row("other", 4, replace(rate, definition="Generated tokens"))]
         latency, comparable, other = rank_metrics(rows)
+        with self.assertRaisesRegex(ValueError, "unique candidate"):
+            rank_metrics([*rows, row("slow", .1, rate, status="mismatch")])
         self.assertEqual(latency["ranks"], {"fast": 1, "tied": 1, "missing": 3, "slow": 4, "other": 5})
         self.assertEqual(comparable["ranks"], {"fast": 1, "tied": 1, "slow": 3})
         self.assertNotIn("missing", comparable["values"])

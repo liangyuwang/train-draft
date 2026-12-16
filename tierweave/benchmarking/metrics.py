@@ -55,14 +55,19 @@ def metric_values(metrics: Sequence[Metric], *, seconds: Sequence[float], metada
 def rank_metrics(results: Sequence[Mapping]) -> list[dict]:
     """Union columns in first-seen order. A failed or absent observation never becomes a rank."""
     columns = {}
-    eligible = {row["candidate"] for row in results if row["status"] in ("reference", "passed", "measured")}
+    statuses = {}
     for row in results:
+        candidate = row["candidate"]
+        if candidate in statuses:
+            raise ValueError("Expected unique candidate names for ranking")
+        statuses[candidate] = row["status"]
         for metric in row.get("metrics", ()):
             key = tuple(metric[field] for field in _FIELDS)
             column = columns.setdefault(key, {**dict(zip(_FIELDS, key)), "values": {}, "ranks": {}})
             value = metric.get("value")
             if _valid(value):
-                column["values"][row["candidate"]] = value
+                column["values"][candidate] = value
+    eligible = {candidate for candidate, status in statuses.items() if status in ("reference", "passed", "measured")}
     for column in columns.values():
         values = column["values"]
         order = sorted((c for c in values if c in eligible), key=values.get, reverse=column["direction"] == "higher")

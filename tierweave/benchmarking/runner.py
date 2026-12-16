@@ -165,6 +165,10 @@ class BenchmarkCase:
     prepare_timing: Callable[[str], ContextManager[PreparedBenchmark]] | None = None
     metrics: tuple[Metric, ...] = ()
 
+    def timing_factory(self, verify_timed: bool):
+        """Use the same setup for timing and its independent resource observation."""
+        return self.prepare if verify_timed or self.prepare_timing is None else self.prepare_timing
+
 
 @dataclass(frozen=True)
 class BenchmarkResult:
@@ -410,9 +414,9 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
                        reference: Any, *, verify_timed: bool, phase: str,
                        measurement: Measurement) -> tuple[BenchmarkResult, Any]:
     separate = case.prepare_reference if name == case.reference and phase != "performance" else None
-    prepare = case.prepare_timing if phase == "performance" and not verify_timed else None
+    prepare = case.timing_factory(verify_timed) if phase == "performance" else case.prepare
     try:
-        resources = (prepare or case.prepare)(name) if separate is None else separate()
+        resources = prepare(name) if separate is None else separate()
         prepared = resources.__enter__()
     except (BenchmarkNotApplicable, BenchmarkUnavailable) as exc:
         return _excluded_result(name, exc), reference
@@ -658,7 +662,7 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
 
         for name, result in results.items():
             if result.seconds and result.status in ("reference", "measured", "passed"):
-                results[name] = replace(result, resources=observe_resources(case, result))
+                results[name] = replace(result, resources=observe_resources(case, result, verify_timed=verify_timed))
     return BenchmarkReport(case.name, case.reference, case.variable, conditions, case.timing_scope,
                            warmup, repeats, tuple(results.values()), baseline, mode, measurement)
 

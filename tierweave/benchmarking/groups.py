@@ -109,22 +109,41 @@ class _Participants(TorchGroup):
                        checks=tuple(AccuracyCheck(**c) for c in checks))
 
 
-def _snapshot(values, device, precision=None):
+def _validate(values, device, precision):
     import torch
 
     if not isinstance(values, Mapping):
         raise ValueError("Expected named group results")
-    snapshot = {}
+    observed, finite = {}, {}
     for name, value in values.items():
         if (type(name) is not str or not name.strip() or type(value) is not torch.Tensor
                 or value.layout != torch.strided or value.device != device or value.is_complex() or value.is_quantized):
             raise ValueError(f"Expected a dense real tensor on {device} for {name!r}")
-        if value.is_floating_point() and precision is not None and value.dtype != getattr(torch, precision):
-            raise ValueError(f"Reference tensor {name!r} must have dtype {precision}")
-        snapshot[name] = value.detach().to("cpu", copy=True)
-        if not snapshot[name].isfinite().all().item():
-            raise ValueError(f"Nonfinite group result {name!r}")
-    return snapshot
+        observed[name] = value.detach()
+        if value.is_floating_point():
+            if precision is not None and value.dtype != getattr(torch, precision):
+                raise ValueError(f"Reference tensor {name!r} must have dtype {precision}")
+            finite[name] = observed[name].isfinite().all()
+    if finite:
+        # Transfer all result flags together, even for a module with many gradients.
+        flags = torch.stack(tuple(finite.values())).tolist()
+        for name, valid in zip(finite, flags, strict=True):
+            if not valid:
+                raise ValueError(f"Nonfinite group result {name!r}")
+    return observed
+
+
+def _snapshot(values):
+    return {name: value.to("cpu", copy=True) for name, value in values.items()}
+
+
+def _observe(trial, sample, device, precision):
+    observed = _validate(trial.observe(sample), device, precision)
+    if precision is None:
+        return observed
+    # Preserve the logical result before the independent formula can reuse its storage.
+    actual = _snapshot(observed)
+    return actual, _snapshot(_validate(trial.formula(), device, precision))
 
 
 def _compare(expected, actual, *, rtol=0., atol=0.):
@@ -156,8 +175,7 @@ def logical_group_outputs(trial, precision):
     try:
         with torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
             trial.reset()
-            actual = _snapshot(trial.observe(trial.run()), cpu, precision)
-            independent = _snapshot(trial.formula(), cpu, precision)
+            actual, independent = _observe(trial, trial.run(), cpu, precision)
             for check in _compare(independent, actual):
                 if not check.passed:
                     raise ValueError(f"Logical reference failed independent check {check.name!r}")
@@ -250,9 +268,7 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
             def validate(sample):
                 nonlocal checked
                 try:
-                    observed = _snapshot(trial.observe(sample), target, precision)
-                    if high:
-                        observed = observed, _snapshot(trial.formula(), target, precision)
+                    observed = _observe(trial, sample, target, precision)
                 except Exception as error:
                     # Keep local inspection failures on the runner's validation path
                     # so all ranks finish the same samples before reporting them.
@@ -264,24 +280,44 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                     # A separate untimed observation bypasses the runner's validation step.
                     with participants.local_step("Observation"):
                         validate(sample)
-                return checked[1]
+                if high:
+                    return checked[1]
+                try:
+                    return _snapshot(checked[1])
+                except Exception as error:
+                    # A peer with a validation failure skips snapshot, so report
+                    # this failure with the other checks instead of voting here.
+                    detail = f"{type(error).__name__}: {error}"
+                    return AccuracyCheck("snapshot", False, "independent CPU copy", {"error": detail[:512]})
 
             count_bytes = getattr(trial, "resource_bytes", None)
-            yield PreparedBenchmark(reference if high else trial.run, synchronize=sync, before_each=reset,
-                                    validate_sample=validate, snapshot=snapshot, metadata=metadata,
-                                    metrics=getattr(trial, "metrics", ()),
-                                    resource_bytes=(lambda: count_bytes(checked[1])) if count_bytes and not high else None)
+
+            def resource_bytes():
+                return count_bytes(_snapshot(checked[1]))
+
+            try:
+                yield PreparedBenchmark(reference if high else trial.run, synchronize=sync, before_each=reset,
+                                        validate_sample=validate, snapshot=snapshot, metadata=metadata,
+                                        metrics=getattr(trial, "metrics", ()),
+                                        resource_bytes=resource_bytes if count_bytes and not high else None)
+            finally:
+                checked = None
             # Vote only after a normal run. On a transport failure the stack
             # unwinds locally without scheduling another collective.
             with participants.local_step("Cleanup"):
                 stack.close()
+
+    def compare(reference, actual):
+        if isinstance(actual, AccuracyCheck):
+            return (actual,)
+        return _compare(reference[0], actual, rtol=rtol, atol=atol)
 
     return BenchmarkCase(
         name=operation, variable="implementation", reference=anchor, timed_reference=baseline,
         conditions={**conditions, "device": device, "seed": seed, "reference_dtype": reference_dtype,
                     "reference_implementation": baseline, "rtol": rtol, "atol": atol},
         metrics=metrics, timing_scope=timing_scope, prepare=open_case, prepare_reference=lambda: open_case(anchor),
-        compare=lambda reference, actual: _compare(reference[0], actual, rtol=rtol, atol=atol),
+        compare=compare,
         compare_reference=lambda reference, actual: _compare(reference[1], actual[0]),
         performance_baseline=performance_baseline, participants=participants if distributed else None,
     )

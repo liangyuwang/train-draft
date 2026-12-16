@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 
 from .backends.torch import prepare_cuda_peaks
+from .evidence import changed_conditions
 
 
 def _add(section, counts, prefix=""):
@@ -59,6 +60,10 @@ def measure_resources(prepared, *, device, peak_bytes=None, metadata=None, local
             _add(report["observed"], finish())
         if prepared.validate_sample is not None and prepared.validate_sample(sample) is not None:
             raise TypeError("validate_sample must return None or raise a validation error")
+        if metadata is not None:
+            changed = changed_conditions(metadata, prepared.metadata)
+            if changed:
+                raise ValueError(f"Resource observation conditions changed: {', '.join(changed)}")
         if peak_bytes is not None or prepared.measure_peak_bytes is not None:
             peaks = peak_bytes if peak_bytes is not None else prepared.measure_peak_bytes()
             _add(report["observed"], peaks, "owner_peak.")
@@ -76,10 +81,10 @@ def measure_resources(prepared, *, device, peak_bytes=None, metadata=None, local
     return report
 
 
-def observe_resources(case, result):
+def observe_resources(case, result, *, verify_timed=False):
     """Prepare a fresh instance after all timing rounds so probes cannot perturb later samples."""
     participants = case.participants
-    prepare = case.prepare_timing or case.prepare
+    prepare = case.timing_factory(verify_timed)
     report = None
     with prepare(result.candidate) as prepared:
         report = measure_resources(prepared, device=case.conditions.get("device", "cpu"),

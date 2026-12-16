@@ -86,7 +86,9 @@ Compare runs with identical settings. Python callers can pass
 
 Use `--resources` or `Measurement(resources=True)` to open one fresh fixture
 per eligible timed implementation after all timing rounds. The extra call
-uses the same reset, work, completion and structural checks. It contributes
+uses the same preparation factory, reset, work, completion and structural
+checks as the timing pass. Changes in fixed execution settings invalidate
+the resource observation. It contributes
 no timing samples. Distributed reports keep each rank's observations.
 The existing owner-provided `peak_bytes` fields retain their original scopes.
 
@@ -135,6 +137,13 @@ across runs. Keep observations such as cache hits and latency samples outside
 these objects. The comparison accepts older AdamW reports with flat
 `foreach`, `fused` and `fused_cpu_kernel_available` fields and rejects
 conflicting flat and nested values.
+
+For a [pure Python CPU workload](../tierweave/benchmarking/README.md#run-a-comparison),
+set `metadata.environment.runtime` to `"python"` and record `python_version`,
+`platform`, `device_name` and `device="cpu"`. Keep Torch-specific fields out
+of this declaration. The comparison checks interpreter and host identity and
+rejects mixed runtimes. Use distinct seeds within a suite so each timing has
+a unique comparison key. Use repeats or rounds for more samples of one seed.
 
 For each row, change is `100 × (current median − previous median) / previous median`.
 Medians come from completed raw wall times. Positive values indicate a slowdown.
@@ -372,7 +381,11 @@ candidates and their reasons. A passing timed reference alone cannot make
 an excluded candidate pass. Custom manifests use `communication.<operation>`
 with the declared parameters and `functional` baseline.
 
-Each rank first checks its untimed logical reference on CPU. The timed
+When accuracy is requested, each rank first checks its untimed logical
+reference on CPU. In performance-only runs the framework checks floating
+outputs for finiteness on their device and reads the flags together. Full
+CPU copies are reserved for numerical snapshots and owner resource callbacks.
+The timed
 `functional` path uses actual communication. The runner records the maximum
 completed time across ranks for each sample, including every required Work
 wait, backward communication and device completion. Configure a timed

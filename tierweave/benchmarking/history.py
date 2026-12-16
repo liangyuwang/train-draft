@@ -14,6 +14,8 @@ from .schema import _object
 
 
 _EXCLUDED = ("not_applicable", "unavailable")
+_PYTHON_FIELDS = ("device", "device_name", "platform", "python_version")
+_TORCH_FIELDS = frozenset(DEVICE_FIELDS).difference(_PYTHON_FIELDS)
 
 
 @dataclass(frozen=True)
@@ -105,8 +107,17 @@ def _upgrade_v1_metadata(metadata):
 
 def _environment(metadata, conditions):
     env = {key: metadata[key] for key in CONDITION_FIELDS if key in metadata}
+    declared = metadata.get("environment", {})
+    if type(declared) is not dict:
+        raise ValueError("Expected a metadata.environment object")
+    fields = DEVICE_FIELDS
+    if declared.get("runtime") == "python":
+        # Missing Torch fields alone never identify a Python workload.
+        if conditions["device"] != "cpu" or any(key in metadata or key in conditions for key in _TORCH_FIELDS):
+            raise ValueError("The Python runtime requires a CPU report without Torch device fields")
+        fields = _PYTHON_FIELDS
     # Some workloads share the measured environment in report conditions.
-    for key in DEVICE_FIELDS:
+    for key in fields:
         env.setdefault(key, conditions.get(key))
         if key == "torch_num_threads":
             if type(env[key]) is not int or env[key] < 1:

@@ -233,6 +233,10 @@ class BenchmarkRegistryTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(error, message):
                 run_manifest(self.path, registry=registry, seeds=[seed], name="order")
 
+    def test_rejects_duplicate_seeds_before_building_the_suite(self):
+        with self.assertRaisesRegex(ValueError, "unique benchmark seeds"):
+            run_manifest(self.path, registry=self.registry, seeds=iter([0, 2, 0]))
+
     def test_override_rejects_ambiguous_or_unknown_fields(self):
         for patch in ({"name": "new"}, {"workload": "new"}, {"extra": 1},
                       {"parameters": {"count": True}}, {"fixed": {"offset": "3"}},

@@ -125,6 +125,8 @@ def run_manifest(path: str | Path | dict, *, registry: BenchmarkRegistry, name: 
     seeds = tuple(seeds)
     if not seeds or any(type(seed) is not int or not 0 <= seed < 2**63 for seed in seeds):
         raise ValueError("Expected at least one integer seed in [0, 2**63)")
+    if len(set(seeds)) != len(seeds):
+        raise ValueError("Expected unique benchmark seeds")
     _validate_trials(warmup, repeats, verify_timed)
     if mode not in (None, "accuracy", "performance", "both") or verify_timed and mode in ("accuracy", "performance"):
         raise ValueError("Invalid benchmark mode")

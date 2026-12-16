@@ -1,5 +1,6 @@
 """Separate resource observations record scoped bytes without timing or a reference snapshot."""
 from contextlib import contextmanager
+from functools import partial
 import importlib.util
 import sys
 from types import SimpleNamespace
@@ -7,7 +8,8 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from tierweave.benchmarking import (
-    BenchmarkCase, BenchmarkUnavailable, Measurement, PreparedBenchmark, format_report, get_benchmark, run_benchmark,
+    AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, Measurement, PreparedBenchmark, format_report, get_benchmark,
+    run_benchmark,
 )
 from tierweave.benchmarking.resources import measure_resources
 
@@ -23,6 +25,48 @@ def _cuda_torch():
 
 
 class ResourceTests(unittest.TestCase):
+    def test_resource_pass_uses_the_same_factory_as_timing(self):
+        @contextmanager
+        def prepare(name, *, pool=1024):
+            yield PreparedBenchmark(lambda: 1, validate_sample=lambda value: None, metadata={"pool_bytes": pool},
+                                    resource_bytes=lambda: {"declared": {"pool": pool}})
+
+        def compare(left, right):
+            return [AccuracyCheck("output", left == right, "exact", {})]
+
+        for mode, verify in (("both", True), ("both", False), ("performance", False)):
+            for timing in (None, partial(prepare, pool=64)):
+                with self.subTest(mode=mode, verify=verify, separate=timing is not None):
+                    case = BenchmarkCase("case", "base", "impl", {}, "step", prepare, compare, compare,
+                                         prepare_timing=timing)
+                    report = run_benchmark(case, ["a"], mode=mode, verify_timed=verify, warmup=0, repeats=1,
+                                           measurement=Measurement(resources=True))
+                    self.assertTrue(report.passed)
+                    expected = 64 if timing and not verify else 1024
+                    for row in report.results:
+                        self.assertEqual(row.metadata["pool_bytes"], expected)
+                        self.assertEqual(row.resources["declared"]["pool"], expected)
+
+    def test_resource_pass_rejects_changed_settings_but_allows_new_observations(self):
+        def measure(tile):
+            records = iter([{"settings": {"tile": 4}, "cache_hits": 0},
+                            {"settings": {"tile": tile}, "cache_hits": 3}])
+
+            @contextmanager
+            def prepare(name):
+                yield PreparedBenchmark(lambda: 1, metadata=next(records),
+                                        resource_bytes=lambda: {"observed": {"output": 4}})
+
+            case = BenchmarkCase("case", "base", "impl", {}, "step", prepare, self.fail)
+            return run_benchmark(case, ["a"], mode="performance", warmup=0, repeats=1,
+                                 measurement=Measurement(resources=True))
+
+        row, = measure(4).results
+        self.assertEqual(row.metadata["cache_hits"], 0)
+        self.assertEqual(row.resources["observed"], {"output": 4})
+        with self.assertRaisesRegex(ValueError, "conditions changed"):
+            measure(8)
+
     def test_probes_require_opt_in_and_follow_all_timing_rounds(self):
         visits = []
 

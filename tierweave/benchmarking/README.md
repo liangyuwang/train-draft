@@ -56,12 +56,17 @@ following document as `experiments.json`.
 }
 ```
 
-Run the following code in the same directory.
+Run the following code in the same directory. The case records the CPU,
+platform and interpreter so `compare_reports` can check two runs using
+only the Python standard library.
 
 ```python
 from contextlib import nullcontext
+import platform
+
 from tierweave.benchmarking import (
-    AccuracyCheck, BenchmarkCase, BenchmarkRegistry, PreparedBenchmark, run_manifest,
+    AccuracyCheck, BenchmarkCase, BenchmarkNotApplicable, BenchmarkRegistry, PreparedBenchmark,
+    compare_reports, run_manifest,
 )
 
 def validate(point):
@@ -72,8 +77,15 @@ def validate(point):
         raise ValueError("Expected named implementations with a loop baseline")
 
 def factory(point, *, seed, device):
+    if device != "cpu":
+        raise BenchmarkNotApplicable("The integer sum runs on the CPU")
     n = point.definition.parameters["count"]
     values = range(n)
+    metadata = {
+        "device": device, "device_name": platform.machine(), "platform": platform.platform(),
+        "python_version": platform.python_version(),
+        "environment": {"runtime": "python", "implementation": platform.python_implementation()},
+    }
 
     def loop():
         total = 0
@@ -83,7 +95,7 @@ def factory(point, *, seed, device):
 
     def prepare(name):
         implementations = {"loop": loop, "builtin": lambda: sum(values)}
-        return nullcontext(PreparedBenchmark(run=implementations[name]))
+        return nullcontext(PreparedBenchmark(run=implementations[name], metadata=metadata))
 
     def compare(reference, actual):
         valid = reference == actual == n * (n - 1) // 2
@@ -93,10 +105,16 @@ def factory(point, *, seed, device):
 
 registry = BenchmarkRegistry()
 registry.register("integer.sum", factory, validate=validate, candidates=["builtin"])
-result = run_manifest("experiments.json", registry=registry, name="total",
-                      overrides={"parameters": {"count": 5000}}, seeds=(1, 2))
+
+def run():
+    return run_manifest("experiments.json", registry=registry, name="total",
+                        overrides={"parameters": {"count": 5000}}, seeds=(1, 2))
+
+baseline = run()
+result = run()
 print(result.format_text())
-assert result.passed
+assert baseline.passed and result.passed
+print(compare_reports(baseline.to_dict(), result.to_dict()).format_text())
 ```
 
 ## Compare registered modules

@@ -39,6 +39,14 @@ def _suite():
     return dict(schema_version=1, passed=True, reports=reports)
 
 
+def _python_report():
+    report = _report()
+    for row in report["results"][:2]:
+        row["metadata"] = dict(device="cpu", device_name="arm64", platform="test", python_version="3.11",
+                               environment={"runtime": "python"})
+    return report
+
+
 class BenchmarkHistoryTests(unittest.TestCase):
     def test_match_by_identity_and_gate_recomputed_raw_medians(self):
         first = _suite()
@@ -161,6 +169,53 @@ class BenchmarkHistoryTests(unittest.TestCase):
             changed["results"][1]["metadata"][section].update(change)
             with self.subTest(section=section), self.assertRaisesRegex(ValueError, section):
                 compare_reports(first, changed)
+
+    def test_python_cpu_timings_require_matching_interpreter_and_host(self):
+        first = _python_report()
+        self.assertTrue(compare_reports(first, json.loads(json.dumps(first))).passed)
+        with self.assertRaisesRegex(ValueError, "environment"):
+            compare_reports(first, _report())
+        for key in ("python_version", "device_name", "platform"):
+            other = deepcopy(first)
+            metadata = other["results"][1]["metadata"]
+            metadata[key] = "different"
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, key):
+                compare_reports(first, other)
+            del metadata[key]
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, key):
+                compare_reports(other, other)
+
+    def test_python_runtime_must_be_explicit_and_cannot_mask_torch_evidence(self):
+        for declaration in ({}, {"runtime": "torch"}, {"runtime": None}, []):
+            report = _python_report()
+            report["results"][1]["metadata"]["environment"] = declaration
+            with self.subTest(environment=declaration), self.assertRaises(ValueError):
+                compare_reports(report, report)
+        report = _python_report()
+        report["conditions"]["device"] = "cuda"
+        for result in report["results"][:2]:
+            result["metadata"]["device"] = "cuda:0"
+        with self.assertRaises(ValueError):
+            compare_reports(report, report)
+        for key in ("torch_version", "torch_num_threads", "float32_matmul_precision", "cuda_version"):
+            report = _python_report()
+            for source in (report["conditions"], report["results"][1]["metadata"]):
+                source[key] = None
+                with self.subTest(field=key), self.assertRaises(ValueError):
+                    compare_reports(report, report)
+                del source[key]
+
+    def test_incomplete_torch_reports_cannot_fall_back_to_python(self):
+        for key in ("torch_version", "torch_num_threads", "float32_matmul_precision"):
+            report = _report()
+            metadata = report["results"][1]["metadata"]
+            metadata["python_version"] = "3.11"
+            del metadata[key]
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, key):
+                compare_reports(report, report)
+            metadata["environment"] = {"runtime": "python"}
+            with self.subTest(conflict=key), self.assertRaises(ValueError):
+                compare_reports(report, report)
 
     def test_legacy_flat_metadata_cannot_override_declared_fields(self):
         for section, key in (("settings", "foreach"), ("settings", "fused"),

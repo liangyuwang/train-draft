@@ -79,6 +79,23 @@ def _worker(rank, rendezvous):
         test.assertEqual(other.checks[0].name, "output")
         test.assertEqual(report.conditions["ranks"], [0, 1])
 
+        # Only rank 1 has a payload. A failed candidate copy cannot interrupt the
+        # other rank's samples or the summary shared by both ranks.
+        from tierweave.benchmarking import groups
+
+        copy = groups._snapshot
+
+        def fail_copy(values):
+            if values and values["output"].dtype == torch.float32:
+                raise RuntimeError("copy on peer")
+            return copy(values)
+
+        with patch.object(groups, "_snapshot", fail_copy):
+            failed = run_benchmark(case, ["other"], warmup=0, repeats=2, verify_timed=True).results[-1]
+        test.assertEqual((failed.status, len(failed.seconds)), ("mismatch", 2))
+        test.assertEqual(failed.metadata["failed_ranks"], [1])
+        test.assertIn("copy on peer", failed.checks[0].metrics["error"])
+
         # Unverified timed samples carry no numerical evidence of their own.
         unchecked = run_benchmark(case, ["bad", "other"], warmup=0, repeats=1, mode="both")
         _, bad, other = unchecked.results
@@ -261,6 +278,45 @@ class GroupBenchmarkTests(unittest.TestCase):
         actual = logical_group_outputs(_trial(lambda: {"payload": tensor}), "float64")
         actual["payload"].zero_()
         self.assertEqual(tensor.item(), 2**60)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
+    def test_performance_checks_finiteness_without_copying_payloads_or_reading_scalars(self):
+        import torch
+
+        values = {"first": torch.ones(3), "index": torch.tensor([2**60]), "last": torch.ones(2)}
+        case = _case(lambda *args: _trial(lambda: values), distributed=False)
+        with (patch.object(torch.Tensor, "to", side_effect=AssertionError("Copied a payload")),
+              patch.object(torch.Tensor, "item", side_effect=AssertionError("Read a scalar"))):
+            result, = run_benchmark(case, ["other"], mode="performance", warmup=0, repeats=2).results
+            self.assertEqual(result.status, "measured")
+            values["last"][1] = float("inf")
+            failed, = run_benchmark(case, ["other"], mode="performance", warmup=0, repeats=1).results
+            self.assertEqual(failed.status, "mismatch")
+            self.assertIn("Nonfinite group result 'last'", failed.reason)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
+    def test_requested_snapshots_and_resource_observations_own_their_cpu_results(self):
+        import torch
+        from tierweave.benchmarking import Measurement
+
+        value = torch.ones(2, requires_grad=True)
+
+        def sizes(observed):
+            output = observed["output"]
+            self.assertEqual(output.device.type, "cpu")
+            self.assertFalse(output.requires_grad)
+            output.zero_()
+            return {"observed": {"output": output.nbytes}}
+
+        case = _case(lambda *args: _trial(lambda: {"output": value}, resource_bytes=sizes), distributed=False)
+        report = run_benchmark(case, ["other"], mode="performance", warmup=0, repeats=1,
+                               measurement=Measurement(resources=True))
+        self.assertEqual(report.results[0].resources["observed"], {"output": value.nbytes})
+        with case.prepare("other") as prepared:
+            sample = prepared.run()
+            prepared.validate_sample(sample)
+            prepared.snapshot(sample)["output"].zero_()
+        torch.testing.assert_close(value, torch.ones(2))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
     def test_two_rank_agreement_timing_faults_and_cleanup(self):
