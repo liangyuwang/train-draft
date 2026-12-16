@@ -12,6 +12,7 @@ import hashlib
 import json
 from typing import Any, Mapping
 
+from ...core.parameter_sharding import ParameterShard
 from ...runtime.weights import Residency
 from ..optimizers import get_optimizer
 from ..optimizers.runtime import logical_shape
@@ -234,7 +235,8 @@ class _StateSnapshots:
             self._validated_snapshot(snapshot, collective=True)
 
     def validate_state_dict(self, checkpoint: Mapping[str, Any], *, collective: bool = False,
-                            replica_validation: str = "exact") -> None:
+                            replica_validation: str = "exact",
+                            parameter_shards: Mapping[str, ParameterShard] | None = None) -> None:
         """Check a drained snapshot without changing tensors, counters or RNG.
 
         The default is rank-local and performs no communication. A checkpoint
@@ -247,12 +249,12 @@ class _StateSnapshots:
         if type(collective) is not bool:
             raise TypeError("collective must be a bool")
         with self.lock:
-            self._validated_snapshot(checkpoint, collective=collective,
+            self._validated_snapshot(checkpoint, collective=collective, parameter_shards=parameter_shards,
                                      replica_validation=replica_validation)
 
     def _validated_snapshot(
         self, snapshot: Mapping[str, Any], *, collective: bool,
-        replica_validation: str = "exact",
+        replica_validation: str = "exact", parameter_shards: Mapping[str, ParameterShard] | None = None,
     ) -> Mapping[str, Any]:
         """Validate snapshot schema and replica agreement without restoring it."""
         parameters, failure, fingerprints, optimizer_records, policy = {}, None, {}, {}, None
@@ -280,7 +282,9 @@ class _StateSnapshots:
                                 (name, _tensor_fingerprint(value))
                                 for name, value in sorted(saved["optimizer_state"].items())))
                 for transfer in sliced.for_rank(self.rank):
-                    fields = [(key, parameters[key]["optimizer_plan_signature"], parameters[key]["optimizer"])
+                    # Equal local shapes do not identify the same TP ranges.
+                    fields = [(key, parameters[key]["optimizer_plan_signature"], parameters[key]["optimizer"],
+                               asdict(parameter_shards[key]) if parameter_shards and key in parameter_shards else None)
                               for bucket in transfer.buckets for key in bucket.keys]
                     encoded = json.dumps(fields, sort_keys=True).encode()
                     # The first key is unique even when a single stage and
@@ -333,7 +337,7 @@ class _StateSnapshots:
                     marker = transfer.buckets[0].keys[0]
                     recipes = [packets[rank][3].get(marker) for rank in transfer.ranks]
                     if recipes[0] is None or any(recipe != recipes[0] for recipe in recipes[1:]):
-                        raise ValueError(f"Snapshot sliced optimizer recipes disagree for {marker}")
+                        raise ValueError(f"Snapshot shard coordinates or sliced optimizer recipes disagree for {marker}")
                 if hybrid is not None and hybrid.copies > 1 and replica_validation == "exact":
                     for group in hybrid.replicas:
                         first = packets[group.ranks[0]][2]

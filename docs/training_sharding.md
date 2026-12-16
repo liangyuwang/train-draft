@@ -444,7 +444,7 @@ especially with BF16 orthogonalization.
 Set both `optimizer_partition="sliced"` and `weight_partition="sharded"`
 on the planned store and metadata preview. The default weight partition is
 `"replicated"`. Use direct eager AdamW or Muon, resident device FP32 fields,
-a single replica group and the explicit shard collectives used by sliced
+a replica group per physical key and the explicit shard collectives used by sliced
 ZeRO-1. A supplied pipeline layout and the engine's implicit layout follow
 the same rule. Exactly one logical stage is required. PP and VPP remain
 available to replicated compute weights. Physical parameter packs, host
@@ -486,6 +486,37 @@ preview. Supply a zero-length tensor for an empty interval. For recovery
 allocate those same local shapes with zeroes and restore [format 5](checkpointing.md#sliced-optimizer-recovery)
 before constructing the engine. At a drained boundary, [live weight handoff](../tierweave/orchestration/README.md)
 exports the committed shards directly into another inference layout.
+
+### Sharded model-parallel modules
+
+Use single-stage FSDP with direct device AdamW for model-parallel calls.
+Pass a global `block_plans` mapping to the engine, with
+`tuple(call.sharded_plan for call in invocations)` for each rank. Supply
+the normal block scheduling policy for communicating modules. Preview
+derives the registry from the per-rank invocation declarations. The
+single-group path without module communication can omit the registry.
+
+Every rank follows the same invocation IDs and activation policies. The
+ordered physical keys can vary across TP lanes. Each replica group must
+agree on its projection of those keys at each use. [Joint planning](../tierweave/training/compilation/joint.py)
+orders the weight gathers, existing block communication and gradient RS
+for each invocation. Reversing equal-shaped keys within a replica group,
+omitting a participant or introducing a cycle rejects the plan.
+
+For DP=2 and TP=2, each TP-local QKV key has two replicas. Form the local
+matrix from its declared Q, K and V ranges before cutting it into DP shards.
+Replicated parameters can have four physical participants. With duplicate
+tokens, the example sends the replicated projection bias gradient from
+one TP lane per sample. With sequence parallelism, each lane contributes
+distinct tokens. The module owns that decision. The storage layer sums
+the contributions it receives. See the [NanoGPT comparison](../tests/test_fsdp_model_parallel.py).
+
+Keep TP ranges unchanged when changing DP size. The checkpoint provider
+agrees on the logical coordinates of each physical key across its replicas.
+One rank substituting another lane's equally shaped ranges fails the save.
+The store setup also checks partition choices before ranks can enter
+different initialization collectives. This adds one metadata exchange to
+distributed device-only replicated store setup with a communicator.
 
 ### Hybrid shard groups
 
@@ -913,7 +944,9 @@ lifetime choices, with its own validation before exposure.
 [the FSDP lifecycle](validation.md#stage-5a-single-stage-fsdp) and
 [recovery and reuse](validation.md#stage-5b-sharded-recovery).
 [Stage 6 HSDP](validation.md#stage-6-hybrid-sharding) covers direct AdamW.
-The next target is combining FSDP with TP and SP.
+[FSDP with TP and SP](validation.md#stage-6-tensor-and-sequence-parallelism)
+uses the model's existing communication and contribution contracts.
+The next combination is context parallelism.
 
 ```mermaid
 flowchart TD

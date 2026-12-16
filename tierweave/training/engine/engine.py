@@ -114,7 +114,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             optimizer_shards=self._optimizer_shards,
         )
         self._validate_parameter_layouts(self.invocations)
-        self._local_block_plans = tuple(call.plan for call in self.invocations)
+        sharded = getattr(store, "weight_partition", None) == "sharded"
+        self._local_block_plans = tuple(call.sharded_plan if sharded else call.plan for call in self.invocations)
         self._activation_signature = tuple(
             (call.id, call.activation_policy, call.activation_bytes) for call in self.invocations
         )

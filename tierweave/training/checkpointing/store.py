@@ -189,7 +189,8 @@ class ParameterStoreState:
         self.store.validate_state_dict(state, collective=False, replica_validation=self.replica_validation)
 
     def validate_distributed_state_dict(self, state: Any) -> None:
-        self.store.validate_state_dict(state, collective=True, replica_validation=self.replica_validation)
+        self.store.validate_state_dict(state, collective=True, replica_validation=self.replica_validation,
+                                       parameter_shards=self.parameter_shards)
 
     def load_state_dict(self, state: Any) -> None:
         self.store.load_state_dict(state, replica_validation=self.replica_validation)

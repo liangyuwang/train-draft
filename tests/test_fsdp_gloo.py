@@ -57,6 +57,10 @@ def _compare(rank, group, groups, shape, explicit, mismatch):
     with torch.no_grad():
         weight.copy_(torch.linspace(-.6, .4, weight.numel()).view(shape))
     optimizer = torch.optim.AdamW(layer.parameters(), lr=.01, weight_decay=.02)
+    if mismatch:
+        with unittest.TestCase().assertRaisesRegex(ValueError, "partitions"):
+            ParameterStore.from_plan(layout, specs, {"w": weight.detach()}, rank=rank, device="cpu",
+                communicator=comm, optimizer_partition="sliced", weight_partition="sharded" if rank else "replicated")
     store = ParameterStore.from_plan(layout, specs, {"w": weight.detach().clone()}, rank=rank, device="cpu",
         communicator=comm, optimizer_partition="sliced", weight_partition="sharded")
     call = Invocation("linear", FunctionalBlock(deepcopy(layer).to("meta"), {"weight": "w"}))

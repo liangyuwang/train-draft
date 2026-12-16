@@ -68,16 +68,21 @@ class BlockCommunication:
 
 @dataclass(frozen=True)
 class BlockPlan:
-    """One rank's ordered invocation metadata, without a module or tensors."""
+    """One rank's invocation metadata. Sharded uses include ordered physical weight keys."""
 
     id: str
     activation_policy: str = "recompute"
     communication: BlockCommunication | None = None
     precision: ResolvedBlockPrecision | None = None
+    parameter_keys: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
             raise ValueError("Block plan id must be a nonempty string")
+        keys = self.parameter_keys
+        if keys is not None and (not isinstance(keys, tuple) or any(not isinstance(key, str) or not key for key in keys)
+                                 or len(set(keys)) != len(keys)):
+            raise ValueError("Block plan parameter_keys must be an ordered tuple of unique physical keys")
         if self.activation_policy not in ("recompute", "retain"):
             raise ValueError("Activation policy must be 'recompute' or 'retain'")
         communication = self.communication
@@ -115,9 +120,10 @@ class BlockPlan:
 
     @property
     def signature(self) -> tuple[Any, ...]:
-        return (self.id, self.activation_policy,
+        base = (self.id, self.activation_policy,
                 None if self.communication is None else self.communication.signature,
                 None if self.precision is None else self.precision.signature)
+        return base if self.parameter_keys is None else (*base, self.parameter_keys)
 
 
 class GradientSink(Protocol):
@@ -225,6 +231,12 @@ class Invocation:
     @property
     def plan(self) -> BlockPlan:
         return BlockPlan(self.id, self.activation_policy, self.communication, self.precision)
+
+    @property
+    def sharded_plan(self) -> BlockPlan:
+        """Include this rank's exact gather and reduction order in the global registry."""
+        return BlockPlan(self.id, self.activation_policy, self.communication, self.precision,
+                         tuple(self.block.parameter_keys))
 
 
 __all__ = ('BlockCommunication', 'BlockPlan', 'GradientSink', 'ForwardState', 'Block', 'Invocation')

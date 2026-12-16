@@ -1,5 +1,24 @@
 # Validation boundaries
 
+## Stage 6 tensor and sequence parallelism
+
+Four disjoint unittest batches covered all 365 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,256 tests, 3,205 passed and 51 were skipped.
+
+On 2026-12-16 [four CPU/Gloo workers](../tests/test_fsdp_model_parallel.py)
+ran NanoGPT with two data replicas, two TP lanes and SP off then on.
+Two steps of two microbatches checked the loss, unclipped gradients,
+masters and both AdamW moments against dense training. QKV rows occupy
+three disjoint ranges. The replicated projection bias uses a canonical
+lane with duplicate tokens and sums distinct SP contributions.
+
+[Preview](../tests/test_fsdp_model_parallel_preview.py) exercised retained
+and recomputed calls, local-only modules and swapped equal-sized keys.
+[Checkpoint recovery](../tests/test_fsdp_model_parallel_state.py) kept TP=2
+while DP changed from 2 to 3. A wrong lane on one source failed the save,
+and changed TP ranges on the target failed before writes. These checks
+cover CPU execution and declared layouts. GPU overlap remains unverified.
+
 ## Stage 6 hybrid sharding
 
 Four disjoint unittest batches covered all 362 test modules on macOS arm64

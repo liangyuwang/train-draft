@@ -6,7 +6,42 @@ from typing import Any, Callable, Mapping
 
 from ...core.communication import CommunicationCall, GroupSpec
 from ...core.graph import Lane, TaskContext, TaskGraph
+from ..adapters.contracts import BlockPlan
 from .owner_transfer import OwnerTransfer
+
+
+def block_weight_transfers(
+    blocks: Mapping[int, tuple[BlockPlan, ...]], transfers: tuple[OwnerTransfer, ...],
+) -> dict[str, OwnerTransfer]:
+    """Check the physical key sequence seen by each replica group, independently of TP peers."""
+    by_key = {transfer.keys[0]: transfer for transfer in transfers}
+    groups = {transfer.group: transfer.ranks for transfer in transfers}
+    members = {name: set(ranks) for name, ranks in groups.items()}
+    reference = tuple((plan.id, plan.activation_policy) for plan in blocks[0])
+    sites = {}
+    covered = set()
+    for rank, plans in blocks.items():
+        if tuple((plan.id, plan.activation_policy) for plan in plans) != reference:
+            raise ValueError("Sharded block plans must agree on invocation order and activation policy")
+        for plan in plans:
+            if plan.parameter_keys is None:
+                raise ValueError(f"Sharded block {plan.id!r} requires ordered physical parameter_keys")
+            projections = {}
+            for key in plan.parameter_keys:
+                transfer = by_key.get(key)
+                if transfer is None or rank not in members[transfer.group]:
+                    raise ValueError(f"Sharded block {plan.id!r} uses an unknown or nonlocal key {key!r} on rank {rank}")
+                projections.setdefault(transfer.group, []).append(key)
+                covered.add(key)
+            for group, keys in projections.items():
+                sites.setdefault((plan.id, group), {})[rank] = keys
+    for (invocation, group), participants in sites.items():
+        keys = next(iter(participants.values()))
+        if participants.keys() != members[group] or any(other != keys for other in participants.values()):
+            raise ValueError(f"Sharded weight uses for block {invocation!r} differ within replica group {group!r}")
+    if covered != by_key.keys():
+        raise ValueError("Sharded block plans must cover every physical parameter key")
+    return by_key
 
 
 class ShardedGradients:

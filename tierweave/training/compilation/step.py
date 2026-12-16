@@ -158,6 +158,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             owner_transfers=owner_transfers,
             sliced_optimizer_plan=sliced_optimizer_plan,
             weight_uses=sharded.uses if sharded is not None else (),
+            weight_phases=lowerer.rank_context.phase_tasks if sharded is not None else None,
         )
         graph = TaskGraph(scheduling=request.scheduling,
                           communication_concurrency=request.communication_concurrency)
@@ -177,8 +178,11 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             # possess a given stage's recipes and agree on their digest.
             certificate += (("sliced", tuple(item.id for item in owner_transfers)),)
             if sharded is not None:
-                certificate += (("sharded", tuple((call.id, call.activation_policy, tuple(call.block.parameter_keys))
-                                                 for call in request.invocations)),)
+                # Registered block signatures already cover every rank's
+                # ordered physical keys. TP peers may own different keys.
+                if request.block_plans is None:
+                    certificate += (("sharded", tuple((call.id, call.activation_policy, tuple(call.block.parameter_keys))
+                                                     for call in request.invocations)),)
                 hybrid = sliced.transfers[0].hybrid
                 if hybrid is not None:
                     certificate += (("hybrid", hybrid.shards, hybrid.replicas),)

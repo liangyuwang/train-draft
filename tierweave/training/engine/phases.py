@@ -146,7 +146,8 @@ class _PhaseOperations:
             raise ValueError("Block communication plans require an explicit communicator mesh")
         plans = (self.block_plans if block_plans is None
                  else normalize_block_plans(mesh, block_plans))
-        local_plans = tuple(call.plan for call in calls)
+        sharded = getattr(self.store, "weight_partition", None) == "sharded"
+        local_plans = tuple(call.sharded_plan if sharded else call.plan for call in calls)
         if plans is not None and not matches_block_plans(local_plans, plans[self.store.rank]):
             raise ValueError("Phase invocations differ from the global block communication plan")
         if plans is None and any(call.communication is not None for call in calls):

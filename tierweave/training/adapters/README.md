@@ -5,7 +5,7 @@ and completion contracts. Start with [contracts.py](contracts.py).
 
 | File | Responsibility |
 | --- | --- |
-| [contracts.py](contracts.py) | Blocks, invocations, saved-state and gradient-sink protocols |
+| [contracts.py](contracts.py) | Blocks, invocations, [ordered sharded uses](../../../docs/training_sharding.md#sharded-model-parallel-modules), saved-state and gradient-sink protocols |
 | [functional.py](functional.py) | Functional PyTorch blocks with retain/recompute behavior |
 | [schema.py](schema.py) | Prepared training module topology, metadata and effect guards |
 | [layouts.py](layouts.py) | Layout admission, namespaced storage bindings and cheap declaration guards |

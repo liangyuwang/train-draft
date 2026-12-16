@@ -69,8 +69,9 @@ class _CommunicationOperations:
             description = describe_rank_graph(plan.graph)
             self._validate_backend(plan.graph)
             if getattr(self.store, "sliced_plan", None) is not None:
-                recipes = {transfer.id: transfer.recipe_digest for transfer in plan.joint_plan.owner_transfers
-                           if self.store.rank in transfer.ranks}
+                # A group or parameter name can itself contain a slash.
+                recipes = {(t.group, t.id): t.recipe_digest for t in plan.joint_plan.owner_transfers
+                           if self.store.rank in t.ranks}
         except Exception as failure:
             error = failure
         packet = (self.store.rank, self.version,
@@ -94,7 +95,7 @@ class _CommunicationOperations:
             # so a disagreement on one stage stops the entire pipeline.
             by_rank = {item[0]: item[6] for item in packets}
             for transfer in plan.joint_plan.owner_transfers:
-                digests = {by_rank[rank].get(transfer.id) for rank in transfer.ranks}
+                digests = {by_rank[rank].get((transfer.group, transfer.id)) for rank in transfer.ranks}
                 if len(digests) != 1 or not next(iter(digests)):
                     raise ValueError(f"Ranks disagree on optimizer settings for {transfer.id!r}")
         validate_joint_graphs(mesh, {item[0]: item[4] for item in packets},

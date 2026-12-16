@@ -71,8 +71,13 @@ def progress_state(progress, *, tokens_per_step):
 @contextmanager
 def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, world_size=1,
                  communicator=None, control_group=None, checkpoint_manager=None, resume=None,
-                 compatibility=None, state_providers=None, batch_shape=None):
-    """Bind local training blocks. batch_shape fixes the global token length and per-DP microbatch size."""
+                 compatibility=None, state_providers=None, batch_shape=None,
+                 weight_partition="replicated", communication_temporary_bytes=None):
+    """Bind local training blocks. batch_shape fixes the global token length and per-DP microbatch size.
+
+    Sharded weights require device fields, an explicit scratch budget and a
+    communicator with AG/RS implementations for every parameter replica group.
+    """
     import random
     import torch
     from tierweave.runtime import Executor, Residency, TorchBackend
@@ -96,6 +101,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
     distributed_blocks = max(parallel.tp, parallel.cp, parallel.ep) > 1
     topology = training_topology(parallel)
     pipelined = parallel.pp > 1 or parallel.virtual_chunks > 1
+    sharded = weight_partition == "sharded"
     if (distributed_blocks or pipelined) and communicator is None:
         raise ValueError("Model-parallel training requires a communicator")
     if world_size > 1 and control_group is None and communicator is not None:
@@ -108,7 +114,15 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
             or batch_shape[1] > model_config.block_size):
         raise ValueError("batch_shape must be a positive (batch, sequence) within model context")
     model, keys, shards, replicas, optimizer_policy = build_local_model(
-        model_config, config, parallel, rank, communicator, batch_shape[1], control_group=control_group)
+        model_config, config, parallel, rank, communicator, batch_shape[1], control_group=control_group,
+        weight_partition=weight_partition, communication_temporary_bytes=communication_temporary_bytes)
+    capacities = {}
+    if sharded:
+        if type(communication_temporary_bytes) is not int or communication_temporary_bytes <= 0:
+            raise ValueError("Sharded weights require positive communication_temporary_bytes")
+        capacities["communication_temporary_bytes"] = communication_temporary_bytes
+    elif communication_temporary_bytes is not None:
+        raise ValueError("communication_temporary_bytes requires sharded weights")
     duplicates = (tuple(k for k, region in shards.items() if not region.is_sharded)
                   if parallel.tp > 1 and not parallel.sequence_parallel and rank % parallel.tp else ())
     split_blocks = sum(degree > 1 for degree in (parallel.tp, parallel.cp, parallel.ep)) > 1
@@ -156,7 +170,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
         group = topology.registry.resolve(f"tp/{rank // parallel.tp}" if parallel.tp > 1 else replicas[key])
         bindings.append(OptimizerParameterShard(shard.key, key, rank, group, shard))
     layouts = collect_parameter_layouts(calls)
-    packet = (descriptions, layouts, bindings, tuple(call.plan for call in calls))
+    packet = (descriptions, layouts, bindings, tuple(call.sharded_plan if sharded else call.plan for call in calls))
     # The decision depends only on global declarations. An individual stage
     # or expert lane can legitimately contribute no managed bindings.
     if world_size > 1 and (pipelined or distributed_blocks or any(a.unit_layout for a in assignments.values())):
@@ -193,6 +207,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
         communicator = stack.enter_context(plan_communicator(plan, communicator))
         store = ParameterStore.from_plan(plan, specs, initial, device=device, rank=rank,
             communicator=communicator, max_pinned_bytes=config.max_pinned_mib << 20,
+            optimizer_partition="sliced" if sharded else "bucket", weight_partition=weight_partition,
             optimizer_matrix_batch_bytes=config.optimizer_matrix_batch_bytes,
             optimizer_compile_options={"backend": config.optimizer_compile_backend} if config.compile_optimizer else None)
         stack.callback(store.close)
@@ -227,7 +242,8 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
                     loss_fn = None
             engine_options = dict(pipeline=PipelineConfig(boundaries, plan.placements, layout=pipeline_layout))
             if distributed_blocks:
-                engine_options.update(block_plans={i: p[3] for i, p in enumerate(packets)}, scheduling=SchedulingPolicy())
+                engine_options.update(block_plans={i: p[3] for i, p in enumerate(packets)},
+                                      scheduling=SchedulingPolicy(capacities))
         def local_batch(tokens, targets):
             if pipelined and tuple(tokens.shape) != batch_shape:
                 raise ValueError("Microbatch shape differs from the pipeline boundary")
@@ -240,7 +256,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
             return tokens, targets
 
         with TorchBackend(device, fused_implementations=parallel_fused_implementations() if distributed_blocks else ()) as backend:
-            engine = TrainingEngine(store, calls, Executor(backend),
+            engine = TrainingEngine(store, calls, Executor(backend, capacities=capacities),
                 config=EngineConfig(check_finite=True, max_grad_norm=config.grad_clip or None),
                 communicator=communicator, **engine_options,
                 behavior=StepBehavior(runtime={k: StepField("float", v) for k, v in optimizer_controls(config).items()}))

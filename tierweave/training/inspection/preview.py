@@ -845,8 +845,9 @@ def compile_training_preview(
             calls, {key: entry.spec for key, entry in stores[rank.rank].entries.items()}, rank=rank.rank,
         )
     block_plans = None
-    if any(call.communication is not None for rank in description.ranks for call in rank.invocations):
-        block_plans = {rank: tuple(call.plan for call in calls)
+    multiple_groups = sharded and len({transfer.group for transfer in sliced_plan.transfers}) > 1
+    if multiple_groups or any(call.communication is not None for rank in description.ranks for call in rank.invocations):
+        block_plans = {rank: tuple(call.sharded_plan if sharded else call.plan for call in calls)
                        for rank, calls in resolved_invocations.items()}
     graphs, manifests, resources, coalescing_candidates = {}, {}, [], {}
     update_orders = None

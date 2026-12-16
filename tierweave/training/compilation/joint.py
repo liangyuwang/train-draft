@@ -21,7 +21,7 @@ from ...compiler.validation import deterministic_topological_order as _topologic
 from .validation import validate_optimizer_ownership
 from .optimizer_tasks import collective_call, collective_schedule, collective_token
 from .owner_transfer import OwnerTransfer
-from .sharded import WeightUse
+from .sharded import WeightUse, block_weight_transfers
 from ..optimizers.distributed import DistributedOptimizerPlan
 
 if TYPE_CHECKING:
@@ -147,6 +147,7 @@ def plan_joint_communication(
     owner_transfers: tuple[OwnerTransfer, ...] = (),
     sliced_optimizer_plan: SlicedOptimizerPlan | None = None,
     weight_uses: Sequence[WeightUse] = (),
+    weight_phases: Mapping[tuple[int, str, str], str] | None = None,
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -280,6 +281,7 @@ def plan_joint_communication(
 
     if sliced_optimizer_plan is not None and (not owner_transfers or owner_transfers[0].sliced is None):
         raise ValueError("Sliced optimizer units require sliced owner transfers")
+    block_weights = None
     if owner_transfers:
         if not all(isinstance(item, OwnerTransfer) for item in owner_transfers):
             raise TypeError("owner_transfers must contain OwnerTransfer entries")
@@ -290,13 +292,19 @@ def plan_joint_communication(
             if group is None or group.size < 2 or item.ranks != group.ranks:
                 raise ValueError("Owner transfer rank order must match its replica group")
         if owner_transfers[0].sharded:
-            if (logical_stages != 1 or len({item.group for item in owner_transfers}) != 1
-                    or len(owner_transfers[0].ranks) != mesh.world_size):
-                raise ValueError("Sharded weights require a single logical stage and one full replica group")
-            if (not weight_uses or any(not item.sharded for item in owner_transfers)
-                    or tuple(item.keys[0] for item in owner_transfers) != tuple(k for b in buckets for k in b.keys)):
+            if logical_stages != 1:
+                raise ValueError("Sharded weights require a single logical stage")
+            if (not weight_uses or any(not item.sharded or item.sliced is None for item in owner_transfers)
+                    or tuple((item.keys, item.group) for item in owner_transfers)
+                    != tuple(((key,), registry[key].group) for key in parameter_order)):
                 raise ValueError("Sharded weight transfers must cover every key")
             hybrid = owner_transfers[0].sliced.hybrid
+            if blocks is not None:
+                if weight_phases is None or sliced_optimizer_plan is not None or hybrid is not None:
+                    raise ValueError("Sharded block communication requires phase tasks and non-hybrid direct AdamW")
+                block_weights = block_weight_transfers(blocks, owner_transfers)
+            elif len({item.group for item in owner_transfers}) != 1 or len(owner_transfers[0].ranks) != mesh.world_size:
+                raise ValueError("Sharded weights without block_plans require one full replica group")
             if hybrid is not None:
                 if sliced_optimizer_plan is not None or any(item.sliced.hybrid != hybrid for item in owner_transfers):
                     raise ValueError("Hybrid shards require one group layout and direct AdamW")
@@ -384,6 +392,22 @@ def plan_joint_communication(
 
     block_nodes: dict[tuple[int, int, str, str], str] = {}
     block_contracts = {}
+    planned_uses: dict[str, WeightUse] = {}
+
+    def join(node, previous):
+        # A shared node joins every participant's input and stage-order
+        # dependencies. Conflicting orders become a visible dependency cycle.
+        dependencies[node] = tuple(dict.fromkeys((*dependencies.get(node, ()), *previous)))
+        return (node,)
+
+    def add_weights(phase_task, plan, previous, *, gather):
+        for key in plan.parameter_keys:
+            node = f"{phase_task}/{'gather' if gather else 'reduce'}/{key}"
+            if node not in planned_uses:
+                planned_uses[node] = WeightUse(node, block_weights[key], None if gather else phase_task)
+            previous = join(node, previous)
+        return previous
+
     if blocks is not None:
         for rank, plans in blocks.items():
             path_index = mesh.path_index(rank)
@@ -395,19 +419,20 @@ def plan_joint_communication(
                         previous = dependencies[stage_node]
                         sequence = stage_plans if phase == "forward" else tuple(reversed(stage_plans))
                         for plan in sequence:
+                            if block_weights is not None:
+                                phase_task = weight_phases[microbatch, plan.id, phase]
+                                if phase == "forward" or plan.activation_policy == "recompute":
+                                    previous = add_weights(phase_task, plan, previous, gather=True)
                             contract = plan.contract(phase)
-                            if contract is None:
-                                continue
-                            # A shared node joins every participant's input and
-                            # stage-order dependencies. Reversed per-rank protocol
-                            # order therefore becomes a visible dependency cycle.
-                            node = f"block/{(contract.group, plan.id, microbatch, phase)!r}"
-                            dependencies[node] = tuple(dict.fromkeys((*dependencies.get(node, ()), *previous)))
-                            if node not in block_contracts:
-                                priority[node] = (0, len(pp_nodes) + len(block_contracts))
-                                block_contracts[node] = contract
-                            block_nodes[rank, microbatch, plan.id, phase] = node
-                            previous = (node,)
+                            if contract is not None:
+                                node = f"block/{(contract.group, plan.id, microbatch, phase)!r}"
+                                previous = join(node, previous)
+                                if node not in block_contracts:
+                                    priority[node] = (0, len(pp_nodes) + len(block_contracts))
+                                    block_contracts[node] = contract
+                                block_nodes[rank, microbatch, plan.id, phase] = node
+                            if block_weights is not None and phase == "backward":
+                                previous = add_weights(phase_task, plan, previous, gather=False)
                         dependencies[stage_node] = previous
 
     def last_backward(rank: int, stage: int) -> str:
@@ -422,9 +447,13 @@ def plan_joint_communication(
     ready_nodes: dict[str, str] = {}
     # Weight calls occur at their actual forward and backward sites, never
     # in the post-backward publication sequence. One slot orders these uses.
-    if weight_uses:
-        if block_contracts:
-            raise ValueError("Sharded weights do not yet support block communication")
+    if block_weights is not None:
+        if any(planned_uses.get(site.task_id) != site for site in weight_uses):
+            raise ValueError("Local sharded weight uses differ from the global block plans")
+        weight_uses = tuple(planned_uses.values())
+        update_nodes.update((node, node) for node in planned_uses)
+        ready_nodes.update((f"rank{rank}", last_backward(rank, 0)) for rank in blocks)
+    elif weight_uses:
         previous = ()
         for site in weight_uses:
             dependencies[site.task_id] = previous
@@ -500,7 +529,10 @@ def plan_joint_communication(
     final = [f"publish/{transfer.id}" for transfer in transfers]
     if weight_uses:
         # The last split Muon return, if any, replaces the publication tail.
-        final.append(previous_task or ("statistics" if statistics else ready_nodes["sharded"]))
+        if previous_task or statistics:
+            final.append(previous_task or "statistics")
+        else:
+            final.extend(ready_nodes.values())
     final.extend(last_backward(rank, stage) for rank in range(mesh.world_size)
                  for stage in layout.stages_for_rank(rank))
     dependencies["commit"] = tuple(dict.fromkeys(final))

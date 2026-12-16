@@ -299,9 +299,31 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         domain = None
         allocations: dict[str, tuple[int, str | None, bool]] = {}
 
+        # All replica ranks must agree before a sharded initializer starts its
+        # own collectives. Compare only the fixed-size recipe and value digests.
+        fingerprints = None
+
         def finish_setup(failure: Exception | None, phase: str) -> None:
             try:
-                if (cpu_setup or weight_partition == "sharded") and communicator is not None:
+                if phase == "setup" and store._checkpoint_replicas and communicator is not None:
+                    # Keep the default bucket setup packet empty on success.
+                    packet = None
+                    if failure is not None:
+                        packet = f"{type(failure).__name__}: {failure}"
+                    elif optimizer_partition == "sliced":
+                        packet = (weight_partition, fingerprints and fingerprints[:2], fingerprints and fingerprints[2])
+                    packets = communicator.groups.exchange_cpu_metadata(packet)
+                    errors = [msg for msg in packets if isinstance(msg, str)]
+                    if errors:
+                        raise ValueError(f"CPU storage setup rejected: {errors}") from failure
+                    declarations = {record[:2] if record else None for record in packets}
+                    if len(declarations) != 1:
+                        raise ValueError("Storage partitions, hybrid groups or optimizer recipes disagree across ranks")
+                    if fingerprints is not None:
+                        for group in sliced.transfers[0].hybrid.replicas:
+                            if len({packets[r][2] for r in group.ranks}) != 1:
+                                raise ValueError(f"Sharded replicas disagree on initial values in {group.name!r}")
+                elif (cpu_setup or weight_partition == "sharded") and communicator is not None:
                     errors = communicator.groups.exchange_cpu_metadata(
                         None if failure is None else f"{type(failure).__name__}: {failure}")
                     if any(error is not None for error in errors):
@@ -431,21 +453,6 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         except Exception as error:
             failure = error
         finish_setup(failure, "setup")
-
-        if sharded and communicator is not None:
-            # All sharded stores join, even when one rank forgot the hybrid declaration.
-            try:
-                packet = (plan.signature, None if fingerprints is None else fingerprints[:2])
-                packets = communicator.groups.exchange_cpu_metadata((packet, fingerprints and fingerprints[2]))
-                if any(record != packet for record, _ in packets):
-                    raise ValueError("Sharded layouts, hybrid groups or optimizer recipes disagree across ranks")
-                if fingerprints is not None:
-                    for group in sliced.transfers[0].hybrid.replicas:
-                        if len({packets[r][1] for r in group.ranks}) != 1:
-                            raise ValueError(f"Sharded replicas disagree on initial values in {group.name!r}")
-            except BaseException:
-                store.close()
-                raise
 
         if optimizer_plan is not None and communicator is not None:
             signatures = communicator.groups.exchange_cpu_metadata(optimizer_plan.signature)

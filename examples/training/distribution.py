@@ -122,7 +122,7 @@ class CanonicalGradientBlock:
         return self.block.backward(record, grad_output, lease, Sink(), **kwargs)
 
 
-def _agree_optimizer_policy(model, config, parallel, rank, control_group):
+def _agree_optimizer_policy(model, config, parallel, rank, control_group, weight_partition, communication_temporary_bytes):
     """All participants decide on the same recipe before any rank drops parameters."""
     from .optimizer import model_optimizer_policy
 
@@ -142,14 +142,15 @@ def _agree_optimizer_policy(model, config, parallel, rank, control_group):
         if dist.get_rank(control_group) != rank:
             raise ValueError("Training rank does not match the optimizer control group")
         policy = model_optimizer_policy(model, config)
-        # Agree on ordered rules and future schedule values as well as the
-        # installed choices. Rank-local memory budgets do not affect this vote.
+        # Agree on the storage setup and certified communication capacity
+        # before even plain DP can enter different sets of collectives.
         fields = ("optimizer", "muon_unit", "optimizer_rules", "lr_groups",
                   "learning_rate", "lr_schedule", "min_lr", "warmup_steps", "decay_steps",
                   "optimizer_shard_size", "bucket_target_bytes", "optimizer_group_bytes",
                   "dtype", "offload", "block_offload", "residency", "gradient_reduction_device")
         settings = asdict(config)
-        digest = metadata_digest((asdict(parallel), {key: settings[key] for key in fields}, policy.to_dict()))
+        digest = metadata_digest((asdict(parallel), {key: settings[key] for key in fields}, policy.to_dict(),
+                                  weight_partition, communication_temporary_bytes))
         packet = digest, None
     except Exception as error:
         failure = error
@@ -164,7 +165,8 @@ def _agree_optimizer_policy(model, config, parallel, rank, control_group):
     return policy
 
 
-def build_local_model(model_config, config, parallel, rank, communicator, sequence_length, *, control_group=None):
+def build_local_model(model_config, config, parallel, rank, communicator, sequence_length, *, control_group=None,
+                      weight_partition="replicated", communication_temporary_bytes=None):
     """Initialize distributed components from the canonical seeded dense weights."""
     import torch
     from examples.model.nanogpt import build_model
@@ -186,7 +188,8 @@ def build_local_model(model_config, config, parallel, rank, communicator, sequen
 
     torch.manual_seed(config.seed)
     model = build_model(model_config, attention=config.attention)
-    optimizer_policy = _agree_optimizer_policy(model, config, parallel, rank, control_group)
+    optimizer_policy = _agree_optimizer_policy(model, config, parallel, rank, control_group,
+                                               weight_partition, communication_temporary_bytes)
     options = {}
 
     def local_group(kind):

@@ -315,6 +315,18 @@ For multiple hosts, run the launcher on every host with identical arguments and
 prepared data and a shared output/checkpoint directory. Single-host runs use
 `torchrun --standalone`.
 
+## Sharded training sessions
+
+The Python [session builder](session.py) accepts `weight_partition="sharded"`
+and a positive `communication_temporary_bytes` scratch budget. Set
+`offload=()` explicitly, use FP32 eager AdamW and register both shard
+collectives for every weight replica group. The [TP/SP test](../../tests/test_fsdp_model_parallel.py)
+shows a four-rank Gloo configuration. The example initializes from complete
+CPU inputs. For bounded initialization use the [owned store input](../../docs/training_sharding.md#single-stage-fsdp).
+The training CLI and its full-weight evaluation helper retain the replicated
+default. Use [live handoff](../../tierweave/orchestration/README.md) to
+publish sharded weights to a separate inference store.
+
 ## Evaluation and checkpoint resume
 
 `--eval-interval` controls no-grad train/validation estimates; zero disables them.
