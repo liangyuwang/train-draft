@@ -294,8 +294,8 @@ def run_decode_trace(
             "samples_seconds": samples}, outputs
 
 
-def _greedy_burst(serving, requests, clock=perf_counter):
-    """Time one burst at publication even if the consumer reads all results later."""
+def _greedy_burst(serving, requests, clock=None):
+    """Observe publications and optionally timestamp them on the producer."""
     class TimedQueue(Queue):
         def __init__(self, capacity):
             super().__init__(maxsize=capacity)
@@ -304,12 +304,12 @@ def _greedy_burst(serving, requests, clock=perf_counter):
         def _put(self, event):
             super()._put(event)
             if isinstance(event, TokenEvent):
-                self.published.append((clock(), event))
+                self.published.append((clock() if clock is not None else None, event))
 
     queues = [TimedQueue(params.max_new_tokens + 1) for _, params in requests]
     # Install the queues before the scheduler can publish the first token.
     with serving._condition:
-        started = clock()
+        started = clock() if clock is not None else None
         handles = []
         for index, (prompt, params) in enumerate(requests):
             handle = serving.submit(prompt, params, request_id=f"greedy-{index}")

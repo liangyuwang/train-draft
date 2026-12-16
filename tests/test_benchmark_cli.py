@@ -85,6 +85,18 @@ class BenchmarkCommandTests(unittest.TestCase):
                          [("independent", "unavailable"), ("fork", "not_run")])
         self.assertTrue(all(r["median_speedup"] is None for r in body["results"]))
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_performance_threshold_times_the_ordinary_baseline_without_numerical_checks(self):
+        for selected in ((), ("--implementation", "float32", "--implementation", "bfloat16")):
+            with self.assertWarnsRegex(RuntimeWarning, "BF16 gradient storage"):
+                status, body = self.invoke("gradient-accumulation", "--mode", "performance",
+                                           "--min-speedup", "0.000001", "--elements", "16", *selected)
+            self.assertEqual(status, 0)
+            self.assertEqual(body["performance_baseline"], "float32")
+            self.assertTrue(body["performance_passed"])
+            self.assertTrue(all(r["status"] == "measured" and not r["checks"] for r in body["results"]))
+            self.assertGreater(body["results"][-1]["median_speedup"], 0)
+
     def test_requested_speedup_requires_an_eligible_measured_candidate(self):
         reference = BenchmarkResult("rms_norm", "reference", (4, 5, 6))
         optional = BenchmarkResult("optional", "unavailable", reason="missing library")

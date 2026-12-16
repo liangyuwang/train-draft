@@ -294,6 +294,10 @@ numerical comparison uses a separate untimed observation. With
 to check every timed result against an untimed baseline observation.
 Use independent formulas when both implementations might share an error.
 
+Use `PreparedBenchmark.timing_context` to enable workload-specific clocks
+only for timed samples. The runner enters it after warmup and exits before
+untimed observations. Preflight measurements never supply missing samples.
+
 To supply an independent accuracy-only observation, set
 `BenchmarkCase.prepare_reference` and give `case.reference` a distinct name.
 The runner calls it once, validates its output and invokes
@@ -304,7 +308,8 @@ can also measure the implementation under `case.timed_reference`.
 A failed reference preflight blocks its candidates. Mismatches retain available
 timings and have no speedup. Numerical modes require at least one passing
 candidate and no mismatches. Pure performance requires at least one completed
-measurement and no validation failures. Optional exclusions retain their reasons. The median speedup is the
+measurement from the requested candidates and no validation failures.
+Optional exclusions retain their reasons. The median speedup is the
 selected performance baseline median divided by the candidate median.
 Both must be passing timings from the same case. A passing result establishes
 only the declared checks. See the [coverage inventory](../../docs/benchmarking.md).

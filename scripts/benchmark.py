@@ -180,10 +180,20 @@ def _interactive(args):
 
     def measure(case, candidates):
         case = replace(case, conditions={**case.conditions, **source_metadata(ROOT)})
+        ordinary = case.timed_reference or case.reference
         if args.implementation:
-            if not set(args.implementation).issubset((*candidates, case.timed_reference or case.reference)):
+            if not set(args.implementation).issubset((*candidates, ordinary)):
                 raise ValueError("Unknown timed implementation")
             candidates = args.implementation
+        if args.min_speedup is not None:
+            baseline = case.performance_baseline or ordinary
+            case = replace(case, performance_baseline=baseline)
+            if args.bench_mode == "performance" and not args.implementation and baseline not in candidates:
+                candidates = (baseline, *candidates)
+            if not any(name != baseline for name in candidates):
+                raise ValueError("--min-speedup requires at least one alternative to the speed baseline")
+        if args.implementation and case.performance_baseline and case.performance_baseline not in candidates:
+            raise ValueError(f"Include --implementation {case.performance_baseline} for the requested speed baseline")
         return run_benchmark(case, candidates, warmup=args.warmup, repeats=args.repeats,
                              mode=args.bench_mode, verify_timed=args.verify_timed, measurement=args.measurement)
 
@@ -220,7 +230,8 @@ def _interactive(args):
             except (BenchmarkNotApplicable, BenchmarkUnavailable) as error:
                 return BenchmarkReport.excluded(
                     error, case="inference.prefix_reuse", reference="independent", variable="prefix_strategy",
-                    candidates=("fork",), conditions={**options, "decode_steps": args.steps, **source_metadata(ROOT)},
+                    candidates=args.implementation or ("fork",), verify_timed=args.verify_timed,
+                    conditions={**options, "decode_steps": args.steps, **source_metadata(ROOT)},
                     warmup=args.warmup, repeats=args.repeats, mode=args.bench_mode, measurement=args.measurement,
                 )
             return measure(case, ("fork",))

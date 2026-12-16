@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from scripts.benchmark import main
 from tierweave.benchmarking import (
-    AccuracyCheck, BenchmarkCase, PreparedBenchmark, format_report, run_benchmark,
+    AccuracyCheck, BenchmarkCase, Metric, PreparedBenchmark, format_report, run_benchmark,
 )
 
 
@@ -57,6 +57,16 @@ class BenchmarkModes(unittest.TestCase):
         self.assertTrue(report.passed)
         self.assertEqual(self.calls[:3], [("check", "slow"), ("check", "fast"), ("time", "slow")])
         self.assertTrue(all(row.checks and len(row.seconds) == 1 for row in report.results))
+
+    def test_preflight_samples_cannot_fill_a_missing_timing_metric(self):
+        @contextmanager
+        def prepare(name):
+            yield PreparedBenchmark(lambda: 2, metadata={"wait": [99], "shape": [2]})
+
+        metric = Metric("wait_time", "s", "Queue wait", source="wait", direction="lower", kind="measured")
+        report = run_benchmark(replace(self.case, prepare=prepare, metrics=(metric,)), ["fast"], mode="both")
+        self.assertEqual([item["name"] for item in report.to_dict()["metric_rankings"]], ["latency"])
+        self.assertEqual(report.results[-1].metadata, {"shape": [2]})
 
     def test_validation_failure_never_becomes_a_pass(self):
         @contextmanager

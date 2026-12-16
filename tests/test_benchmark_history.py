@@ -92,6 +92,12 @@ class BenchmarkHistoryTests(unittest.TestCase):
         report["conditions"]["comparison"] = {"baseline": "full", "candidates": ["fast"]}
         report["results"] = report["results"][:1]
         self.assertEqual(compare_reports(report, report).rows[0]["status"], "measured")
+        selected = deepcopy(report)
+        selected["conditions"]["comparison"]["selected"] = ["full"]
+        self.assertTrue(compare_reports(report, selected).passed)
+        selected["conditions"]["comparison"]["selected"] = ["fast"]
+        with self.assertRaises(ValueError):
+            compare_reports(selected, selected)
         with self.assertRaises(ValueError):
             compare_reports(report, dict(report, mode="accuracy"))
         with self.assertRaises(ValueError):
@@ -167,6 +173,16 @@ class BenchmarkHistoryTests(unittest.TestCase):
         report["results"].pop(1)
         with self.assertRaisesRegex(ValueError, "No timed candidate"):
             compare_reports(report, report)
+
+    def test_common_fixed_work_must_match_even_when_conditions_are_identical(self):
+        baseline = _report()
+        actual = deepcopy(baseline)
+        metric = dict(name="throughput", unit="tokens/s", definition="tokens per step", amount=256)
+        actual["results"][1]["metrics"].append(metric)
+        self.assertTrue(compare_reports(baseline, actual).passed)
+        baseline["results"][1]["metrics"].append(dict(metric, amount=512))
+        with self.assertRaisesRegex(ValueError, "declared work"):
+            compare_reports(baseline, actual)
 
     def test_rejects_truncated_rounds_or_fixed_repeat_profiles(self):
         stable = dict(_report(), profile="stable", measurement={"rounds": 2, "min_seconds": 0})

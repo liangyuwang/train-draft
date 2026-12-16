@@ -215,6 +215,18 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         self.assertTrue(all(r["median_speedup"] is None for r in report["results"]))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_unavailable_performance_candidate_cannot_be_hidden_by_a_reference(self):
+        for baseline in ("liger_rms_norm", "rms_norm"):
+            override = {"parameters": {"performance_baseline": baseline}, "candidates": ["liger_rms_norm"]}
+            body = json.loads(self.invoke("run", "--builtin", "--name", "rms_norm_training",
+                                          "--mode", "performance", "--override", json.dumps(override),
+                                          "--warmup", "0", "--repeats", "1", expected=1))
+            results = body["reports"][0]["results"]
+            self.assertFalse(body["passed"])
+            self.assertEqual({r["candidate"] for r in results}, {baseline, "liger_rms_norm"})
+            self.assertEqual(results[-1]["status"], "not_applicable")
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_real_cpu_sweep_runs_both_gpt_prefetch_depths_against_one(self):
         body = json.loads(self.invoke("run", str(ROOT / DEFAULTS), "--name", "weight_prefetch",
                                       "--device", "cpu", "--warmup", "0", "--repeats", "1"))

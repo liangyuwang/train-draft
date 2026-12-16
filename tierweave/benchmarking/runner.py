@@ -107,6 +107,8 @@ class PreparedBenchmark:
     copy only the logical observables to the host.
     An optional measure_peak_bytes performs an independent memory observation
     and returns named byte counts with their measurement scopes as keys.
+    timing_context enables owner telemetry around the timed sample loop.
+    Its setup and teardown stay outside the clock.
     """
 
     run: Callable[[], Any]
@@ -118,6 +120,7 @@ class PreparedBenchmark:
     validate_sample: Callable[[Any], None] | None = None
     metrics: tuple[Metric, ...] = ()
     resource_bytes: Callable[[], Mapping[str, Mapping[str, int]]] | None = None
+    timing_context: Callable[[], ContextManager] = nullcontext
 
 
 _Compare = Callable[[Any, Any], Sequence[AccuracyCheck]]
@@ -212,9 +215,12 @@ class BenchmarkReport:
 
     @property
     def passed(self):
-        requested = self.conditions.get("comparison", {}).get("candidates")
+        comparison = self.conditions.get("comparison", {})
+        requested = comparison.get("candidates")
         if self.mode == "performance":
-            return (any(r.status == "measured" for r in self.results)
+            requested = comparison.get("selected", requested)
+            return (any(r.status == "measured" and (requested is None or r.candidate in requested)
+                        for r in self.results)
                     and all(r.status in ("measured", "not_applicable", "unavailable") for r in self.results))
         return (bool(self.results) and self.results[0].status == "reference"
                 and any(r.status == "passed" and (requested is None or r.candidate in requested)
@@ -431,7 +437,12 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
                     if phase == "both":
                         reference = prepared.snapshot(_untimed(prepared))
                     compare = case.compare_reference
-            seconds, cuda_seconds, checks, reason = _sample(prepared, repeats, reference, compare, measurement, case)
+            samples = None
+            with prepared.timing_context():
+                samples = _sample(prepared, repeats, reference, compare, measurement, case)
+            if samples is None:
+                raise RuntimeError("Timing context suppressed a sample error")
+            seconds, cuda_seconds, checks, reason = samples
             if phase == "both" and not verify_timed:
                 # Preserve separate numerical observations in the default mode.
                 observation = prepared.snapshot(_untimed(prepared))
@@ -497,8 +508,17 @@ def _combine(accuracy, measured):
     if measured.status != "measured" and accuracy.status != "mismatch":
         return replace(measured, checks=measured.checks or accuracy.checks)
     reason = "\n".join(filter(None, (accuracy.reason, measured.reason))) or None
+    # An owner can supply metric samples during validation. Only observations
+    # from the timing pass count, even when that pass omits a metric entirely.
+    sources = {metric.source for metric in measured.metrics}
+    evidence = {key: value for key, value in accuracy.metadata.items() if key not in sources}
+    metadata = {**evidence, **measured.metadata}
+    if accuracy.status == "mismatch" and "checked_rank" in evidence:
+        metadata["checked_rank"] = evidence["checked_rank"]
+        metadata["failed_ranks"] = sorted(set(evidence.get("failed_ranks", ()))
+                                          | set(measured.metadata.get("failed_ranks", ())))
     return replace(measured, status=accuracy.status, checks=accuracy.checks, reason=reason,
-                   metadata={**accuracy.metadata, **measured.metadata})
+                   metadata=metadata)
 
 
 def _append_round(previous, current):

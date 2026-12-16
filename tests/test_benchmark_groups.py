@@ -72,6 +72,26 @@ def _worker(rank, rendezvous):
         test.assertEqual(other.checks[0].name, "output")
         test.assertEqual(report.conditions["ranks"], [0, 1])
 
+        # Unverified timed samples carry no numerical evidence of their own.
+        unchecked = run_benchmark(case, ["bad", "other"], warmup=0, repeats=1, mode="both")
+        _, bad, other = unchecked.results
+        test.assertEqual(bad.status, "mismatch")
+        test.assertEqual(bad.metadata["failed_ranks"], [1])
+        test.assertEqual(other.metadata["checked_rank"], 1)
+        test.assertEqual(other.checks[0].name, "output")
+
+        # Rank 1 fails preflight, then rank 0 produces an invalid timed sample.
+        def fail_on_timing(name, *args):
+            trial = prepare(name, *args)
+            if name == "bad" and rank == 0 and "bad" in started:
+                trial.observe = lambda _: {"output": torch.tensor([float("nan")])}
+            return trial
+
+        started.clear()
+        mixed = run_benchmark(_case(fail_on_timing), ["bad"], warmup=0, repeats=1, mode="both")
+        test.assertEqual(mixed.results[-1].metadata["failed_ranks"], [0, 1])
+        test.assertEqual(mixed.results[-1].metadata["checked_rank"], 1)
+
         from tierweave.benchmarking import Measurement
 
         # Every rank must take the same number of warmups and timed samples

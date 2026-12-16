@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from functools import partial
 from dataclasses import asdict, replace
+from functools import partial
+from time import perf_counter
 
-from tierweave.core.comparison import Metric
-from ._metrics import gpt_metrics
 from tierweave.benchmarking import (
-    AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
+    AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, Metric, PreparedBenchmark, compare_tensors,
 )
 from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
 from tierweave.inference import (
@@ -16,6 +15,7 @@ from tierweave.inference import (
 )
 from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
 
+from ._metrics import gpt_metrics
 from .inference import _greedy_burst, _inference_bytes, compare_greedy_sequences
 from .inference_stages import _positive
 
@@ -174,13 +174,23 @@ def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, dev
                     tokens = torch.cat((tokens, eager(tokens)[:, -1].argmax(-1, keepdim=True)), dim=1)
                 expected.append(tuple(tokens[0, length:].tolist()))
             metadata.update(admission_limit=limit, requests=len(requests),
-                            generated_tokens=sum(params.max_new_tokens for _, params in requests),
-                            ttft_seconds=[], inter_token_seconds=[], tokens_per_second=[])
+                            generated_tokens=sum(params.max_new_tokens for _, params in requests))
+            clock = None
+
+            @contextmanager
+            def timing():
+                nonlocal clock
+                metadata.update(ttft_seconds=[], inter_token_seconds=[], tokens_per_second=[])
+                clock = perf_counter
+                try:
+                    yield
+                finally:
+                    clock = None
 
             def run():
                 with InferenceServing(engine, max_pending=len(requests), max_batch_size=limit,
                                       prefill_chunk_size=chunk_size, token_budget=engine.max_batch_tokens) as serving:
-                    return _greedy_burst(serving, requests)
+                    return _greedy_burst(serving, requests, clock)
 
             def validate(sample):
                 started, results, queues = sample
@@ -200,9 +210,12 @@ def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, dev
                                 or event.token_id != result.token_ids[offset]):
                             raise ValueError("Token publication differs from the returned sequence")
                         times.append(time)
-                    ttft.append(times[0] - started)
-                    inter_token.extend(b - a for a, b in zip(times, times[1:]))
-                    last = max(last, times[-1])
+                    if started is not None:
+                        ttft.append(times[0] - started)
+                        inter_token.extend(b - a for a, b in zip(times, times[1:]))
+                        last = max(last, times[-1])
+                if started is None:
+                    return
                 if last <= started or min(ttft) < 0 or any(interval < 0 for interval in inter_token):
                     raise ValueError("Invalid publication times")
                 metadata["ttft_seconds"].extend(ttft)
@@ -213,7 +226,7 @@ def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, dev
                 return [result.token_ids for result in sample[1]], expected
 
             yield PreparedBenchmark(run=run, snapshot=snapshot, validate_sample=validate, metadata=metadata,
-                                    resource_bytes=lambda: _inference_bytes(engine))
+                                    timing_context=timing, resource_bytes=lambda: _inference_bytes(engine))
 
     metrics = (
         Metric("ttft", "s", "Burst submission to each request's first token publication",

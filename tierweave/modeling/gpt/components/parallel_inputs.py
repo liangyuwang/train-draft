@@ -345,14 +345,16 @@ def parallel_inputs(*, logical, resources, batch_size, sequence_length, hidden_s
                 raise ValueError(f"Expected component outputs and gradients in {dtype}")
             return results
 
-        details = setup["describe_operands"](hidden, weights) if "describe_operands" in setup else {}
         if name == "functional":
             trial = _functional_trial(torch, forward, partition, hidden, weights, gradient, target, group, observe)
         else:
             trial = _native_trial(torch, logical, setup, name, mode, dtype, target, group, resources or {}, partition,
                                   layout, sequence_parallel, cp_comm_type, replicated, routing, hidden, weights,
                                   gradient, observe)
-        return replace(trial, metadata=ChainMap(trial.metadata, details)) if details else trial
+        if isinstance(trial, str) or "describe_operands" not in setup:
+            return trial
+        details = setup["describe_operands"](hidden, weights)
+        return replace(trial, metadata=ChainMap(trial.metadata, details))
 
     loose = dtype in ("bfloat16", "float16")
     scope = "completed parallel component forward including communication"

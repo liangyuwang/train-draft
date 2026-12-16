@@ -34,7 +34,10 @@ Performance skips the numerical oracle and reports `measured` with
 only. Repeat `--implementation` for any subset of a named experiment, including
 its ordinary reference implementation. With no selection, named comparisons
 measure the declared candidates and any requested speed baseline. Sweeps
-measure both configurations. Failed checks disqualify timings from ranking.
+measure both configurations. An automatically added speed baseline alone
+cannot satisfy a request if all candidates are excluded. For interactive commands combining
+`--implementation` with `--min-speedup`, include the speed baseline and
+at least one alternative. Failed checks disqualify timings from ranking.
 
 ## Timing profiles
 
@@ -112,6 +115,8 @@ differ. A report without explicit mode or profile uses the original `both`
 and `quick` defaults. Missing timing evidence, different eligibility, duplicate
 points and failed checks prevent comparison. An untimed reference or an
 implementation excluded on both sides appears in the exclusion list.
+When both reports declare a fixed amount of work under the same metric
+name, unit and definition, the amounts must match.
 
 For each row, change is `100 × (current median − previous median) / previous median`.
 Medians come from completed raw wall times. Positive values indicate a slowdown.

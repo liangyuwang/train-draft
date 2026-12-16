@@ -50,6 +50,13 @@ def _worker(rank, rendezvous):
         checks = compare("ffn.moe.parallel.gelu", "replicated_expert_parallel", replicated=True,
                          mode="decode", batch_size=1, sequence_length=1)
         test.assertEqual(checks, {"output"})
+        moe = get_benchmark(gpt, "ffn.moe.parallel.gelu")
+        report = run_benchmark(moe.case(), moe.candidates, warmup=0, repeats=1, mode="both")
+        results = {row.candidate: row for row in report.results}
+        test.assertTrue(report.passed)
+        test.assertEqual(results["replicated_expert_parallel"].status, "not_applicable")
+        test.assertIn("logical_expert_load", results["expert_parallel"].metadata)
+
         item = get_benchmark(gpt, "attention.parallel")
         resources = axes if rank else {}
         case = item.case(layout="tp_cp", tp_size=2, resources=resources)

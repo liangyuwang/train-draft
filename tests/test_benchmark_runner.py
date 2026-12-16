@@ -22,6 +22,17 @@ def workload(prepare, compare=exact):
 
 
 class BenchmarkRunnerTests(unittest.TestCase):
+    def test_suppressed_timing_error_cannot_trigger_an_extra_call(self):
+        run = Mock(side_effect=RuntimeError("incomplete"))
+
+        @contextmanager
+        def prepare(name):
+            yield PreparedBenchmark(run, timing_context=lambda: suppress(RuntimeError))
+
+        with self.assertRaisesRegex(RuntimeError, "suppressed a sample"):
+            run_benchmark(workload(prepare), ["other"], warmup=0, repeats=1)
+        run.assert_called_once()
+
     def test_untimed_reference_checked_once_and_timed_implementations_share_a_baseline(self):
         for verify in (False, True):
             calls = []

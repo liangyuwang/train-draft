@@ -350,10 +350,12 @@ def local_module_case(
                 for field, valid in zip(expected_shapes, finite):
                     if not valid:
                         raise ValueError(f"{field} contains nonfinite values")
+                # Performance and resource passes validate results without taking a CPU snapshot.
+                if "output" not in metadata["tensor_bytes"]:
+                    metadata["tensor_bytes"].update({key: value.nbytes
+                                                     for key, value in zip(expected_shapes, values, strict=True)})
 
             def snapshot(values):
-                metadata["tensor_bytes"].update({key: value.nbytes
-                                                 for key, value in zip(expected_shapes, values, strict=True)})
                 return tuple(value.detach().to("cpu", copy=True) for value in values)
 
             sync = (lambda: torch.cuda.synchronize(target)) if device_type == "cuda" else (lambda: None)

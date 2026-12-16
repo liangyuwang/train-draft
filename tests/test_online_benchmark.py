@@ -70,13 +70,23 @@ class OnlineBenchmarkTests(unittest.TestCase):
         self.assertEqual(candidate.status, "mismatch")
         self.assertEqual({c.name for c in candidate.checks if not c.passed}, {"token_ids", "eager.token_ids"})
 
+    def test_accuracy_validates_publications_without_reading_the_clock(self):
+        case = online.serving_case(batch_size=2, prompt_length=4, steps=2, page_size=2, chunk_size=2)
+        with patch.object(online, "perf_counter", side_effect=AssertionError):
+            report = run_benchmark(case, ["batched"], mode="accuracy")
+        self.assertTrue(report.passed)
+        for row in report.results:
+            self.assertTrue(row.checks)
+            self.assertNotIn("ttft_seconds", row.metadata)
+            self.assertNotIn("tokens_per_second", row.metadata)
+
     def test_mixed_burst_is_repeatable_and_reports_only_measured_publications(self):
         burst = online._greedy_burst
         requests = []
 
-        def record(serving, rows):
+        def record(serving, rows, clock):
             requests.append(rows)
-            return burst(serving, rows)
+            return burst(serving, rows, clock)
 
         with patch.object(online, "_greedy_burst", record):
             suite = run_manifest(MANIFEST, registry=_registry(), name="serving_mixed",
@@ -99,8 +109,8 @@ class OnlineBenchmarkTests(unittest.TestCase):
         burst = online._greedy_burst
         case = online.serving_case(batch_size=2, prompt_length=4, steps=2, page_size=2, chunk_size=2)
 
-        def corrupt(serving, rows):
-            started, results, queues = burst(serving, rows)
+        def corrupt(serving, rows, clock):
+            started, results, queues = burst(serving, rows, clock)
             if serving.max_batch_size > 1:
                 if stream:
                     queues[0].published.clear()

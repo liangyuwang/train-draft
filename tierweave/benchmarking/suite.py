@@ -72,31 +72,30 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
         if not isinstance(case, BenchmarkCase):
             raise TypeError(f"Factory for {spec.workload!r} must provide a BenchmarkCase")
         if spec.variable is None:
-            baseline = case.reference
+            baseline = case.timed_reference or case.reference
             candidates = spec.candidates
-            if case.prepare_reference is not None and case.timed_reference is not None:
-                baseline = case.timed_reference
-                # The numerical reference has its own precision-qualified label.
-                # Its ordinary implementation remains eligible at the measured dtype.
+            if mode != "performance" and case.prepare_reference is not None and case.timed_reference is not None:
+                # Also check the ordinary implementation at the measured dtype.
                 candidates = (baseline, *candidates)
             if spec.baseline != baseline:
                 raise ValueError(f"{spec.name} requires baseline {baseline!r}")
         else:
+            baseline = case.reference
             if case.variable == case.reference:
                 raise ValueError("Sweep reference and candidate must have distinct names")
             candidates = (case.variable,)
         if mode == "performance":
             # Do not add a reference implementation unless it was selected
             # explicitly or the experiment requests a relative speed.
-            eligible = (baseline, *spec.candidates) if spec.variable is None else (case.reference, case.variable)
             if implementations is not None:
-                if not set(implementations).issubset(eligible):
+                if not set(implementations).issubset((baseline, *candidates)):
                     raise ValueError("Select only implementations in this experiment")
+                if "performance_baseline" in spec.parameters and case.performance_baseline not in implementations:
+                    raise ValueError("Select the requested performance_baseline among the implementations")
+                comparison["selected"] = list(implementations)
                 candidates = implementations
-            elif spec.variable is None and case.performance_baseline is None:
-                candidates = spec.candidates
-            else:
-                candidates = eligible
+            elif spec.variable is not None or case.performance_baseline == baseline:
+                candidates = (baseline, *candidates)
         conditions = {"device": device, **case.conditions, **declared}
         if case.participants is not None:
             # Detect unequal schedules even when one is a prefix of the other.

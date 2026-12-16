@@ -118,6 +118,12 @@ class ResourceOwnerTests(unittest.TestCase):
 
         case = get_benchmark(gpt, "norm.rms").case(shape=(2, 3, 16), dtype="float32")
         self.assertEqual(self.measure(case, "rms_norm")["observed"]["tensor.parameters"], 16 * 4)
+        for mode in ("performance", "both"):
+            report = run_benchmark(case, ["torch_rms_norm"], warmup=0, repeats=1,
+                                   mode=mode, measurement=Measurement(resources=True))
+            sizes = report.results[-1].resources["observed"]
+            self.assertEqual(sizes["tensor.output"], 2 * 3 * 16 * 4)
+            self.assertEqual(sizes["tensor.input_gradient"], sizes["tensor.output"])
         case = get_benchmark(gpt, "attention.causal.inference").case(
             batch_size=2, hidden_size=16, num_heads=2, mode="decode", cache=True, sequence_length=1,
             history_length=4, page_size=3, resources=prepare_attention_cache)

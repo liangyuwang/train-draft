@@ -151,6 +151,32 @@ def _check_samples(result, report, samples):
     return warning
 
 
+@dataclass(frozen=True)
+class _Timing:
+    status: str
+    environment: dict
+    work: dict
+    seconds: Decimal | None = None
+    samples: int = 0
+    warmup_warning: bool = False
+
+
+def _fixed_work(result):
+    """Read declared work per completed call, ignoring cached rates and percentiles."""
+    metrics = result.get("metrics", [])
+    if type(metrics) is not list or any(type(item) is not dict for item in metrics):
+        raise ValueError("Expected a list of benchmark metrics")
+    work = {}
+    for item in metrics:
+        if "amount" in item:
+            key = (_name(item, "name"), _name(item, "unit"), _name(item, "definition"))
+            amount = _number(item["amount"], "declared work")
+            if amount <= 0 or key in work:
+                raise ValueError("Expected positive, distinct work declarations")
+            work[key] = amount
+    return work
+
+
 def _measurement(result, report, mode, conditions):
     status = result.get("status")
     samples, checks, metadata = (result.get(field) for field in ("seconds", "checks", "metadata"))
@@ -159,7 +185,7 @@ def _measurement(result, report, mode, conditions):
     if any(type(c) is not dict or c.get("passed") is not True for c in checks) or metadata.get("failed_ranks"):
         raise ValueError("Cannot compare results with failed checks or ranks")
     if status in _EXCLUDED and not samples:
-        return status, {}, None, 0, False
+        return _Timing(status, {}, {})
     reference = result["candidate"] == report["reference"]
     expected = "measured" if mode == "performance" else "reference" if reference else "passed"
     if status != expected or result.get("reason") is not None:
@@ -167,12 +193,12 @@ def _measurement(result, report, mode, conditions):
     if mode == "both" and not checks and (not reference or not samples or conditions.get("verify_timed")):
         raise ValueError(f"Missing numerical checks for {result['candidate']!r}")
     if status == "reference" and not samples:
-        return status, {}, None, 0, False
+        return _Timing(status, {}, {})
     values = [_number(value, "timing sample") for value in samples]
     warning = _check_samples(result, report, samples)
     if min(values) <= 0:
         raise ValueError("Timings must be positive")
-    return status, _environment(metadata, conditions), median(values), len(values), warning
+    return _Timing(status, _environment(metadata, conditions), _fixed_work(result), median(values), len(values), warning)
 
 
 def _candidates(report, key, mode, conditions):
@@ -185,7 +211,7 @@ def _candidates(report, key, mode, conditions):
         if candidate in candidates:
             raise ValueError(f"Duplicate candidate {candidate!r} for {key!r}")
         candidates[candidate] = _measurement(result, report, mode, conditions)
-    if mode == "both" and (reference not in candidates or candidates[reference][0] != "reference"):
+    if mode == "both" and (reference not in candidates or candidates[reference].status != "reference"):
         raise ValueError(f"Missing numerical reference for {key!r}")
     baseline = report.get("performance_baseline")
     if baseline is not None and (type(baseline) is not str or baseline not in candidates):
@@ -195,10 +221,18 @@ def _candidates(report, key, mode, conditions):
         raise ValueError("Invalid comparison declaration")
     # A performance run may explicitly select just one implementation,
     # even the named baseline. The manifest still lists all candidates.
-    requested = list(candidates) if mode == "performance" else comparison.get("candidates", list(candidates))
+    requested = comparison.get("candidates", list(candidates))
+    if mode == "performance":
+        if "selected" in comparison:
+            requested = comparison["selected"]
+        elif type(requested) is list and any(name not in candidates for name in requested if type(name) is str):
+            # Older reports only record a subset selection in the result names.
+            requested = list(candidates)
     if type(requested) is not list or any(type(name) is not str or name not in candidates for name in requested):
         raise ValueError(f"Missing requested candidates for {key!r}")
-    if not any(candidates[name][0] in ("passed", "measured") for name in requested):
+    if "selected" in comparison and (len(requested) != len(candidates) or set(requested) != candidates.keys()):
+        raise ValueError(f"Selection does not match measured implementations for {key!r}")
+    if not any(candidates[name].status in ("passed", "measured") for name in requested):
         raise ValueError(f"No timed candidate for {key!r}")
     return candidates
 
@@ -259,7 +293,12 @@ def _index(source):
                         timing_scope=_name(report, "timing_scope"), warmup=report["warmup"], repeats=report["repeats"],
                         performance_baseline=report.get("performance_baseline"), measurement=measurement)
         settings = {k: v for k, v in conditions.items() if k not in ("revision", "dirty")}
-        index[key] = protocol, settings, _candidates(report, key, mode, conditions)
+        candidates = _candidates(report, key, mode, conditions)
+        # The validated selection is already part of the candidate identities.
+        # Older reports did not repeat the names in the comparison declaration.
+        if mode == "performance" and "comparison" in settings:
+            settings["comparison"] = {k: v for k, v in settings["comparison"].items() if k != "selected"}
+        index[key] = protocol, settings, candidates
     return index
 
 
@@ -292,22 +331,27 @@ def compare_reports(baseline, current, *, max_regression_percent=None) -> Histor
         _match(settings, other_settings, key, "conditions")
         if candidates.keys() != others.keys():
             raise ValueError(f"Unmatched candidates for {key!r}")
-        for name, (status, env, old, old_count, old_warning) in candidates.items():
-            other_status, other_env, new, new_count, new_warning = others[name]
-            if status != other_status or (old is None) != (new is None):
+        for name, previous in candidates.items():
+            latest = others[name]
+            old, new = previous.seconds, latest.seconds
+            status = previous.status
+            if status != latest.status or (old is None) != (new is None):
                 raise ValueError(f"Incompatible timing eligibility for {(*key, name)!r}")
             row = dict(workload=key[0], label=key[1], seed=key[2], candidate=name,
                        mode=protocol["mode"], profile=protocol["profile"])
             if old is None:
                 excluded.append(dict(row, excluded="untimed_reference" if status == "reference" else status))
                 continue
-            _match(env, other_env, (*key, name), "environment")
+            _match(previous.environment, latest.environment, (*key, name), "environment")
+            for metric in previous.work.keys() & latest.work.keys():
+                if previous.work[metric] != latest.work[metric]:
+                    raise ValueError(f"Incompatible declared work for {metric[0]!r} in {(*key, name)!r}")
             change = (new - old) * 100 / old
             if not math.isfinite(float(change)):
                 raise ValueError("Timing ratio is outside the supported range")
-            rows.append(dict(row, status=status, baseline_samples=old_count, current_samples=new_count,
+            rows.append(dict(row, status=status, baseline_samples=previous.samples, current_samples=latest.samples,
                              baseline_median_seconds=float(old), current_median_seconds=float(new),
-                             warmup_warning=old_warning or new_warning,
+                             warmup_warning=previous.warmup_warning or latest.warmup_warning,
                              change_percent=float(change), passed=limit is None or change <= limit))
     return HistoryComparison(tuple(rows), tuple(excluded), max_regression_percent)
 
