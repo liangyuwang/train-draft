@@ -134,6 +134,7 @@ class TrainingConfigurationTests(unittest.TestCase):
             self.assertEqual(catalog.get(name).status, "unsupported")
         for name in ("training.residency", "training.pipeline", "training.optimizer_offload",
                      "training.bucket_layout", "training.optimizer_policy", "training.whole_owner_transfer",
+                     "training.sliced_transfer",
                      "inspection.training_fields", "communication.shard_collectives",
                      "training.activation_policy", "parallel.tp", "parallel.cp", "parallel.sp",
                      "modeling.functional_blocks", "inspection.training_plan", "planning.placement"):

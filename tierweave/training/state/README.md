@@ -7,6 +7,7 @@ This package owns training state over the runtime weight store. Start with
 | --- | --- |
 | [ownership.py](ownership.py) | Parameter identities, replica groups and optimizer subgroup owners |
 | [layout.py](layout.py) | Buckets, optimizer copies, persistent regions and CPU routes |
+| [sliced.py](sliced.py) | Valid key intervals and persistent optimizer fields for [sliced AdamW](../../../docs/training_sharding.md#sliced-adamw) |
 | [field_coordinates.py](field_coordinates.py) | Convert flat intervals to logical rectangles, invert them and validate coverage |
 | [buffers.py](buffers.py) | Pure staging-slot sizing shared by execution and previews |
 | [records.py](records.py) | Parameter specifications/entries and transfer/update records |

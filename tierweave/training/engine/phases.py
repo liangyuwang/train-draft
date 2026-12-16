@@ -70,7 +70,8 @@ class _PhaseOperations:
         if signatures is None:
             signatures = self._storage_admission = StorageSignatures(
                 self.store.entries, self.buckets, self.store.rank, compiled_optimizer=compiled,
-                certify_settings=self._whole_owner_group is not None)
+                certify_settings=(self._whole_owner_group is not None
+                                  or getattr(self.store, "sliced_plan", None) is not None))
         return signatures.read(self.store.entries, optimizer_plan=getattr(self, "optimizer_plan", None),
                                compiled_optimizer=compiled)
 
@@ -92,7 +93,7 @@ class _PhaseOperations:
                 getattr(self.communicator, "selection_signature", ()),
                 self._mesh, getattr(groups, "rank", None), self._whole_owner_group,
                 id(self.store), id(self.communicator), id(self.executor),
-                getattr(self.store, "layout_plan", None),
+                getattr(self.store, "layout_plan", None), getattr(self.store, "sliced_plan", None),
                 getattr(self, "optimizer_plan", None), getattr(self.store, "optimizer_plan", None),
                 getattr(self.store, "parameter_layouts", ()),
                 getattr(getattr(self.store, "weights", None), "parameter_layouts", ()))
@@ -223,6 +224,7 @@ class _PhaseOperations:
             installed_work=(self._prepared_buffer_plan().optimizer_work if phase != "default" else None),
             retained_keys=self.retained_keys, grad_transfer_window=selected.config.grad_transfer_window,
             optimizer_group_bytes=getattr(self.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
+            sliced_plan=getattr(self.store, "sliced_plan", None),
             parameter_layouts=getattr(self.store, "parameter_layouts", ()),
             **buffer_plan_metadata(self.store.entries, self.optimizer_plan,
                                    compiled_optimizer=getattr(self.store, "_optimizer_compile_options", None) is not None),

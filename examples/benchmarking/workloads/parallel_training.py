@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import asdict, replace
+from math import prod
 import random
 
 from examples.model.nanogpt import NanoGPTConfig, build_model
@@ -19,7 +20,7 @@ from examples.training.config import TrainConfig
 from examples.training.distribution import sequence_partition, training_topology
 from examples.training.session import causal_loss_sum, make_session, optimizer_configs
 from ._metrics import gpt_metrics
-from tierweave.benchmarking import compare_tensors
+from tierweave.benchmarking import AccuracyCheck, compare_tensors
 from tierweave.benchmarking.groups import group_case
 from tierweave.benchmarking.backends.torch import validate_device
 from tierweave.core.comparison import Trial
@@ -41,7 +42,12 @@ def _compare(expected, actual):
     for key, atol in _ATOL.items():
         value = expected[key]
         if "weight_indices" in actual and key != "loss":
-            indices = actual["weight_indices" if key == "weight" else "owner_indices"]
+            indices = actual[f"{key}_indices"]
+            expected_count = actual["coverage"][0 if key == "weight" else 1].item()
+            if indices.numel() != expected_count or indices.unique().numel() != expected_count:
+                yield AccuracyCheck(key, False, "complete, unique field coordinates",
+                                    {"expected": expected_count, "actual": indices.numel()})
+                continue
             value = value.index_select(0, indices)
         yield compare_tensors(key, value, actual[key], rtol=_RTOL, atol=atol)
 
@@ -128,6 +134,39 @@ def _dense_trial(torch, target, model_config, config, steps, *, independent=Fals
     return Trial(lambda: advance(1), reset=reset, observe=observe, resource_bytes=resource_bytes)
 
 
+def _owner_intervals(store, shards, offsets, rank):
+    """Derive expected coverage independently of the tensors being observed."""
+    plan = store.layout_plan
+    groups = {g.name: g.ranks for g in plan.groups}
+    local = [p for p in plan.placements if rank in groups[p.group]]
+    if set(store.entries) != {p.key for p in local} or store.entries.keys() != shards.keys():
+        raise ValueError("Incomplete local parameter coverage")
+    sliced = store.sliced_plan
+    if sliced is None:
+        return {p.key: (0, prod(p.shape)) for p in local if p.owner_for(rank) == rank}
+
+    # Each sliced rank sees the complete model. Recompute its wire interval
+    # from the base bucket order, including the case of an empty last rank.
+    ranks = groups[sliced.group]
+    total = sum(stop - start for start, stop in offsets.values())
+    if (set(offsets) != {shard.key for shard in shards.values()} or ranks != sliced.ranks
+            or sum(prod(p.shape) for p in local) != total):
+        raise ValueError("Incomplete sliced model coverage")
+    width = (total + len(ranks) - 1) // len(ranks)
+    left = ranks.index(rank) * width
+    expected, cursor = [], 0
+    for bucket in plan.buckets:
+        for region in bucket.regions:
+            start, stop = max(left, cursor), min(left + width, cursor + region.numel)
+            if start < stop:
+                expected.append((region.key, start - cursor, stop - cursor, start - left))
+            cursor += region.numel
+    observed = [(part.key, part.start, part.stop, part.offset) for part in sliced.slices(rank)]
+    if observed != expected or sliced.width != width:
+        raise ValueError("Incorrect optimizer slice coverage")
+    return {key: (start, stop) for key, start, stop, _ in expected}
+
+
 def _published(torch, session, offsets, target, rank, result):
     loss, version = result
     store = session.store
@@ -135,8 +174,9 @@ def _published(torch, session, offsets, target, rank, result):
         raise ValueError("Expected one prime and one measured update")
     store.weights.require_drained()
     store.weights.require_version(version)
-    fields = {name: [] for name in ("weight", "master", "first_moment", "second_moment",
-                                    "weight_indices", "owner_indices")}
+    intervals = _owner_intervals(store, session.parameter_shards, offsets, rank)
+    fields = {name: [] for name in _ATOL if name != "loss"}
+    coordinates = {name: [] for name in fields}
     with store.weights.export_weights(store.entries, version) as published:
         for key, entry in store.entries.items():
             region = session.parameter_shards[key]
@@ -146,24 +186,29 @@ def _published(torch, session, offsets, target, rank, result):
                 indices = torch.cat([indices.narrow(region.axis, a, b - a) for a, b in region.ranges], dim=region.axis)
             if published[key].shape != indices.shape:
                 raise ValueError(f"Incorrect publication shape for {key}")
-            fields["weight_indices"].append(indices)
+            coordinates["weight"].append(indices)
             fields["weight"].append(published[key])
-            owner = entry.spec.owner_rank == rank
-            if owner != (entry.master is not None):
+            owner = key in intervals
+            states = {"first_moment", "second_moment"} if owner else set()
+            if owner != (entry.master is not None) or entry.optimizer_state.keys() != states:
                 raise ValueError(f"Incorrect AdamW ownership for {key}")
             if owner:
                 if entry.optimizer_step != version or entry.master_version != version:
                     raise ValueError(f"Incomplete optimizer update for {key}")
-                fields["owner_indices"].append(indices)
+                if store.sliced_plan is not None:
+                    start, stop = intervals[key]
+                    indices = indices.flatten()[start:stop]
                 for name in ("master", "first_moment", "second_moment"):
                     value = entry.master if name == "master" else entry.optimizer_state[name]
                     if value.shape != indices.shape or value.dtype != torch.float32:
                         raise ValueError(f"Incorrect {name} shape or dtype for {key}")
                     fields[name].append(value)
+                    coordinates[name].append(indices)
         values = {key: _flat(torch, tensors, target) for key, tensors in fields.items()}
-    if not fields["owner_indices"]:
-        values["owner_indices"] = values["owner_indices"].long()
-    return {"loss": loss, **values}
+    coverage = (sum(prod(shard.local_shape) for shard in session.parameter_shards.values()),
+                sum(stop - start for start, stop in intervals.values()))
+    return {"loss": loss, **values, "coverage": torch.tensor(coverage, device=target),
+            **{f"{name}_indices": _flat(torch, parts, target).long() for name, parts in coordinates.items()}}
 
 
 def _parallel_trial(torch, target, model_config, config, steps, group, rank, size):

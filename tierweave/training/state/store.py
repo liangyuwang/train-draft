@@ -46,6 +46,7 @@ from .optimizer_updates import _OptimizerUpdates
 from .optimizer_compilation import _OptimizerCompilation
 from .optimizer_tasks import _OptimizerTasks
 from .publication import _PublicationLifecycle
+from .sliced import SlicedPlan, plan_sliced
 from .snapshots import _StateSnapshots, _tensor_fingerprint
 
 
@@ -88,6 +89,10 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         self.entries: VersionedDict[str, ParameterEntry] = VersionedDict()
         self.layout_plan: BucketLayoutPlan | None = None
+        self._sliced_plan: SlicedPlan | None = None
+        self._sliced_master = None
+        self._sliced_version = 0
+        self._sliced_storage: dict[str, tuple[Any, ...]] = {}
         self.buckets: dict[str, BucketLayout] = {}
         self.bucket_order: tuple[str, ...] = ()
         self.arenas: dict[str, Any] = {}
@@ -202,6 +207,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         shared_memory_backends: Mapping[str, SharedMemoryBackend] | None = None,
         optimizer_compile_options: Mapping[str, Any] | None = None,
         optimizer_matrix_batch_bytes: int = 0,
+        _sliced_group: str | None = None,
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
@@ -286,6 +292,9 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
 
         failure = None
         try:
+            store._sliced_plan = None if _sliced_group is None else plan_sliced(_sliced_group, plan)
+            if store.sliced_plan is not None and rank not in store.sliced_plan.ranks:
+                raise ValueError("The store rank is not in the sliced replica group")
             store._set_optimizer_matrix_batch_bytes(optimizer_matrix_batch_bytes)
             store._prepare_optimizer_compilation(plan, optimizer_compile_options)
             providers: dict[str, SharedMemoryBackend] = {"posix": PosixSharedMemoryBackend()}
@@ -343,6 +352,9 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 _, region = plan.region(key, "backing")
                 if not isinstance(spec, ParameterSpec) or spec.key != key:
                     raise ValueError("Parameter specification identity differs from its map key")
+                if store.sliced_plan is not None and (
+                        not plain_optimizer_settings(spec.optimizer) or spec.optimizer.kind != "adamw"):
+                    raise ValueError(f"Sliced parameter {key!r} requires direct AdamW")
                 if (not isinstance(initial, torch.Tensor) or initial.device.type != "cpu"
                         or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
                     raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
@@ -442,6 +454,17 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 buffer, region = plan.region(key, kind, state_name)
                 return store.arenas[buffer.id].narrow(0, region.offset_elements, region.numel).view(region.shape)
 
+            sliced = store.sliced_plan
+            if sliced is not None:
+                fields = {}
+                for buffer in sliced.buffers(rank):
+                    if buffer.id in store.arenas:
+                        raise ValueError(f"Sliced buffer id collision: {buffer.id}")
+                    allocate(buffer)
+                    fields[buffer.state_name] = store.arenas[buffer.id]
+                store._sliced_master = (fields.pop(None) if fields else
+                                        torch.empty(0, dtype=torch.float32, device=store.device))
+                parts = {part.key: part for part in sliced.slices(rank)}
             for key in (key for key in plan.parameter_order if key in local_keys):
                 spec, initial = specs[key], initial_values[key]
                 backing = view(key, "backing")
@@ -452,7 +475,15 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                     resident.copy_(backing)
                 weight = WeightEntry(spec.weight_spec(), backing, gpu_weight=resident)
                 master, states = None, {}
-                if spec.owner_rank == rank:
+                if sliced is not None:
+                    part = parts.get(key)
+                    if part is not None:
+                        master = store._sliced_master.narrow(0, part.offset, part.numel)
+                        master.copy_(backing.view(-1).narrow(0, part.start, part.numel))
+                        states = {name: tensor.narrow(0, part.offset, part.numel) for name, tensor in fields.items()}
+                        store._owner_reduced_gradients[key] = view(key, "gradient").view(-1).narrow(
+                            0, part.start, part.numel)
+                elif spec.owner_rank == rank:
                     if spec.host_gradient_reduction:
                         store._owner_reduced_gradients[key] = view(key, "reduced_gradient")
                     master = view(key, "master")
@@ -464,6 +495,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 store.weights.entries[key] = weight
                 store.entries[key] = ParameterEntry(spec, weight, view(key, "gradient"), master, states)
                 store.entries[key].bind_structure_guard(store._state_structure_changed)
+                if sliced is not None and master is not None:
+                    store._sliced_storage[key] = store._sliced_identity(store.entries[key])
             for bucket in plan.buckets:
                 if not set(bucket.keys).issubset(local_keys):
                     continue
@@ -504,6 +537,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             # All ranks follow the same certified buffer order. A subgroup or
             # private allocation failure cannot strand a later overlapping group.
             for buffer in plan.buffers if cpu_setup and communicator is not None else local_buffers:
+                if store.sliced_plan is not None and buffer.kind in {"master", "state"}:
+                    continue
                 failure = None
                 try:
                     if rank in buffer.ranks:
@@ -584,6 +619,10 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         store.layout_plan = plan
         store.bucket_order = tuple(store.buckets)
         return store
+
+    @property
+    def sliced_plan(self) -> SlicedPlan | None:
+        return self._sliced_plan
 
     @property
     def device(self) -> Any:
@@ -688,6 +727,21 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
 
     def _validate_storage_bindings(self) -> None:
         """Admit replica recipes and all persistent views before any step or restore writes."""
+        self._validate_bucket_bindings()
+        # State mappings can replace individual moments without replacing
+        # the entry. Check once at admission, never per bucket in the transfer.
+        if self.sliced_plan is not None:
+            for key, entry in self.entries.items():
+                if self._sliced_identity(entry) != self._sliced_storage.get(key):
+                    raise ValueError(f"Sliced optimizer storage changed for {key!r}")
+
+    def _sliced_identity(self, entry: ParameterEntry) -> tuple[Any, ...] | None:
+        if entry.master is None and not entry.optimizer_state:
+            return None
+        identity = self._optimizer_task_tensor_identity
+        return identity(entry.master), tuple((name, identity(tensor)) for name, tensor in entry.optimizer_state.items())
+
+    def _validate_bucket_bindings(self) -> None:
         token = self._state_cache_token()
         if token is not None and token == self._storage_bindings_token:
             return
@@ -757,7 +811,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
 
     def bucket_gradient(self, bucket_id: str) -> Any:
         """Return the persistent flat gradient view; never pack a temporary."""
-        self._validate_storage_bindings()
+        self._validate_bucket_bindings()
         return self._bucket_gradients[bucket_id]
 
     def bucket_backing(self, bucket_id: str) -> Any:
@@ -784,6 +838,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             self._bucket_gradients.clear()
             self._owner_reduced_buckets.clear()
             self._owner_reduced_gradients.clear()
+            self._sliced_master = None
+            self._sliced_storage.clear()
             self._bucket_residents.clear()
             self._gradient_arenas.clear()
             getattr(self, "_gradient_targets", {}).clear()
@@ -806,6 +862,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             buckets=tuple(self.buckets.values()), rank=self.rank, prefetch_depth=prefetch_depth,
             optimizer_window=optimizer_window, invocation_keys=invocation_keys,
             max_pinned_bytes=self.pool.capacity_bytes, retained_keys=retained_keys,
+            sliced_plan=self.sliced_plan,
             grad_transfer_window=grad_transfer_window, parameter_layouts=self.parameter_layouts,
             optimizer_group_bytes=getattr(self.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
             **buffer_plan_metadata(self.entries, self.optimizer_plan,
@@ -919,8 +976,9 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         plan.validate_execution(self.device.type, cpu_offload=cpu_optimizer_inputs(spec))
         return plan
 
-    @staticmethod
-    def _require_owner(entry: ParameterEntry) -> None:
+    def _require_owner(self, entry: ParameterEntry) -> None:
+        if self.sliced_plan is not None:
+            raise RuntimeError("Whole-owner updates cannot use sliced optimizer storage")
         if entry.master is None:
             raise RuntimeError(f"This rank does not own optimizer state for {entry.spec.key}")
 

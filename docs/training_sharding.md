@@ -6,8 +6,9 @@ and [optimizer tasks](optimizers.md#tp-task-execution). The
 [name resolver](optimizers.md#select-optimizers-by-logical-name) is available
 on today's store. [Field inspection](bucket_layout.md#inspect-field-coordinates)
 and [per-route shard collectives](communication_operations.md#equal-size-shard-collectives)
-are available independently. An [internal AdamW path](#whole-owner-transfer)
-combines transfers across owners. Default optimizer assignments and checkpoint
+are available independently. Internal AdamW paths combine transfers across
+[whole owners](#whole-owner-transfer) or [field slices](#sliced-adamw).
+Default optimizer assignments and checkpoint
 formats remain unchanged. The [migration plan](#migration-plan)
 defines what to demonstrate before enabling each new path.
 
@@ -240,7 +241,7 @@ The labels describe data flow. Configuration names remain open.
 | --- | --- | --- | --- | --- |
 | Replicated DP | Full replica | Full | Replicated | AR, then local update |
 | Current whole-parameter ZeRO-1 | Full replica | Full | Whole buckets per subgroup owner, with explicit task hosts where needed | Reduce, optional AR among owners, subgroup broadcast |
-| Proposed sliced ZeRO-1 | Full replica | Full accumulation | Regions per owner | RS to update regions, AG updated weights |
+| [Sliced ZeRO-1](#sliced-adamw) | Full replica | Full accumulation | Regions per owner | RS to update regions, AG updated weights |
 | Optional ZeRO-2 layout | Full replica | Retained shards | Sharded | RS as gradients become ready, AG updated weights |
 | Proposed FSDP | Persistent shard | Retained shards | Sharded | AG before use, optionally again for backward, RS gradients |
 | Proposed HSDP | Shard replicated across groups | Shards synchronized across copies | Corresponding copies of shards | AG and RS inside each shard group, AR across matching replicas |
@@ -265,7 +266,7 @@ default the training update builder emits per-bucket reduce and publication.
 Stage 3a changes communication for one replica group. Each rank owns one
 complete update bucket. Buckets can contain different numbers and shapes of
 parameters with independent settings. Their total element counts must match.
-The [transfer plan](../tierweave/training/compilation/whole_owner.py) orders
+The [transfer plan](../tierweave/training/compilation/owner_transfer.py) orders
 the buckets by the group's global ranks and preserves the key order within
 each bucket. The store keeps its original views, owners and checkpoint layout.
 
@@ -309,6 +310,39 @@ native selections without probing hardware. In the optional field map,
 `wire_offset` stays relative to its original bucket. Per-bucket update order
 lookups point to the shared calls. The [validation record](validation.md#stage-3a-whole-owner-transfer)
 separates execution checks from metadata coverage.
+
+### Sliced AdamW
+
+Stage 3b keeps each compute weight and accumulated gradient replicated.
+The [slice planner](../tierweave/training/state/sliced.py) walks buckets and
+keys in layout order. For `N` elements on `D` ranks the wire carries
+`ceil(N / D)` elements per rank. Intersect each rank's segment with each
+key it touches. The master and two FP32 moments use those same intersections.
+Each intersection retains the key's optimizer settings and update count.
+The original bucket owner no longer identifies the optimizer state holder.
+
+For a 15-element tensor on two ranks the valid intervals are `[0, 8)` and
+`[8, 15)`. For keys of length five and seven the first rank owns the first
+key and one element of the second. If a rank owns no valid elements, it
+still contributes its gradients, participates in RS and AG and receives
+the new weight version. It allocates no master or moments for that key.
+
+Pass the same internal `_sliced_group` name to `ParameterStore.from_plan`
+or `compile_training_preview`. The engine takes the cuts from the store.
+Use one stage, the full replica group, resident FP32 fields on the compute
+device, direct AdamW and explicitly selected sum RS and AG. The whole-owner
+switch cannot be combined with sliced storage. Checkpointing this storage
+is blocked until the field-aware recovery milestone.
+
+RS writes valid sums back into the corresponding gradient intervals.
+Statistics, clipping and optimizer math read only these intervals. AG
+publishes the updated segments after all old readers retire. Padding is
+temporary and never enters an optimizer field. For a padded FP32 transfer
+of `B` bytes the communication tasks each reserve `B + B / D` bytes.
+The Gloo RS reference needs another `B` for the input clone. Inspect
+`metadata.sliced_transfer` for wire order and padding, the optional
+`field_map` for logical coordinates, and per-rank resources for the
+full gradient, valid fields and staging.
 
 ## Shard groups, replicas and capacity
 
@@ -693,12 +727,12 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–3a have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+**Stages 0–3b have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
 [name selection](validation.md#stage-1-optimizer-selection),
-[field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives)
-and [shared transfers](validation.md#stage-3a-whole-owner-transfer).
-The next milestone is Stage 3b, splitting a field across owners and excluding
-padding from all numerical and persistent state.
+[field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives),
+[shared transfers](validation.md#stage-3a-whole-owner-transfer) and
+[sliced AdamW](validation.md#stage-3b-sliced-adamw).
+The next milestone is Stage 3c, restoring sliced optimizer state.
 
 ```mermaid
 flowchart TD

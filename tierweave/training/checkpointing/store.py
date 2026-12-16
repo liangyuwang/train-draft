@@ -50,6 +50,8 @@ class ParameterStoreState:
 
     def __init__(self, store: Any, *, parameter_shards: Mapping[str, ParameterShard] | None = None,
                  replica_validation: str = "exact") -> None:
+        if getattr(store, "sliced_plan", None) is not None:
+            raise ValueError("Sliced optimizer storage requires field-aware checkpoints")
         if type(replica_validation) is not str or replica_validation not in {"exact", "off"}:
             raise ValueError("replica_validation must be 'exact' or 'off'")
         self.store = store

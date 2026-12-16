@@ -20,7 +20,7 @@ from ...core.pipeline_layout import PipelineLayout
 from ...compiler.validation import deterministic_topological_order as _topological
 from .validation import validate_optimizer_ownership
 from .optimizer_tasks import collective_call, collective_schedule, collective_token
-from .whole_owner import WholeOwnerTransfer
+from .owner_transfer import OwnerTransfer
 from ..optimizers.distributed import DistributedOptimizerPlan
 
 
@@ -72,7 +72,7 @@ class JointCommunicationPlan:
     global_order: tuple[str, ...]
     communication_nodes: tuple[str, ...]
     block_orders: Mapping[tuple[int, int, str, str], int] = field(default_factory=dict)
-    whole_owner: WholeOwnerTransfer | None = None
+    owner_transfer: OwnerTransfer | None = None
 
     @property
     def commit_order(self) -> int:
@@ -139,7 +139,7 @@ def plan_joint_communication(
     block_stages: Mapping[int, Mapping[str, int]] | None = None,
     optimizer_plan: DistributedOptimizerPlan | None = None,
     optimizer_window: int = 2,
-    whole_owner: WholeOwnerTransfer | None = None,
+    owner_transfer: OwnerTransfer | None = None,
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -153,7 +153,7 @@ def plan_joint_communication(
     share each bucket's reduce/publish ordinal. Ready owner synchronization
     precedes later bucket reductions, while ready PP transfers keep precedence.
     Owners synchronize before statistics or any publication.
-    A whole-owner transfer keeps the original buckets for storage validation
+    An owner transfer keeps the original buckets for storage validation
     and schedules one reduce-scatter and one all-gather for all their keys.
 
     A paired pipeline exchange occupies one ordinal: its constituent transfers
@@ -247,8 +247,8 @@ def plan_joint_communication(
             raise ValueError(f"Parameter {placement.key} spans pipeline stages")
 
     if buckets is None:
-        if whole_owner is not None:
-            raise ValueError("Whole-owner transfers require explicit storage buckets")
+        if owner_transfer is not None:
+            raise ValueError("Owner transfers require explicit storage buckets")
         if any(placement.optimizer_owners for placement in placements):
             raise ValueError("Explicit optimizer ownership requires planned buckets from a BucketLayoutPlan")
         buckets = tuple(BucketLayout(
@@ -271,21 +271,25 @@ def plan_joint_communication(
             ) or placement.optimizer_owners != bucket.optimizer_owners:
                 raise ValueError(f"Bucket {bucket.id} differs from member placement {region.key}")
 
-    if whole_owner is not None:
-        if not isinstance(whole_owner, WholeOwnerTransfer):
-            raise TypeError("whole_owner must be a WholeOwnerTransfer")
+    if owner_transfer is not None:
+        if not isinstance(owner_transfer, OwnerTransfer):
+            raise TypeError("owner_transfer must be an OwnerTransfer")
         if logical_stages != 1 or optimizer_plan is not None:
-            raise ValueError("Whole-owner transfers require one stage and no distributed optimizer plan")
-        group = groups.get(whole_owner.group)
-        if group is None or group.size < 2 or group.size != mesh.world_size or group.ranks != whole_owner.ranks:
-            raise ValueError("Whole-owner rank order must match a replica group covering the world")
-        by_owner = {bucket.owner_rank: bucket for bucket in buckets}
-        if (len(by_owner) != len(buckets)
-                or any(bucket.group != group.name or bucket.optimizer_owners for bucket in buckets)
-                or len({bucket.numel for bucket in buckets}) != 1
-                or tuple(by_owner.get(rank) for rank in group.ranks) != whole_owner.buckets):
-            raise ValueError("Whole-owner transfers must cover one equal-size bucket per rank in the same group")
-    transfers = (whole_owner,) if whole_owner is not None else buckets
+            raise ValueError("Owner transfers require one stage and no distributed optimizer plan")
+        group = groups.get(owner_transfer.group)
+        if group is None or group.size < 2 or group.size != mesh.world_size or group.ranks != owner_transfer.ranks:
+            raise ValueError("Owner transfer rank order must match a replica group covering the world")
+        if any(bucket.group != group.name or bucket.optimizer_owners for bucket in buckets):
+            raise ValueError("Owner transfers require direct updates in a single replica group")
+        if owner_transfer.sliced is not None:
+            if owner_transfer.buckets != buckets:
+                raise ValueError("Sliced transfer order must match packed storage order")
+        else:
+            by_owner = {bucket.owner_rank: bucket for bucket in buckets}
+            if (len(by_owner) != len(buckets) or len({bucket.numel for bucket in buckets}) != 1
+                    or tuple(by_owner.get(rank) for rank in group.ranks) != owner_transfer.buckets):
+                raise ValueError("Whole-owner transfers must cover one equal-size bucket per rank in the same group")
+    transfers = (owner_transfer,) if owner_transfer is not None else buckets
 
     logical = dict(pipeline_plan.global_dependencies)
     operations = {node for node in logical
@@ -461,7 +465,7 @@ def plan_joint_communication(
             assigned[node], contract.group, "fused", (), "fused", fused=contract,
         ))
     for bucket in transfers:
-        if isinstance(bucket, WholeOwnerTransfer):
+        if isinstance(bucket, OwnerTransfer):
             calls = bucket.calls(update_orders)
             for rank in bucket.ranks:
                 manifests[rank].extend(calls)
@@ -495,5 +499,5 @@ def plan_joint_communication(
     validate_manifests(mesh.groups(), frozen_manifests)
     return JointCommunicationPlan(
         MappingProxyType(pp_orders), MappingProxyType(update_orders), MappingProxyType(frozen_manifests),
-        MappingProxyType(dependencies), order, communication, MappingProxyType(block_orders), whole_owner,
+        MappingProxyType(dependencies), order, communication, MappingProxyType(block_orders), owner_transfer,
     )

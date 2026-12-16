@@ -77,6 +77,10 @@ class _GradientLifecycle:
     def optimizer_gradient(self, key: str) -> Any:
         """Owner's optimizer input, valid after this step's reduction and owner sync."""
         entry = self.entries[key]
+        if self.sliced_plan is not None:
+            if key not in self._owner_reduced_gradients:
+                raise RuntimeError(f"This rank has no valid optimizer slice for {key!r}")
+            return self._owner_reduced_gradients[key]
         self._require_owner(entry)
         if entry.spec.host_gradient_reduction:
             return self._owner_reduced_gradients[key]

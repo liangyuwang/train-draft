@@ -49,19 +49,21 @@ class _PublicationLifecycle:
                     entry.weight.pending_version = version
 
     def prepare_device_bucket_publication(self, bucket_id: str, version: int, ctx: TaskContext) -> Any:
-        """Prepare fixed resident storage directly from the local device master."""
+        """Reserve fixed resident storage. Sliced buckets receive every element via AG."""
         with self.lock:
-            self._validate_storage_bindings()
+            self._validate_bucket_bindings()
             bucket = self.buckets[bucket_id]
             if not bucket.device_publication:
                 raise ValueError("Bucket placement requires host publication")
-            owner = bucket.owner_for(self.rank) == self.rank
+            if self.sliced_plan is not None and self._sliced_version != version:
+                raise RuntimeError("Sliced update must precede device publication")
+            owner = self.sliced_plan is None and bucket.owner_for(self.rank) == self.rank
             for key in bucket.keys:
                 entry = self.entries[key]
                 if (entry.active_leases or entry.version + 1 != version
                         or entry.gpu_version != entry.version or entry.weight.pending_version is not None
                         or not 0 <= entry.weight.backing_version <= entry.version
-                        or (owner and entry.master_version != version)):
+                        or ((owner or entry.master is not None) and entry.master_version != version)):
                     raise RuntimeError("Device publication conflicts with readers or version ordering")
                 _validate_source(entry.gpu_weight, entry.weight.spec, entry.backing.shape,
                                  device=self.device, exact=True)
@@ -81,6 +83,7 @@ class _PublicationLifecycle:
             if not bucket.device_publication or tensor is not self._bucket_residents[bucket_id]:
                 raise ValueError("Device publication must commit its fixed resident arena")
             self._validate_bucket_publication(bucket_id, version, path="device")
+            owner = self.sliced_plan is None and bucket.owner_for(self.rank) == self.rank
             for key in bucket.keys:
                 entry = self.entries[key]
                 if (entry.gpu_version != entry.version
@@ -88,9 +91,8 @@ class _PublicationLifecycle:
                     raise RuntimeError("Device publication has inconsistent replica versions")
                 _validate_source(entry.gpu_weight, entry.weight.spec, entry.backing.shape,
                                  device=self.device, exact=True)
-            if bucket.owner_for(self.rank) == self.rank and any(
-                    self.entries[key].master_version != version for key in bucket.keys):
-                raise RuntimeError("Owner master and device publication versions disagree")
+                if (owner or entry.master is not None) and entry.master_version != version:
+                    raise RuntimeError("Owner master and device publication versions disagree")
             for key in bucket.keys:
                 self.weights.commit_resident_publication(key, version, self.entries[key].gpu_weight)
             return version
@@ -136,6 +138,8 @@ class _PublicationLifecycle:
 
     def mark_cpu_publication(self, bucket_id: str, version: int) -> None:
         with self.lock:
+            if self.sliced_plan is not None:
+                raise RuntimeError("Sliced optimizer storage requires device publication")
             self._validate_storage_bindings()
             keys = self.buckets[bucket_id].keys
             for key in keys:
@@ -183,6 +187,8 @@ class _PublicationLifecycle:
 
     def publication_stage(self, key: str, version: int) -> PublicationStaging:
         with self.lock:
+            if self.sliced_plan is not None:
+                raise RuntimeError("Sliced optimizer storage requires device publication")
             entry = self.entries[key]
             if self.rank == entry.spec.owner_rank and entry.master_version != version:
                 raise RuntimeError("Master update must precede publication")
@@ -213,6 +219,8 @@ class _PublicationLifecycle:
 
     def publication_stage_bucket(self, bucket_id: str, version: int) -> PublicationStaging:
         with self.lock:
+            if self.sliced_plan is not None:
+                raise RuntimeError("Sliced optimizer storage requires device publication")
             self._validate_storage_bindings()
             bucket = self.buckets[bucket_id]
             for key in bucket.keys:
@@ -311,7 +319,7 @@ class _PublicationLifecycle:
 
     def _validate_bucket_publication(self, bucket_id: str, version: int, *,
                                      path: str = "bucket", without_payload: bool = False) -> None:
-        self._validate_storage_bindings()
+        self._validate_bucket_bindings()
         for key in self.buckets[bucket_id].keys:
             entry = self.entries[key]
             if (entry.active_leases or entry.version + 1 != version

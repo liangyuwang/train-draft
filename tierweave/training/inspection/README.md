@@ -20,6 +20,8 @@ use `TrainingFieldMap(layout, logical_shards=...)` directly or pass an explicit
 The default preview omits this report.
 The [whole-owner transfer](../../../docs/training_sharding.md#whole-owner-transfer)
 has its own report for combined wire offsets, ordinals and scratch limits.
+[Sliced AdamW](../../../docs/training_sharding.md#sliced-adamw) also reports
+valid per-rank intervals and the wire padding excluded from state.
 
 Pass a [resolved optimizer policy](../policy/README.md#resolve-optimizer-names)
 to `TrainingDescription` to include assignments in a preview. Managed storage

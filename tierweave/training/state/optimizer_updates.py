@@ -229,6 +229,46 @@ class _OptimizerUpdates:
         calculation = prepared[1].run_admitted if matrix_batches else prepared[1]
         return calculation(values, states, configs, steps, coefficient=coefficient, destinations=destinations)
 
+    def apply_sliced_update(self, coefficient: float, version: int, ctx: TaskContext) -> Any:
+        """Apply an accepted update to valid local fields, leaving weights for AG."""
+        import torch
+
+        with self.lock, torch.no_grad():
+            plan = self.sliced_plan
+            if plan is None:
+                raise ValueError("Sliced updates require a sliced store")
+            self._check_task_coefficient(coefficient)
+            self._validate_storage_bindings()
+            if (self._gradient_version != version or self._sliced_version != version
+                    or any(e.active_leases or e.version != version or e.gpu_version != version
+                           or e.weight.pending_version is not None or not 0 <= e.weight.backing_version <= version
+                           for e in self.entries.values())):
+                raise RuntimeError("Sliced update conflicts with readers or version ordering")
+            parts = plan.slices(self.rank)
+            requests = []
+            for part in parts:
+                entry = self.entries[part.key]
+                if entry.master_version != version or entry.optimizer_step != version:
+                    raise RuntimeError(f"Stale sliced optimizer state for {part.key!r}")
+                config = resolve_optimizer_config(entry.spec.optimizer, ctx)
+                requests.append((self.optimizer_gradient(part.key), entry.optimizer_state, config,
+                                 entry.optimizer_step + 1))
+            # Finish candidate calculation for every intersected key before
+            # touching committed values. Each request keeps its own settings.
+            results = tuple(self._optimizer_math(("sliced", plan.group), tuple(requests), coefficient=coefficient))
+            ctx.retain(results)
+            for part, request, (direction, states) in zip(parts, requests, results, strict=True):
+                entry = self.entries[part.key]
+                config = request[2]
+                get_optimizer(config).apply_master_(entry.master, direction, config)
+                for name, target in entry.optimizer_state.items():
+                    target.copy_(states[name])
+                entry.master_version = version + 1
+                entry.optimizer_step += 1
+            # Empty owners participate in AG and must advance exactly once.
+            self._sliced_version = version + 1
+            return self._sliced_master
+
     def _write_optimizer_candidates(self, boundary: tuple[str, str], requests: Any, targets: Any,
                                     packet: DeviceOptimizerState | ComponentOptimizerUpdate | CpuOptimizerUpdate,
                                     scratch: tuple[HostBatch | None, ...], *,

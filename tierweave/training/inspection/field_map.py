@@ -1,15 +1,19 @@
-"""Read-only coordinates over the existing whole-parameter training layout."""
+"""Read-only coordinates for training storage, transfers and optimizer fields."""
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from ...core.parameter_sharding import ParameterShard
 from ...resharding import Piece
 from ..optimizers.distributed import DistributedOptimizerPlan, validate_optimizer_shard_coverage
 from ..state.field_coordinates import FieldSlice, field_pieces, local_interval, split_transfer
 from ..state.layout import BucketLayoutPlan
+
+if TYPE_CHECKING:
+    from ..state.sliced import SlicedPlan
 
 
 def resolve_field_shards(
@@ -98,7 +102,7 @@ class TrainingFieldMap:
         start, stop = local_interval(self.logical_shards[key], pieces)
         return arena.id, region.offset_elements + start, region.offset_elements + stop
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, _sliced_plan: SlicedPlan | None = None) -> dict:
         """Detached report. Index shared arenas and task state once, independently of key count."""
         plan = self.layout.optimizer_plan
         entries, transfers, arenas = {}, [], {}
@@ -118,7 +122,26 @@ class TrainingFieldMap:
                     "bucket": bucket.id, "wire_offset": region.offset_elements, "numel": region.numel,
                     "fields": [], "optimizer_tasks": [task.id for task in tasks],
                 }
-        for arena in self.layout.buffers:
+        buffers = self.layout.buffers
+        if _sliced_plan is not None:
+            # A replication bucket still owns the full weight and gradient views.
+            # Only the valid parts of each optimizer field occupy new arenas.
+            buffers = tuple(b for b in buffers if b.kind not in {"master", "state"}) + tuple(
+                b for rank in _sliced_plan.ranks for b in _sliced_plan.buffers(rank))
+            for entry in entries.values():
+                entry["owner_slices"] = []
+            for rank in _sliced_plan.ranks:
+                for part in _sliced_plan.slices(rank):
+                    pieces = field_pieces(self.logical_shards[part.key], part.start, part.stop)
+                    entries[part.key]["owner_slices"].append({
+                        "rank": rank, "start": part.start, "stop": part.stop, "offset": part.offset,
+                        "pieces": [asdict(piece) for piece in pieces],
+                    })
+            for transfer in transfers:
+                owners = sorted({part["rank"] for key in transfer["keys"]
+                                 for part in entries[key]["owner_slices"]})
+                transfer.update(owners=owners, norm_owner=None, norm_owners=owners)
+        for arena in buffers:
             arenas[arena.id] = {
                 "kind": arena.kind, "state_name": arena.state_name, "dtype": arena.dtype,
                 "location": arena.location, "ranks": arena.ranks, "cpu_locations": arena.cpu_locations,

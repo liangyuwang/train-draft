@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from collections.abc import Sequence
 import math
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from ...compiler.preview import ExecutionPlanPreview, describe_execution_plan
 from ..adapters.contracts import BlockCommunication, BlockPlan, Invocation
@@ -42,6 +42,9 @@ from ..state.buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
 from ..policy.precision import resolve_invocation_precision
 from ..pipeline.schedules import make_interleaved_1f1b_schedule
 from ..compilation.validation import validate_optimizer_ownership
+
+if TYPE_CHECKING:
+    from ..state.sliced import SlicedPlan
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -394,6 +397,7 @@ class _StoreMetadata:
     buckets: Mapping[str, BucketLayout]
     bucket_order: tuple[str, ...]
     layout_plan: BucketLayoutPlan | None = None
+    sliced_plan: SlicedPlan | None = None
 
     def optimizer_branches_disjoint(self, bucket: BucketLayout) -> bool:
         """The planned allocator assigns separate regions to distinct keys."""
@@ -517,11 +521,13 @@ def _describe_invocation(call: InvocationDescription, resolved: Invocation, devi
     }
 
 
-def _describe_store(description: TrainingDescription, rank: int, budget: int) -> _StoreMetadata:
+def _describe_store(description: TrainingDescription, rank: int, budget: int,
+                    sliced_plan: SlicedPlan | None = None) -> _StoreMetadata:
     groups = {group.name: group for group in description.mesh.groups()}
     entries = {}
     plan = description.layout_plan
     managed = plan.optimizer_plan.tasks_by_key if plan is not None and plan.optimizer_plan is not None else ()
+    slices = {} if sliced_plan is None else {region.key: region for region in sliced_plan.slices(rank)}
     for parameter in description.parameters:
         placement = parameter.placement
         if rank not in groups[placement.group].ranks:
@@ -535,15 +541,17 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
                              grad_storage_dtype=parameter.grad_storage_dtype,
                              gradient_reduction_device=parameter.gradient_reduction_device)
         backing = _TensorMetadata(placement.shape, placement.dtype)
-        fp32 = _TensorMetadata(placement.shape, "float32")
+        owns = rank == owner if sliced_plan is None else placement.key in slices
+        shape = (slices[placement.key].numel,) if placement.key in slices else placement.shape
+        master = _TensorMetadata(shape, "float32") if owns else None
         gradient = _TensorMetadata(placement.shape, parameter.grad_storage_dtype)
         state = {}
-        if rank == owner and placement.key not in managed:
-            math_plan = get_optimizer(parameter.optimizer).plan(placement.shape, parameter.optimizer)
+        if owns and placement.key not in managed:
+            math_plan = get_optimizer(parameter.optimizer).plan(shape, parameter.optimizer)
             math_plan.validate_execution(description.device_type, cpu_offload=cpu_optimizer_inputs(spec))
             state = {item.name: _TensorMetadata(item.shape, item.dtype) for item in math_plan.states}
         entries[placement.key] = _ParameterMetadata(
-            spec, backing, gradient, MappingProxyType(state), fp32 if rank == owner else None,
+            spec, backing, gradient, MappingProxyType(state), master,
         )
     if description.layout_plan is not None:
         buckets = tuple(bucket for bucket in description.layout_plan.buckets
@@ -563,7 +571,7 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
         ) for key in description.parameter_order if key in entries)
     return _StoreMetadata(rank, _DeviceMetadata(description.device_type), _PoolMetadata(budget),
                           MappingProxyType(entries), MappingProxyType({bucket.id: bucket for bucket in buckets}),
-                          tuple(bucket.id for bucket in buckets), description.layout_plan)
+                          tuple(bucket.id for bucket in buckets), description.layout_plan, sliced_plan)
 
 
 def _resource_metadata(
@@ -591,6 +599,8 @@ def _resource_metadata(
     reduced_gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
                             if entry.spec.host_gradient_reduction and entry.master is not None)
     buffers = () if store.layout_plan is None else store.layout_plan.buffers_for_rank(store.rank)
+    if store.sliced_plan is not None:
+        buffers = tuple(b for b in buffers if b.kind not in {"master", "state"}) + store.sliced_plan.buffers(store.rank)
     if store.layout_plan is not None:
         # Count allocated arena capacities, including any explicitly reserved
         # gaps/tail, rather than only the bytes visible through parameter views.
@@ -619,7 +629,7 @@ def _resource_metadata(
     attributed = tuple(bucket for bucket in shared if store.layout_plan is None or
                        store.layout_plan.hierarchy(bucket.id).representative(store.rank) == store.rank)
     widths = {"float32": 4, "float16": 2, "bfloat16": 2}
-    return {
+    report = {
         "rank": store.rank,
         "compute_device_type": store.device.type,
         "local_parameter_keys": tuple(store.entries),
@@ -687,12 +697,25 @@ def _resource_metadata(
             "peak_total_compute_memory": None,
         },
     }
+    if store.sliced_plan is not None:
+        plan = store.sliced_plan
+        valid = plan.valid_numel(store.rank)
+        report["optimizer_slices"] = [asdict(part) for part in plan.slices(store.rank)]
+        report["wire_padding_bytes"] = (plan.width - valid) * 4
+        report["copy_policy"] = {
+            "gradient_bucket_pack": "pack full local gradients and pad the wire payload",
+            "optimizer_units": "valid flat intervals with per-key AdamW settings",
+            "resident_publication": "gather padded owner segments and copy valid weights to resident views",
+            "device_master_backing_d2h": "refresh host mirrors only at an explicit snapshot boundary",
+        }
+    return report
 
 
 def compile_training_preview(
     description: TrainingDescription, *, config: EngineConfig = EngineConfig(),
     max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
     _whole_owner_group: str | None = None,
+    _sliced_group: str | None = None,
 ) -> ExecutionPlanPreview:
     """Compile all ranks through TrainingEngine and return inert inspection data.
 
@@ -709,10 +732,20 @@ def compile_training_preview(
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
     policy, fields = _field_metadata(description)
     backend = default_group_backend(description.device_type)
+    sliced_plan = None
+    if _sliced_group is not None:
+        from ..state.sliced import plan_sliced
+
+        if _whole_owner_group is not None:
+            raise ValueError("Select only one of whole-owner and sliced transfers")
+        if description.layout_plan is None:
+            raise ValueError("Sliced transfer requires an explicit layout_plan")
+        sliced_plan = plan_sliced(_sliced_group, description.layout_plan)
+    group_name = _whole_owner_group if sliced_plan is None else sliced_plan.group
     selections = {}
-    if _whole_owner_group is not None:
+    if group_name is not None:
         # Preview the explicit reference or native pair without probing a device.
-        selections[_whole_owner_group] = {
+        selections[group_name] = {
             "reduce_scatter": "torch_all_reduce_slice" if backend == "gloo" else "torch_reduce_scatter",
             "all_gather_into_tensor": "torch_all_gather_concat" if backend == "gloo" else "torch_all_gather_into_tensor",
         }
@@ -721,7 +754,7 @@ def compile_training_preview(
         tuple(parameter.placement for parameter in description.parameters), description.gradient_boundaries,
         description.virtual_chunks, description.chunks,
         layout=description.pipeline_layout, stage_costs=description.stage_costs)
-    stores = {rank.rank: _describe_store(description, rank.rank, max_pinned_bytes)
+    stores = {rank.rank: _describe_store(description, rank.rank, max_pinned_bytes, sliced_plan)
               for rank in description.ranks}
     cpu_optimizer_keys = set()
     for store in stores.values():
@@ -777,7 +810,7 @@ def compile_training_preview(
                                        capture_external_stream=False)
         if (fields is not None or selections) and update_orders is None and compiled.joint_plan is not None:
             update_orders = dict(compiled.joint_plan.update_orders)
-            transfer = compiled.joint_plan.whole_owner
+            transfer = compiled.joint_plan.owner_transfer
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
         coalescing_candidates[str(rank.rank)] = compiled.coalescing_candidates
         resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts(),
@@ -867,7 +900,8 @@ def compile_training_preview(
         ),
     }
     if transfer is not None:
-        metadata["whole_owner_transfer"] = {
+        section = "sliced_transfer" if sliced_plan is not None else "whole_owner_transfer"
+        metadata[section] = {
             **transfer.describe(update_orders), "implementations": selections[transfer.group],
         }
         # Keep per-bucket lookup available to inspection without assigning
@@ -875,8 +909,21 @@ def compile_training_preview(
         for phase in ("reduce", "publish"):
             for bucket in transfer.buckets:
                 update_orders[f"{phase}/{bucket.id}"] = update_orders[f"{phase}/{transfer.id}"]
+    if sliced_plan is not None:
+        metadata["bucket_layout_scope"] = "base replica layout before slicing optimizer fields"
+        metadata["gradient_statistics"].update(
+            parameter_counting="valid_owner_slices", norm_parameter_counting="valid_owner_slices",
+            finite_parameter_counting="valid_owner_slices", local_granularity="valid_rank_interval",
+        )
+        owners = {key: [] for key in description.parameter_order}
+        for rank in sliced_plan.ranks:
+            for part in sliced_plan.slices(rank):
+                owners[part.key].append(rank)
+        for parameter in metadata["parameters"]:
+            ranks = owners[parameter["key"]]
+            parameter.update(owner_rank=ranks[0] if len(ranks) == 1 else None, owner_ranks=ranks)
     if fields is not None:
-        metadata["field_map"] = {**fields.to_dict(), "update_orders": update_orders}
+        metadata["field_map"] = {**fields.to_dict(_sliced_plan=sliced_plan), "update_orders": update_orders}
     if policy is not None:
         metadata["optimizer_policy"] = policy
     if description.behavior is not None:

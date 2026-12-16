@@ -1,5 +1,31 @@
 # Validation boundaries
 
+## Stage 3b sliced AdamW
+
+On 2026-12-16, the [sliced path](training_sharding.md#sliced-adamw) ran
+on macOS arm64 with Python 3.11 and PyTorch 2.5.1 CPU. Four disjoint
+unittest batches covered all 345 test modules with 3,126 passes and 51 skips.
+
+- [Two Gloo ranks](../tests/test_sliced_adamw_gloo.py) ran two updates
+  with two microbatches each. A 15-element matrix split 8/7, two keys
+  of lengths five and seven split 6/6 across the second key, and a
+  single element left one rank without optimizer fields. Loss, full
+  weights, valid reduced gradients, masters and moments matched a global
+  AdamW reference with clipping and a scheduled rate. Every rank issued
+  one RS and one AG per accepted update. A separate four-process run
+  covered the same shapes without clipping or finite checks.
+- NaNs injected into RS padding did not affect updates. A real NaN on
+  the rank without optimizer fields prevented publication and mutation.
+  Replacing one rank's master view after certification failed on both
+  ranks before executor submission. [Observer tests](../tests/test_parallel_training_observer.py)
+  checked field-specific coordinates and missing coverage.
+- The [eight-rank embedding preview](../tests/test_sliced_preview.py)
+  used no tensors. For 65,536 rows of width 4,096, each rank had 128 MiB
+  of master, 256 MiB of moments, 1 GiB each of weights and full gradients,
+  no padding, and 384 MiB of temporary optimizer capacity. Each native
+  communication task reserved 1,152 MiB. These are declared capacities.
+  GPU execution, allocator peaks and throughput remain unmeasured.
+
 ## Stage 3a whole-owner transfer
 
 On 2026-12-16, the [internal transfer](training_sharding.md#whole-owner-transfer)

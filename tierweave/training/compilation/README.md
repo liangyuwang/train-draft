@@ -9,7 +9,7 @@ This package lowers explicit training metadata into one task graph. Start at
 | [step.py](step.py) | `StepCompileRequest` and complete step graph assembly |
 | [blocks.py](blocks.py) | Block/chunk forward-backward lowering and staging lifetimes |
 | [updates.py](updates.py) | Reduction, statistics, optimizer and publication tasks |
-| [whole_owner.py](whole_owner.py) | Internal rank-ordered RS and AG across complete AdamW buckets |
+| [owner_transfer.py](owner_transfer.py) | Rank-ordered RS and AG for whole owners and sliced AdamW fields |
 | [cpu_optimizer.py](cpu_optimizer.py) | Owner-local CPU optimizer work, transform scratch lifetimes and source publication dependencies |
 | [optimizer_tasks.py](optimizer_tasks.py) | Local unit math or fused gradient/update All-to-All, shared commit and bounded lifetimes |
 | [joint.py](joint.py) | Combined PP/block/DP communication order and manifests |

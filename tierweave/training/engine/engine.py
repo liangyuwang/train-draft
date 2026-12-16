@@ -67,7 +67,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
     participants must agree on that order and ownership. Pass an explicit
     world-sized Gloo control group to the first distributed ``train_step``;
     the engine certifies the combined rank graphs before issuing training work.
-    A parameter is one complete optimizer unit, including batched matrices.
+    Whole-bucket stores keep complete optimizer units. Sliced stores declare
+    their optimizer regions separately from the replicated compute weights.
 
     FunctionalBlock may recompute or retain its autograd graph. Retain blocks
     share fixed-version streamed weight storage independent of prefetch slots.
@@ -157,12 +158,16 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             mesh = as_parallel_topology(mesh)
         self._mesh = mesh
         self._whole_owner_group = _whole_owner_group
-        if _whole_owner_group is not None:
-            if (not isinstance(_whole_owner_group, str) or not _whole_owner_group
+        sliced = getattr(store, "sliced_plan", None)
+        if sliced is not None and _whole_owner_group is not None:
+            raise ValueError("Whole-owner transfer cannot use sliced optimizer storage")
+        transfer_group = sliced.group if sliced is not None else _whole_owner_group
+        if transfer_group is not None:
+            if (not isinstance(transfer_group, str) or not transfer_group
                     or mesh is None or self.layout_plan is None):
-                raise ValueError("Whole-owner transfer requires a named group, communicator and bucket layout")
+                raise ValueError("Shard transfer requires a named group, communicator and bucket layout")
             if mesh.pp_degree != 1 or (pipeline is not None and pipeline.virtual_chunks != 1):
-                raise ValueError("Whole-owner transfer requires a single stage without PP or VPP")
+                raise ValueError("Shard transfer requires a single stage without PP or VPP")
             if pipeline is None:
                 # Always certify the transfer, statistics and commit fence in one joint plan.
                 pipeline = PipelineConfig((), self.layout_plan.placements)
@@ -265,7 +270,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                     raise ValueError("Owner and replica must both belong to the parameter group")
             parameter_replica_specs[key] = group
             managed = self.optimizer_plan is not None and key in self.optimizer_plan.tasks_by_key
-            if spec.owner_rank == store.rank and not managed:
+            if (sliced is not None or spec.owner_rank == store.rank) and not managed:
                 plan = get_optimizer(spec.optimizer).plan(tuple(store.entries[key].backing.shape), spec.optimizer)
                 plan.validate_execution(store.device.type, cpu_offload=cpu_optimizer_inputs(spec))
         if self.optimizer_plan is not None:

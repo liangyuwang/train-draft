@@ -7,6 +7,7 @@ from typing import Any, Mapping, Sequence
 
 from ...core.parameter_layout import ParameterPack, parameter_transfer_blocks
 from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout
+from .sliced import SlicedPlan
 from .optimizer_buckets import (
     GROUPED_TRANSFORM, GROUPED_TRANSFORM_INPUT, CpuOptimizerBucket, cpu_adamw_split, plan_cpu_optimizer_work,
 )
@@ -128,6 +129,7 @@ def buffer_slot_layouts(
     parameter_layouts: Sequence[ParameterPack] = (),
     optimizer_task_keys: Sequence[str] = (),
     optimizer_task_plan: Any = None,
+    sliced_plan: SlicedPlan | None = None,
 ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
     """Parameter values are (numel, compute dtype, residency, owner state names).
 
@@ -232,7 +234,7 @@ def buffer_slot_layouts(
             publications_in[bucket.dtype] = max(publications_in.get(bucket.dtype, 0), bucket.numel)
         if not cpu_gradient and not bucket.device_publication:
             publications_out[bucket.dtype] = max(publications_out.get(bucket.dtype, 0), bucket.numel)
-        if bucket.owner_for(rank) == rank:
+        if sliced_plan is None and bucket.owner_for(rank) == rank:
             if any(key in managed for key in bucket.keys):
                 if not all(key in managed for key in bucket.keys):
                     raise ValueError("Optimizer task parameters require independent buckets")
@@ -334,6 +336,10 @@ def buffer_slot_layouts(
             host[group_name] = device[group_name] = (sizes, optimizer_window)
     if gradient_receives:
         host["gradients"] = (gradient_receives, grad_transfer_window)
+    if sliced_plan is not None and sliced_plan.valid_numel(rank):
+        # One update for the entire transfer. The task owns its candidate
+        # direction and two moments until completion, without a staging copy.
+        device["optimizer_task_compute"] = ({"float32": 3 * sliced_plan.valid_numel(rank)}, 1)
     if optimizer_task_plan is not None:
         by_key = {key: bucket for bucket in buckets for key in bucket.keys}
         state_elements = state_slots = direction_elements = compute_elements = 0

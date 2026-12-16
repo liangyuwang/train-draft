@@ -30,6 +30,8 @@ class _StateSnapshots:
 
     def _checkpoint_optimizer_ownership(self) -> dict[str, Any]:
         """Global state-copy identities for local parameters, without native handles."""
+        if self.sliced_plan is not None:
+            raise ValueError("Sliced optimizer storage requires field-aware checkpoints")
         return {
             key: (bucket.owner_rank, tuple(
                 (item.group.name, item.group.kind, item.group.ranks, item.owner_rank)

@@ -76,7 +76,7 @@ _CAPABILITIES = CapabilityCatalog((
         conditions=("Replica groups and global owners match each parameter's placement.",),
         limitations=("Muon and AdamW are implemented with the documented formulas.",
                      "Muon requires complete matrices, including batched matrices.",
-                     "Bucket reduce/broadcast is implemented; reduce-scatter/all-gather is not."),
+                     "The default bucket protocol uses reduce and broadcast."),
         evidence=_tests("tests/test_bucket_store.py") + _tests("tests/test_component_updates.py"),
     ),
     CapabilitySpec(
@@ -94,7 +94,7 @@ _CAPABILITIES = CapabilityCatalog((
         "inspection.training_fields", "implemented",
         "Map logical pieces to transfer buckets, persistent fields and managed optimizer tasks.",
         conditions=("Supply a bucket layout and explicit logical shards for partitioned direct keys.",),
-        limitations=("This read-only projection preserves the whole-parameter storage layout.",
+        limitations=("The optional sliced preview projects valid optimizer intervals onto the base layout.",
                      "Task-owned state follows its declared optimizer geometry."),
         evidence=(_tests("tests/test_field_coordinates.py") + _tests("tests/test_training_field_map.py")
                   + _tests("tests/test_training_preview.py")),
@@ -118,6 +118,17 @@ _CAPABILITIES = CapabilityCatalog((
         limitations=("Internal opt-in for update steps only. No field splitting or padding.",
                      "GPU execution and performance require separate validation."),
         evidence=_tests("tests/test_whole_owner_transfer.py") + _tests("tests/test_whole_owner_transfer_gloo.py"),
+    ),
+    CapabilitySpec(
+        "training.sliced_transfer", "implemented",
+        "Split FP32 AdamW masters and both moments across ranks while retaining full weights and gradients.",
+        conditions=("One stage and one replica group covering all ranks, with every field on the compute device.",
+                    "Use explicit collective bindings and budget the padded transfers.",
+                    "Only valid slices participate in statistics and updates. Empty owners still communicate."),
+        limitations=("Internal update path only. Sliced checkpoint recovery is a separate milestone.",
+                     "GPU execution and performance require separate validation."),
+        evidence=(_tests("tests/test_sliced_preview.py") + _tests("tests/test_sliced_adamw_gloo.py")
+                  + _tests("tests/test_parallel_training_observer.py")),
     ),
     CapabilitySpec(
         "training.optimizer_policy", "implemented",

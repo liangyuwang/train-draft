@@ -14,6 +14,8 @@ replicated across subgroups.
 The internal [Stage 3a transfer](training_sharding.md#whole-owner-transfer)
 uses the full replica group with one equal-size bucket per rank. It changes
 the communication schedule while retaining the same storage ownership.
+The [Stage 3b path](training_sharding.md#sliced-adamw) also splits the
+master and both AdamW moments inside a parameter when a cut crosses it.
 
 The parameter replica group continues to identify every copy of the same logical
 parameter. It determines which gradient contributions form the update. Optimizer

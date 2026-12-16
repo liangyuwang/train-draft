@@ -32,6 +32,8 @@ The internal [whole-owner transfer](../../../docs/training_sharding.md#whole-own
 uses the single-stage joint plan even when the caller omits a pipeline.
 Its certificate includes an optimizer recipe digest. Warm admission checks
 the static settings and allows declared runtime controls to vary.
+[Sliced AdamW](../../../docs/training_sharding.md#sliced-adamw) uses the same
+agreement rules and derives ownership from the store's immutable slice plan.
 
 Each phase owns a `StepBehavior`. Runtime `controls` resolve into fresh
 `StepBindings.step_context`; they do not change template identity. All ranks
