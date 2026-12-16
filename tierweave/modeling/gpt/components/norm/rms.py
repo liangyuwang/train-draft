@@ -40,13 +40,23 @@ def rms_norm_formula(hidden, weight, eps):
 
 
 def _rms_inputs(shape, *, eps=1e-5):
-    from ..metrics import rms_metrics
+    from .....core.comparison import logical_bandwidth, token_rate
+
+    def metrics(*, mode, dtype):
+        batch, length, width = shape
+        size = {"float16": 2, "bfloat16": 2, "float32": 4, "float64": 8}[dtype]
+        nbytes = size * (2 * batch * length + 1) * width
+        scope = "Input, output and scale bytes once"
+        if mode == "training":
+            nbytes *= 2
+            scope += " plus their gradients once"
+        return token_rate(batch * length), logical_bandwidth(nbytes, scope)
 
     config = GPTConfig(vocab_size=1, hidden_size=shape[-1], num_heads=1, norm_eps=eps)
     return dict(config=config, state_shapes={"weight": (config.hidden_size,)},
                 formula=lambda hidden, weights: rms_norm_formula(hidden, weights["weight"], eps),
                 parameter_schema="rms_norm.weight.v1", conditions={"eps": eps},
-                metrics=rms_metrics(shape),
+                metrics=metrics,
                 timing_scope="completed local RMSNorm")
 
 

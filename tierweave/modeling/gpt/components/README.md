@@ -35,7 +35,8 @@ identifies the implementation. Both files in `ffn/` use the `mlp` slot.
    backend, modes and important restrictions such as required group handles.
 2. Define operation IDs and shared helpers. Give different equations distinct
    IDs even when they share a file, as GELU and SwiGLU do. For a built-in
-   comparison, keep its independent equation, input factory and declaration here.
+   comparison, keep its independent equation, input factory, declaration
+   and logical work counts here. Composed workloads reuse these counts.
 3. Register each factory alongside its implementation. Document the forward
    arguments, outputs, state ownership and parameter keys in the directory guide.
 4. Update the file index, family exports and [package map](__init__.py).
@@ -46,7 +47,7 @@ identifies the implementation. Both files in `ffn/` use the `mlp` slot.
 | [registry.py](registry.py) | `register_component`, `get_component_info`, `list_components`, selection and explicit contract binding |
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
-| [declarations.py](declarations.py) | Shared lazy comparison inputs for distributed and low-precision components |
+| [declarations.py](declarations.py) | Lazy comparison inputs and shared conversion of logical multiply-add counts to rates |
 | [parallel_inputs.py](parallel_inputs.py) | Complete distributed module comparisons with shared communication bindings and rank-local projections |
 | [parallel_linear.py](parallel_linear.py) | Native replicated-token TP reduction adjoints and official PyTorch TP projection hooks over local parameter storage |
 | [utils.py](utils.py) | Shared tensor/group guards, floating/prequantized linear construction and scoped component-kernel bindings |
@@ -189,6 +190,8 @@ without tensor allocation, device probes or optional kernels.
 | Optional `check_candidate` | Called as `check_candidate(name, torch)` for registered modules on the selected device. Return `None` to proceed or a pair of `"not_applicable"` or `"unavailable"` and a reason. |
 | Optional `weight_scale`, `output_shape` | Scalar or per-key scale for generated weights, and an explicit result shape when it differs from the activation shape. |
 | Optional `index_dtype`, `index_limit` | Generate integer indices in `[0, index_limit)` with `int32` or `int64` for lookup inputs. |
+| Optional `metrics` | Return [metric declarations](../../../../docs/benchmark_metrics.md) for the logical operation given `mode` and `dtype`. Share the counts across implementations and layouts. |
+| Optional `describe_operands` | Derive metadata from logical inputs and weights during benchmark preparation, before timing. |
 
 With timed verification, the independent equation checks the reference.
 Each candidate is compared against the reference on identical inputs,

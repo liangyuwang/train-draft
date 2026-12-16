@@ -55,9 +55,9 @@ from functools import partial
 from typing import Any, Callable, Mapping
 
 from ...config import ComponentFactory, GPTConfig
-from .dense import dense_formula, dense_functional, dense_state_shapes, gelu_mlp, swiglu_mlp
+from .dense import dense_formula, dense_functional, dense_macs, dense_state_shapes, gelu_mlp, swiglu_mlp
 from ..contracts import ComponentCommunication, ComponentContract
-from ..declarations import low_precision_comparison, parallel_inputs
+from ..declarations import low_precision_comparison, matmul_metrics, parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import ComponentBenchmark, ComponentComparison, register_component, resolve_components, use_components
 from .....communication.binding import bind_communication
@@ -112,10 +112,15 @@ def build_local_moe(config: GPTConfig, *, num_experts: int, top_k: int,
     return declare_composed_forward_rng(module, module.experts.values())
 
 
+def moe_macs(shape, intermediate_size, activation, *, num_experts, top_k):
+    """Count the router and selected expert projections, excluding padded routes."""
+    batch, length, width = shape
+    router = batch * length * width * num_experts
+    return router + top_k * dense_macs(shape, intermediate_size, activation)
+
+
 def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
     """Compare sparse dispatch with all-expert evaluation and an independent dense gate formula."""
-    from ..metrics import ffn_macs, matmul_metrics
-
     batch, length, width = shape
     _validate_local_routing(num_experts, top_k)
     config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, num_heads=1, hidden_size=width,
@@ -184,6 +189,7 @@ def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
 
         return construct(builder)
 
+    work = moe_macs(shape, config.intermediate_size, activation, num_experts=num_experts, top_k=top_k)
     return dict(
         config=config, functional=functional, formula=formula, local_modules={"routed": routed},
         describe_operands=describe_operands, build_module=build_module, check_candidate=check_candidate,
@@ -195,8 +201,7 @@ def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
         conditions={"activation": activation, "num_experts": num_experts, "top_k": top_k,
                     "intermediate_size": config.intermediate_size, "bias": bias, "routing": "selected_softmax",
                     "expert_parallel": False, "token_dropping": False, "auxiliary_loss": False},
-        metrics=matmul_metrics(shape, ffn_macs(shape, config.intermediate_size, activation,
-                                               num_experts=num_experts, top_k=top_k), "router and selected experts"),
+        metrics=partial(matmul_metrics, shape, work, "router and selected experts"),
         timing_scope="completed local MoE",
         timing_suffix=" including routing, expert computation, combination and any standalone packing",
     )
@@ -976,7 +981,7 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
 
 __all__ = ("build_local_moe", "build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
            "build_deep_ep_deepgemm_moe", "build_flash_comm_moe", "flashinfer_fp8_moe", "flashinfer_nvfp4_moe",
-           "flashinfer_fp8_quantized_moe", "flashinfer_nvfp4_quantized_moe")
+           "flashinfer_fp8_quantized_moe", "flashinfer_nvfp4_quantized_moe", "moe_macs")
 
 
 @register_component(

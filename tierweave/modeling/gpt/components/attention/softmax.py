@@ -80,7 +80,7 @@ from .....core.tensors import TensorSpec
 from .....communication.binding import BoundCommunication, bind_communication
 from .....communication.backends.torch_distributed import group_device
 from ..contracts import ComponentCommunication
-from ..declarations import low_precision_comparison, parallel_inputs
+from ..declarations import low_precision_comparison, matmul_metrics, parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import BenchmarkExemption, ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (
@@ -184,10 +184,21 @@ def attention_formula(hidden, weights, *, num_heads):
     return linear(attended, weights["projection.weight"], weights.get("projection.bias"))
 
 
-def _causal_inputs(shape, *, num_heads=4, bias=True):
-    from ..metrics import attention_metrics
+def attention_macs(shape, history_length=0):
+    """QKV and O for new queries, plus QK and PV over visible causal pairs."""
+    batch, length, width = shape
+    pairs = history_length * length + length * (length + 1) // 2
+    return batch * width * (4 * length * width + 2 * pairs)
 
-    _, length, width = shape
+
+def _causal_inputs(shape, *, num_heads=4, bias=True):
+    batch, length, width = shape
+
+    def metrics(*, mode, dtype, history_length=0):
+        queries = batch, length - history_length, width
+        work = attention_macs(queries, history_length)
+        return matmul_metrics(queries, work, "QKV, output and visible causal QK/PV", mode=mode)
+
     config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, hidden_size=width,
                        num_heads=num_heads, bias=bias, dropout=0.0)
     return dict(config=config, state_shapes=attention_state_shapes(config), weight_scale=width ** -0.5,
@@ -197,7 +208,7 @@ def _causal_inputs(shape, *, num_heads=4, bias=True):
                 parameter_layout_recipe="attention.qkv_projection.direct.v1",
                 conditions={"num_heads": num_heads, "bias": bias, "dropout": config.dropout,
                             "causal": True, "cache": False},
-                metrics=attention_metrics(shape),
+                metrics=metrics,
                 timing_scope="completed local full-sequence causal attention")
 
 
@@ -1423,5 +1434,5 @@ __all__ = ("auto_attention", "sdpa_attention", "eager_attention", "flash_attenti
            "flashinfer_fp8_attention", "flashinfer_nvfp4_attention",
            "flashinfer_fp8_quantized_attention", "flashinfer_nvfp4_quantized_attention",
            "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",
-           "build_torch_tensor_parallel_attention", "attention_formula", "attention_state_shapes",
+           "build_torch_tensor_parallel_attention", "attention_formula", "attention_macs", "attention_state_shapes",
            "check_attention_candidate", "attention_reference_tokens")

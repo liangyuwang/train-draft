@@ -70,6 +70,19 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(_amounts(append)["tokens_per_second"], 6)
         self.assertEqual(_amounts(append)["effective_tflops"], 2 * (macs + 6 * 5 * 2 * 8) / 1e12)
 
+    def test_decode_counts_each_block_and_one_vocabulary_projection(self):
+        from examples.benchmarking.workloads._metrics import gpt_metrics
+
+        config = gpt.GPTConfig(vocab_size=32, max_seq_len=5, hidden_size=8, num_heads=2,
+                               num_layers=2, intermediate_size=12)
+        for experts, top_k in ((0, 1), (4, 2)):
+            metrics = gpt_metrics(config, 2, mode="decode", history=4, num_experts=experts, top_k=top_k)
+            amounts = {metric.name: metric.amount for metric in metrics}
+            attention = 2 * (4 * 8**2 + 2 * 5 * 8)
+            ffn = 2 * 8 * (experts + top_k * 2 * 12)
+            self.assertEqual(amounts["tokens_per_second"], 2)
+            self.assertEqual(amounts["effective_tflops"], 2 * (2 * (attention + ffn) + 2 * 8 * 32) / 1e12)
+
     def test_ffn_moe_and_rmsnorm_use_logical_projections_and_boundary_tensors(self):
         options = dict(shape=(2, 3, 8), mode="prefill", intermediate_size=12)
         dense = get_benchmark(gpt, "ffn.dense.gelu").case(**options)

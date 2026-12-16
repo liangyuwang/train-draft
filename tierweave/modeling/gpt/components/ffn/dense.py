@@ -43,7 +43,7 @@ from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from .....communication.binding import bind_communication
 from ..contracts import ComponentCommunication
-from ..declarations import low_precision_comparison, parallel_inputs
+from ..declarations import low_precision_comparison, matmul_metrics, parallel_inputs
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (
@@ -114,9 +114,13 @@ def dense_functional(torch, hidden, weights, activation: str):
     return F.linear(activated, weights["down.weight"], weights.get("down.bias"))
 
 
-def _dense_inputs(shape, activation, intermediate_size, bias):
-    from ..metrics import ffn_macs, matmul_metrics
+def dense_macs(shape, intermediate_size, activation):
+    """Count up and down projections plus the gate for gated activations."""
+    batch, length, width = shape
+    return batch * length * width * intermediate_size * (3 if _gated(activation) else 2)
 
+
+def _dense_inputs(shape, activation, intermediate_size, bias):
     _, length, width = shape
     config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, num_heads=1, hidden_size=width,
                        intermediate_size=intermediate_size, bias=bias)
@@ -133,7 +137,7 @@ def _dense_inputs(shape, activation, intermediate_size, bias):
         parameter_layout_recipe=f"ffn.{activation}.direct.v1",
         state_shapes=dense_state_shapes(config, activation), weight_scale=weight_scale,
         conditions={"activation": activation, "intermediate_size": config.intermediate_size, "bias": bias},
-        metrics=matmul_metrics(shape, ffn_macs(shape, config.intermediate_size, activation), "dense FFN"),
+        metrics=partial(matmul_metrics, shape, dense_macs(shape, config.intermediate_size, activation), "dense FFN"),
         timing_scope="completed local dense FFN",
     )
 
@@ -631,4 +635,4 @@ __all__ = ("gelu_mlp", "swiglu_mlp", "liger_swiglu_mlp", "flashinfer_fp8_gelu_ml
            "flashinfer_nvfp4_gelu_mlp", "flashinfer_nvfp4_swiglu_mlp",
            "flashinfer_fp8_quantized_gelu_mlp", "flashinfer_fp8_quantized_swiglu_mlp",
            "flashinfer_nvfp4_quantized_gelu_mlp", "flashinfer_nvfp4_quantized_swiglu_mlp",
-           "dense_formula", "dense_functional", "dense_state_shapes")
+           "dense_formula", "dense_functional", "dense_macs", "dense_state_shapes")

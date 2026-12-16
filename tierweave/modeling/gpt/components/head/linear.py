@@ -20,13 +20,14 @@ The factory's register_component record owns detailed capabilities.
 """
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
-from ..declarations import low_precision_comparison
+from ..declarations import low_precision_comparison, matmul_metrics
 from ..registry import ComponentBenchmark, register_component
 from ..utils import _get_component_kernel, _prepared_linear, _quantized_contracts, _quantized_linear
 
@@ -34,10 +35,14 @@ from ..utils import _get_component_kernel, _prepared_linear, _quantized_contract
 LINEAR_HEAD_OPERATION = "linear_head.v1"
 
 
+def projection_macs(shape, vocab_size):
+    """Count a full vocabulary projection at each logical token."""
+    batch, length, width = shape
+    return batch * length * width * vocab_size
+
+
 def _linear_head_inputs(shape, *, vocab_size):
     """Compare the full bias-free vocabulary projection with an independent weight."""
-    from ..metrics import matmul_metrics
-
     batch, length, width = shape
     config = GPTConfig(vocab_size=vocab_size, max_seq_len=length, hidden_size=width, num_heads=1, bias=False)
 
@@ -54,7 +59,7 @@ def _linear_head_inputs(shape, *, vocab_size):
         parameter_schema="head.linear_weight.v1", parameter_layout_recipe="head.linear.direct.v1",
         state_shapes={"weight": (vocab_size, width)}, weight_scale=width ** -0.5,
         conditions={"vocab_size": vocab_size, "bias": False},
-        metrics=matmul_metrics(shape, batch * length * width * vocab_size, "vocabulary projection"),
+        metrics=partial(matmul_metrics, shape, projection_macs(shape, vocab_size), "vocabulary projection"),
         timing_scope="completed local vocabulary projection",
     )
 
@@ -182,4 +187,4 @@ def flashinfer_nvfp4_quantized_head(config: GPTConfig, *, output_dtype: str = "b
 
 
 __all__ = ("linear_head", "flashinfer_fp8_head", "flashinfer_nvfp4_head",
-           "flashinfer_fp8_quantized_head", "flashinfer_nvfp4_quantized_head")
+           "flashinfer_fp8_quantized_head", "flashinfer_nvfp4_quantized_head", "projection_macs")

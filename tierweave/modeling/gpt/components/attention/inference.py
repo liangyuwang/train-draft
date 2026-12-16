@@ -1,7 +1,6 @@
 """Local prefill and decode comparison using an injected, invocation-scoped cache."""
 from __future__ import annotations
 
-from ..metrics import attention_metrics
 from ..registry import ComponentTrial
 from ..utils import comparison_operands
 
@@ -126,7 +125,6 @@ def _inference_inputs(*, logical, resources, batch_size, sequence_length, hidden
 
     low = dtype in ("float16", "bfloat16")
     return dict(conditions={"shape": [batch_size, sequence_length, hidden_size], "dropout": 0.0, "causal": True},
-                metrics=attention_metrics((batch_size, sequence_length, hidden_size), history_length)(
-                    mode=mode, dtype=dtype),
+                metrics=recipe["metrics"](mode=mode, dtype=dtype, history_length=history_length),
                 timing_scope="completed local attention forward including any KV writes, excluding prefix and planning",
                 prepare=prepare, rtol=0.03 if low else 3e-4, atol=0.03 if low else 3e-5)

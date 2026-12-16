@@ -3,24 +3,33 @@
 ## Benchmark isolation and performance evaluation
 
 On 2026-12-15, macOS arm64, Python 3.11.10 and PyTorch 2.5.1 CPU with
-one thread per process, the full suite passed 2,962 of 3,013 tests with
-51 skips and no failures. After tightening [historical report validation](../tests/test_benchmark_history.py),
-all 332 focused benchmark and parallel comparison tests passed. Without
-site packages, 36 of 45 focused tests passed and nine skipped. The CLI
-listed all 38 built-in declarations in that environment.
+one thread per process, the full suite passed 2,969 of 3,020 tests with
+51 skips and no failures. All 43 focused component, discovery, metric and
+block tests passed after the final export changes. Without site packages,
+67 of 84 focused tests passed and 17 skipped. The CLI listed all 38
+built-in declarations in that environment.
 
 - [Isolation tests](../tests/test_prepared_module_benchmark.py) checked
   import boundaries and factory identity. A review of changed function
   bodies against `8bf9129` found changes confined to discovery, private
   comparison fixtures and benchmark execution. Ordinary component,
   optimizer and communication calls gained no benchmark checks or probes.
+  Two CPU runs against that revision and the reviewed tree gave identical
+  sequences of 4,891 TierWeave Python calls across GPT construction,
+  training, gradient statistics, AdamW, inference and communication registry
+  queries. Outputs, gradients, update directions and optimizer state matched.
 - [Execution modes](benchmarking.md#execution-modes) passed for all 14 CPU
   built-ins, including an accuracy run with no timed samples. Performance
   and combined runs with one warmup and two samples passed for the same
   14 points and 23 default example points. Each eligible timing received
-  separate resource evidence with `--resources`.
+  separate resource evidence with `--resources`. After moving the logical
+  work counts into the [component families](benchmark_metrics.md#logical-work),
+  the same commands and a stable attention run retained all 125 comparable
+  timings with identical metric definitions and fixed work amounts.
 - Two-rank CPU/Gloo stable runs exercised AllReduce with two selected
   implementations and All-to-All with per-rank resource collection.
+  A two-rank parallel MoE run passed for the functional and expert-parallel
+  implementations and excluded the inference-only variant during training.
   [Timing tests](../tests/test_benchmark_measurement.py) and
   [resource tests](../tests/test_benchmark_resources.py) checked boundaries
   with controlled clocks and simulated CUDA event and allocator interfaces.

@@ -37,19 +37,20 @@ Training steps include all microbatches. Parallel workloads count the global
 logical input once across ranks and exclude duplicated inputs and padding.
 Prefix reuse counts each request's logical prefix and continuation.
 
-[GPT matmul counts](../tierweave/modeling/gpt/components/metrics.py) use
-two FLOPs per multiply-add. The table gives forward multiply-add counts.
+Each GPT family defines its forward multiply-add count alongside its equation.
+The [shared rate calculation](../tierweave/modeling/gpt/components/declarations.py)
+uses two FLOPs per multiply-add.
 Training multiplies these counts by three for the forward, input gradient
 and weight gradient products. The same effective count applies to quantized,
 parallel and floating implementations of a given workload.
 
 | Work | Multiply-adds |
 | --- | --- |
-| Attention QKV and output projections | 4 × B × T × H² |
+| [Attention](../tierweave/modeling/gpt/components/attention/softmax.py) QKV and output projections | 4 × B × T × H² |
 | Causal QK and probability-value products | 2 × B × H × (L × T + T × (T + 1) / 2) |
-| Dense FFN | B × T × H × I × M, with M = 2 for GELU and 3 for SwiGLU |
-| MoE with E experts and K selected experts per token | B × T × H × (E + K × I × M) |
-| Head over V vocabulary entries | B × T × H × V |
+| [Dense FFN](../tierweave/modeling/gpt/components/ffn/dense.py) | B × T × H × I × M, with M = 2 for GELU and 3 for SwiGLU |
+| [MoE](../tierweave/modeling/gpt/components/ffn/moe.py) with E experts and K selected experts per token | B × T × H × (E + K × I × M) |
+| [Head](../tierweave/modeling/gpt/components/head/linear.py) over V vocabulary entries | B × T × H × V |
 
 MoE reports `logical_expert_load` in metadata. The CPU FP32 router on
 the logical fixture gives the assignment count, empty experts, largest
@@ -67,7 +68,8 @@ Optimizer throughput counts parameter elements processed. Accumulation
 counts every contribution. Gradient statistics over raw tensors count all
 gradient elements. Merging partial summaries counts only the summary bytes.
 Logical bandwidth counts the declared input and output tensor bytes once
-each, including both reads and writes for in-place optimizer state. RMSNorm
+each, including both reads and writes for in-place optimizer state.
+[RMSNorm](../tierweave/modeling/gpt/components/norm/rms.py)
 counts activation input, output and scale, plus their gradients during
 training. The metric excludes temporary tensors and extra memory passes.
 

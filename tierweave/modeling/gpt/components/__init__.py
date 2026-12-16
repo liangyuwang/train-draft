@@ -10,6 +10,8 @@ Source map (functional package -> math family -> implementation):
     registry.py   Capability records, registration, queries and use_components.
     contracts.py  Valid mode/precision combinations and logical group requirements.
     precision_recipes.py  Shared declarations used explicitly by family factories.
+    declarations.py  Lazy comparison inputs and shared rate calculations.
+    parallel_inputs.py  Distributed comparison preparation and rank-local projections.
     utils.py      Shared backend loading and input/group validation helpers.
     parallel_linear.py  Official PyTorch TP projections over local parameter storage.
 
