@@ -7,18 +7,34 @@ no defaults, checkpoint formats or public APIs. The [migration plan](#migration-
 defines what to demonstrate before enabling each new path.
 
 **Proposed direction.** Keep one training compiler and one execution graph
-per rank. Let a communication bucket contain several update owners. Store each field
-where its lifetime and capacity requirements permit. Materialize a model or
-optimizer view only for the operations that need it. The selected optimizer
-recipe fixes the mathematics before any distribution decisions.
+per rank. Authors compose Blocks. The planner can split storage inside a
+Block and combine transfers across compatible owners. Resolve the optimizer
+recipe before placement. Materialize a model or optimizer view only while
+its consumers need it.
+
+**Rollout.** Establish a fully device-resident path with offload
+disabled. Preserve whole-bucket ZeRO-1 with pipeline parallelism (PP) and
+virtual pipelines (VPP). Deliver sliced ZeRO-1 on one stage, then extend it
+to PP and VPP. Keep full and hybrid weight sharding on one logical stage.
+Start [scalability checks](#scalability-of-planning-and-certification) with
+the baseline, before introducing new collectives.
 
 - [Current behavior and constraints](#current-behavior-and-constraints)
 - [Planning responsibilities](#planning-responsibilities)
+  - [Block interface](#keep-the-block-interface-simple) and [optional offload](#make-offload-optional)
 - [Layouts and communication](#layouts-and-communication)
+  - [Partition boundaries](#choose-the-cuts-once-per-field) and [strategy comparison](#strategy-choices)
+  - [Design note on distributed values and gradients](distributed_tensor_semantics.md)
+- [Shard groups, replicas and capacity](#shard-groups-replicas-and-capacity)
+- [Unequal blocks and scheduling costs](#unequal-blocks-and-scheduling-costs)
 - [Optimizer selection and execution](#optimizer-selection-and-execution)
 - [Step scheduling and parallel composition](#step-scheduling-and-parallel-composition)
+  - [Composition checks](#composition-checks) and [PP/VPP admission](#preserve-the-pipeline-scheduler)
 - [Checkpoint recovery and inference](#checkpoint-recovery-and-inference)
+- [Scalability of planning and certification](#scalability-of-planning-and-certification)
 - [Migration plan](#migration-plan)
+- [Development sequence and acceptance cases](#development-sequence-and-acceptance-cases)
+  - [Scalability work and test matrix](#scalability-work-and-test-matrix)
 - [Inspection and performance evidence](#inspection-and-performance-evidence)
 - [Design references](#design-references)
 
@@ -46,6 +62,8 @@ updating. Singleton subgroups give replicated optimizer state and local
 publication. Some existing code calls replicated optimizer copies HSDP.
 Here **HSDP** means hybrid sharded data parallelism with *model weights*
 sharded within groups and replicated across groups as well.
+The [example's `optimizer_shard_size`](../examples/training/distribution.py)
+controls optimizer ownership only. Its default uses the full replica group.
 
 Two cases motivate keeping more than one layout.
 
@@ -81,6 +99,53 @@ declared graphs. Inspection reuses training compilation. Keep optimizer math
 out of all three shared mechanisms. Preserve the [training dependency rules](package_structure.md#training-feature-boundaries)
 when passing resolved records into planning.
 
+### Keep the Block interface simple
+
+Use an [invocation](../tierweave/training/compilation/blocks.py) as the
+default point to acquire and release a Block's local compute weights. One
+invocation can already reference keys in multiple buckets. Preserve that
+interface. The following decisions may have different boundaries.
+
+| Unit | What it determines |
+| --- | --- |
+| Block or component | The mathematical operation, parameters and supported layouts |
+| Invocation | When a particular use runs, including its microbatch, stage and replay |
+| Weight materialization group | Which views of one committed version must coexist and when their last reader releases them |
+| Communication bucket | Which payloads share a collective, its participants and its completion |
+| Storage region | Which logical elements of one field a rank stores, where and at what offset |
+| Optimizer unit | Which elements must be processed together to preserve the chosen update |
+
+Represent these decisions in existing records and planning functions where
+possible. A physical arena may span Blocks while each Block gathers its own
+weights separately. Tied uses share a logical identity and update. They can
+have different acquisition times. Avoid per-element graph nodes and per-Block
+process groups when the same participants and protocol can reuse a binding.
+
+### Make offload optional
+
+The [training example](../examples/training/config.py) currently inherits
+[CPU placement for masters and optimizer state](../tierweave/training/policy/options.py)
+when `offload` is omitted. `resident` describes compute weights alone.
+Use `training.offload = []` with no Block overrides and device reduction
+as the explicit reference configuration. Preserve existing configurations
+and resume behavior. A change to implicit defaults needs a separate migration.
+
+Decide which logical regions live on each rank independently of their
+device or host placement. Check the combination against actual backend and
+[placement constraints](cpu_offload.md). With offload disabled, acquire a
+resident view directly or gather from device shards. Do not add host staging
+buffers, transfer tasks, per-step mirror refreshes or fences solely for
+offload. Version checks, communication completion and reader retirement apply
+in either case. Enabling offload adds the required transfers and budgets to
+the same graph.
+
+Account for two existing host costs separately. The [store](../tierweave/training/state/store.py)
+still allocates CPU backing for resident weights, and the [example](../examples/training/README.md)
+initializes a full CPU model per worker. For large sharded runs, plan bounded
+initialization or direct loading of owned regions. A full host model or a
+permanent full mirror must not be required to run FSDP. Include initialization,
+checkpoint staging and steady-state peaks separately in the memory report.
+
 ## Layouts and communication
 
 ### Coordinates and value semantics
@@ -101,6 +166,31 @@ Reuse [ParameterShard](../tierweave/core/parameter_sharding.py) and
 [rectangular pieces](../tierweave/resharding/README.md) for this projection.
 Preserve direct arena views whenever the maps already agree.
 
+### Choose the cuts once per field
+
+Start with the TP-local or expert-local coordinates. Partition a sharded
+field **once** across its DP shard group. A Block determines the initial
+set of uses. Assigning the whole Block to one owner first would artificially
+limit the number of useful owners. Use the same region machinery for
+different cuts and record the chosen boundaries in the plan.
+
+| Cut | First use | Trade-off |
+| --- | --- | --- |
+| Whole parameters or declared optimizer units | Existing owners, complete Muon matrices or explicitly independent heads | Can avoid optimizer exchange. A large indivisible unit sets a lower bound on the busiest owner's load. |
+| Contiguous element intervals | Direct AdamW and the first sharded weight path | Balance valid elements within a compatible group. A cut may cross a key or a matrix row. Project each piece back to that key's logical coordinates. |
+| Per-parameter axis intervals | Later alternative for layout-sensitive kernels or restore | Simpler rectangular views when axes agree. Check alignment, empty ranks, padding and packing cost. |
+
+For example, with two ranks and fields A and B of five and seven elements,
+a contiguous cut of their concatenation gives rank 0 all of A and the first
+element of B. Rank 1 receives the remaining six elements of B. A boundary
+aligned to the two parameters gives five and seven elements. Both plans can
+use a single collective with appropriate packing. Neither changes the keys,
+learning rates or step counters. A flat wire buffer alone says nothing about
+ownership. Prefer cuts within one materialization group initially. Evaluate
+cross-Block cuts only if the savings justify extra packing and lifetime edges.
+
+### Preserve per-axis value semantics
+
 Track whether a value on each participating group is an equal replica
 (`Replicate`), a disjoint region (`Shard`) or a pending reduction
 (`Partial` with a specified operation). Consider a projection split by
@@ -116,9 +206,16 @@ data parallel (FSDP) example only the DP layout changes during model execution.
 
 A pending sum cannot serve as one of several interchangeable copy sources.
 For a replicated output bias, sequence parallelism (SP) can give distinct
-token contributions, while replicated execution can give duplicates. Use the
-[component declaration](module_parallelism.md) to sum the former and count the
-latter once.
+token contributions, while replicated execution can give duplicates. Trace
+each contribution through the [component](module_parallelism.md), adapter
+and store to identify who sums or deduplicates it. Equal forward values
+alone cannot decide the backward rule.
+
+The [design note on distributed values and gradients](distributed_tensor_semantics.md)
+explores `spmd_types` as a model for pairing forward and backward contracts.
+Keep validation separate from scheduling. A mismatch should identify the
+axis and the missing or repeated contribution. Any required redistribution
+must remain explicit in the selected protocol.
 
 Adopt these layout semantics incrementally. The existing [PyTorch TP adapter](../tierweave/modeling/gpt/components/parallel_linear.py)
 can keep its temporary DTensor views. Their rank-major QKV ordering stays private
@@ -159,6 +256,86 @@ training-level integration for manifests, queue ordering, resource checks,
 backend admission and retirement. Bind only operations required by a group's
 plan. Distinguish native RS from an explicitly
 selected blocking AR-and-slice implementation with an extra input-sized copy.
+
+## Shard groups, replicas and capacity
+
+For each logical region let `D` be the size of its actual replica group
+after model partitioning. Dense weights, a TP slice and a local expert can
+have different `D` on the same job. For the first HSDP implementation,
+require `D = S × R` with `R` equal groups of `S` ranks using identical cuts.
+Gather weights and reduce-scatter gradients within each group. All-reduce
+the corresponding gradient shards across groups before the update. Match
+logical coordinates, dtype, reduction and version in addition to group rank.
+Validate group membership and order before allocation. Reject an invalid
+explicit degree with the affected key and legal choices.
+
+For `D = 1024` and 32 Blocks each contributing 1 GiB of a sharded field,
+the ideal payload below excludes padding, temporary views and other fields.
+
+| Shard degree S | Copies R | Persistent payload per rank | Interpretation for a fully sharded recipe |
+| --- | --- | --- | --- |
+| 1 | 1024 | 32 GiB | Replicated DP when all fields are replicated |
+| 8 | 128 | 4 GiB | HSDP with eight-way sharding |
+| 32 | 32 | 1 GiB | HSDP with one complete copy per 32 ranks |
+| 128 | 8 | 256 MiB | HSDP with 128-way sharding |
+| 1024 | 1 | 32 MiB | FSDP across all replicas |
+
+At fixed `S`, increasing `D` increases the number of copies without further
+reducing per-rank storage. Under whole-Block assignment, even `S = 1024`
+would leave at most 32 owners and at least 1 GiB on the busiest rank. With
+cuts inside each Block, every rank can hold 1 MiB from each Block. Report
+maximum and mean load, idle owners, padding and actual replication. Never
+silently replace a requested split with replication.
+
+For compute weights, the 32 MiB case can still need a 1 GiB TP-local view
+for the current invocation and another for prefetch. Budget the peak union
+of live allocations per physical rank and memory tier. Include gradients,
+activations, optimizer scratch, packing and in-flight transfers. Count shared
+storage once and show unknown workspace separately. If one use exceeds the
+budget, splitting its transfer into smaller calls alone cannot solve it.
+Choose a supported component boundary, TP layout or tiled operation, or
+reject the plan with the required bytes.
+
+## Unequal blocks and scheduling costs
+
+Separate three questions when comparing candidates. Equal-sized shards
+answer only the first one.
+
+| Decision | Inputs to retain | What to compare |
+| --- | --- | --- |
+| Storage placement | Valid bytes per field, copies, alignment, aliasing and overlapping lifetimes | Per-rank persistent and peak live bytes against each capacity |
+| Compute assignment | Forward/backward duration per use, replay, active tokens per expert, optimizer unit shape and host | Slowest stage or rank and the optimizer work remaining after backward |
+| Communication schedule | Earliest producer, first consumer, last reader, participants, startup costs and shared bandwidth | Exposed waits on the critical path, bytes moved and peak temporary storage |
+
+Consider Blocks A, B and C with 128, 1,024 and 256 MiB of compute weights.
+At `S=64`, equal cuts of each Block give every rank `2 + 16 + 4 = 22 MiB`
+of persistent shards. If A and B need separate full views during prefetch,
+those views alone occupy 1,152 MiB. Check that overlap against the budget
+before choosing a prefetch distance.
+
+Suppose gathering B takes 4 ms and can start when A begins computing.
+If A takes 1 ms, B waits at least 3 ms. If A takes 8 ms, that gather could
+be hidden. These are illustrative bounds assuming no contention.
+The same layouts can need different schedules. In pure DP every replica
+still executes its local model. Unequal Blocks alone do not imply uneven
+rank work. PP stage boundaries, uneven token routing and optimizer assignment
+can make execution asymmetric.
+
+Start with one materialization group per compatible set of keys in an
+invocation. Keep the existing [prefetch window](../tierweave/training/compilation/blocks.py)
+and add a live-byte limit. Consider earlier prefetch, separate Attention and
+FFN uses, or a shared transfer for small adjacent uses independently. Require
+compatible participants, wire formats, readiness and release times. Charge
+any extra wait for the last producer and retention through the last reader.
+Keep a conservative unmerged schedule available for comparison.
+
+The [current profiles](../tierweave/training/planning/profiles.py) distinguish
+invocations from unique parameters. [PP estimates](../tierweave/training/planning/placement.py)
+exclude optimizer and DP synchronization. The [virtual planner](../tierweave/training/planning/virtual_pipeline.py)
+also assumes CPU masters and optimizer state. The [example partitioner](../examples/model/nanogpt/model.py)
+divides layers by count. Extend the cost inputs before ranking sharded plans.
+Unknown timings stay unknown. Start with explicit layouts and capacity checks,
+then use measured costs for the target topology to compare feasible plans.
 
 ## Optimizer selection and execution
 
@@ -213,6 +390,18 @@ layout, dtype and scratch. Keep the complete-unit path for algorithms without a
 proven partition rule. Reject unsupported repartitioning before allocation.
 Preserve explicitly eligible CPU, fused, compiled and batched implementations.
 
+The storage owner holds a persistent field and commits its accepted region.
+A compute rank borrows just the operands for its assigned phase. Co-locate
+them when that avoids exchange and fits the budget. Balance persistent bytes,
+work per compute rank and transfer costs independently. For instance, FP32
+matrices `[4096, 4096]` and `[1024, 16384]` each use 64 MiB. With equal phase
+counts, the [task planner's work estimate](../tierweave/training/planning/optimizer_tasks.py)
+for whole-matrix Muon scales as element count times the shorter dimension.
+It assigns four times as much work to the square matrix. This ratio is a
+planning estimate. Report actual duration separately. The existing
+[bucket planner](../tierweave/training/planning/buckets.py) requires complete
+optimizer timings to select `compute_seconds` balancing.
+
 **AdamW.** After gradient acceptance and any clipping, the master and two
 moments can update at matching element offsets. A flat transfer may cross
 parameter boundaries. Preserve each member's effective settings and update
@@ -251,8 +440,8 @@ selected orthogonalization method.
 
 1. **Acquire.** Start from committed version `v`. Use the invocation's declared
    keys to prefetch or gather the model's *local* compute view. Reuse it for
-   compatible readers of that version. Reserve host and device slots before
-   issuing transfers. Keep resident direct views when possible.
+   compatible readers of that version. Reserve only the slots on the selected
+   transfer route. Keep resident direct views when possible.
 2. **Use and release.** [Recompute](activation_policy.md#weight-lifetime-and-prefetch-safety)
    may release after forward and reacquire `v` with the same physical view and
    replay semantics. The [retain adapter](../tierweave/training/adapters/functional.py)
@@ -286,19 +475,48 @@ further communication. There is no general rollback guarantee.
 
 ### Composition checks
 
+**Admit combinations explicitly.** Reuse the model's parameter projections,
+communication adapters and stage assignments. Keep module participants,
+parameter replicas, shard groups and optimizer compute groups distinct.
+For each new group, [trace its topology and binding](component_backends.md#trace-a-components-communication-groups)
+and check its ordered calls in both preview and execution preparation.
+
 | Combination | Reuse | Additional proof required |
 | --- | --- | --- |
 | TP and SP | Model projections, disjoint QKV ranges, token partitioning | Reconstruct the TP-local model view. Validate contributions independently of any cross-TP optimizer assembly. |
 | EP | Expert routing, global expert keys and physical packs | Reduce only matching experts. Account separately for dense/router parameters. Ranks with zero routed tokens must follow the agreed protocol. |
 | Context parallelism (CP) | Component attention and context groups | Distinguish independent token contributions from already reduced values. Declare whether CP participates in weight sharding. |
-| Pipeline parallelism (PP) and virtual chunks | Existing stage schedule, activation slots and reader tracking | Insert AG/RS into the joint order with point-to-point transfers. Budget reuse per stage and microbatch. Keep current cross-stage and cross-chunk sharing restrictions until an explicit protocol exists. |
-| HSDP | Subgroup ownership, canonical statistics and replica checks | Bind each replica reduction to the same logical shard. Agree on computation and precision for replicated state, including nonuniform layouts. |
+| Whole-bucket ZeRO-1 with PP/VPP | Existing scheduling, activation slots and reader tracking | Preserve the existing subgroup, publication and commit behavior as a regression baseline. |
+| Sliced ZeRO-1 with PP/VPP | Full compute weights throughout a step | After single-stage recovery works, admit PP and then VPP separately. Keep each transfer within one logical stage and replica group. |
+| FSDP or HSDP with PP/VPP | Keep stage identities and physical-rank budgets in the layout | Initially reject multiple logical stages. Multi-stage support is deferred until a workload justifies it. |
+| Single-stage HSDP | Subgroup ownership, canonical statistics and replica checks | Bind each replica reduction to the same logical shard. Require identical cuts and compatible computation and precision across copies. |
 | CPU offload | Per-component placement, CPU domains and bounded slots | Intersect accumulation domains, replica groups, shard subgroups and logical regions. Distinguish memory location, communication representative and update owner. |
 
-For example, retaining a gathered block across pipeline uses can avoid
-repeated AG but increases live bytes. Compare the next use with the
-[actual stage schedule](../tierweave/training/engine/phases.py), active
-readers and budget. Make this choice per stage and materialization group.
+### Preserve the pipeline scheduler
+
+For sliced ZeRO-1 with full accumulation, RS can follow a chunk's last
+contribution. Publishing updated replicas via AG must still wait for the
+old readers and shared arena dependencies of all affected local chunks.
+Keep the final commit fence, shared physical-rank windows and current
+restrictions on cross-stage and cross-chunk ties. A rank hosting two chunks
+does not make their buckets interchangeable.
+
+Share the rules that describe participants, payloads, owner synchronization
+and local-only publication. Keep [joint ordering](../tierweave/training/compilation/joint.py)
+responsible for issue order alongside P2P and module calls. Keep the
+[local builder](../tierweave/training/compilation/updates.py) responsible for
+actual gradient readiness, readers and completion. Compare the manifest of
+the [lowered step](../tierweave/training/compilation/step.py) with the global
+plan independently. Preserve the existing PP/VPP algorithms.
+
+FSDP may need to gather a view before each use and reduce each microbatch.
+For the first release, require one [logical stage](../tierweave/core/pipeline_layout.py)
+(physical stages times virtual chunks) for FSDP and HSDP. Enforce this at
+strategy admission. A single-stage [engine](../tierweave/training/engine/engine.py)
+can construct a `PipelineConfig` for communicating components, so its presence
+alone cannot determine eligibility. Keep the representation stage-aware.
+Any future extension needs a joint order for gathers, per-use gradients
+and P2P, with bounded live views under the actual interleaved schedule.
 
 ### Enable overlap only where the graph permits it
 
@@ -311,12 +529,6 @@ Any relaxation must preserve participant progress, slot reuse, old readers
 and publication order. Treat native coalescing as a separate decision with
 its own completion boundary. Bind declared [shared resources](resource_topology.md#contention-admission)
 for communication and offload even when they use different streams.
-
-For repeated steps, evaluate a compact agreement on an already certified
-plan and changing control values. Preserve version, phase, capability,
-error and cache-generation checks across ranks. Keep a diagnostic path for
-mismatches. Measure control-plane cost separately before changing the
-[per-step exchange](../tierweave/training/engine/communication.py).
 
 ## Checkpoint recovery and inference
 
@@ -337,6 +549,14 @@ be legal. Changing whole-matrix to headwise Muon requires an explicit algorithm
 conversion. Validate coverage and replica consistency before writes. Version
 new descriptors and state exactly which previous formats they can read.
 
+The current [checkpoint region](../tierweave/training/checkpointing/resharding/contracts.py)
+uses ordered intervals on a single axis. A flat cut after element eight of
+a row-major `[5, 3]` tensor gives the first rank two rows and two elements
+of the third row. Project it into two rectangles with shapes `[2, 3]` and
+`[1, 2]`. Map both through any earlier TP ranges and store valid field
+coordinates independently of the full replica used by the model. Exercise
+the inverse mapping on restore and export before admitting this cut.
+
 For [weight handoff](../tierweave/orchestration/README.md), extend the
 [training source](../tierweave/training/engine/weight_source.py) to project
 DP fragments through TP coordinates. Export only authoritative committed
@@ -345,6 +565,53 @@ Use bounded rectangular transfers to the target store, allowing a different
 inference topology without first assembling the whole model on a source rank.
 Keep request and KV state in inference. The training FSDP schedule ends at
 this boundary.
+
+## Scalability of planning and certification
+
+Track the cost of deciding and verifying a plan separately from moving
+model data. A small shard group can run inside a large training world.
+Reducing `S` limits the scope of some data collectives. It does not shrink
+the current world-wide control group.
+
+### Current costs visible in source
+
+| When | What the code does | What to count |
+| --- | --- | --- |
+| Setup | [Process group setup](../tierweave/runtime/distributed.py) agrees on the group registry. [Training preview](../tierweave/training/inspection/preview.py) can compile descriptions across ranks without model tensors. | Group count, membership entries, rank templates, graph nodes and edges, plan bytes and setup memory |
+| First certification or changed generation | [`_certify_pipeline`](../tierweave/training/engine/communication.py) gathers every rank's certificate, communication manifest and graph description with Gloo. Each rank [validates the combined graph](../tierweave/compiler/validation.py). | Serialized bytes by field and rank, duplicate descriptions, validation work and time to first step |
+| Repeated steps | [`_select_distributed_plan`](../tierweave/training/engine/communication.py) still exchanges version, phase, microbatch count, controls, capabilities, errors and cache generation. The standard [communicator](../tierweave/runtime/distributed.py) caches a 32-byte digest for the implementation selection field. | Total control packet bytes, agreement latency and reason for any new certification. Account for [optional coalescing negotiation](../tierweave/training/engine/coalescing.py) separately. |
+
+For `P` training ranks and serialized certification packets of size `m_i`,
+each rank receives the logical contents of `sum(m_i)` bytes. Across all
+recipients this is `P × sum(m_i)`, or `P² × M` for mean packet size `M`.
+Measure how `M` changes with topology and model size. This counts logical
+copies. Network traffic, peak host memory and elapsed time require separate
+observations. A warm cache hit skips the full graph exchange when the
+certification generation agrees.
+
+The [manifest validator](../tierweave/core/communication.py) currently
+enumerates every pair in each group for point-to-point (P2P) matching and
+rescans both call lists. For `g` group members with `C` calls per rank this
+loop examines `g × (g − 1) × C` records. With 1,024 ranks and 100 calls each,
+that is 523,776 pairs and 104,755,200 record visits even without P2P.
+This source-level count covers one validation pass. The all-to-all split
+checks still need to verify every declared source and destination.
+
+### Preserve correctness as the world grows
+
+Retain the full validator as a reference. A plan may share structure across
+ranks while differing in shard coordinates, owner tasks, expert routes,
+queues or reader dependencies. Preserve rank-local launch and completion
+edges. Merge collective completions only for matching groups and ordinals.
+Check global cycles, missing peers, collective order, resource lifetimes
+and the final commit. Never infer equivalence from DP membership alone.
+
+Include resolved optimizer units, field maps, placement, participant order
+and communication selections in the relevant plan identities. A change
+must invalidate affected cached plans, slots and bindings. Preserve per-step
+agreement on dynamic controls and error propagation. A cache hit on one
+rank cannot authorize a step on its own. Keep a diagnostic path that names
+the differing ranks, keys, operations and generations.
 
 ## Migration plan
 
@@ -357,18 +624,220 @@ with the parameter, region, group and reason.
 
 | Stage | Deliverable | Acceptance before expanding support |
 | --- | --- | --- |
-| 0. Capture invariants | Describe current DP, whole-bucket ZeRO-1 and replicated optimizer cases with the existing compiler. Record representative logical reference updates. | Cover tied uses, mixed residency, direct and managed updates, nonfinite rejection and a successful no-update step. Separate declared behavior from executed evidence. |
+| 0. Capture invariants | Record current DP and whole-bucket ZeRO-1 behavior, including PP/VPP. Add an explicit all-device control and start the scalability work below. | Cover tied uses, mixed placement, direct and managed updates, nonfinite rejection, no-update steps and current plan sizes. |
 | 1. Resolve optimizer policy | Move name matching ahead of planning. Keep today's example behavior as an explicit recipe. | Same-shaped keys can select different algorithms and schedules. Changing TP or PP preserves assignments. Reject conflicting aliases. Round-trip resolved settings and controls. |
-| 2. Describe field regions | Project current layouts through explicit region maps first. Add multiple owner segments per transfer, independent field geometry and canonical export mappings. | Existing cases retain direct views, numerical units, CPU sharing and publication semantics. Reject gaps, illegal overlaps, stale copies and padding in a logical field. Verify disjoint QKV mapping. |
-| 3. Enable sliced ZeRO-1 | Integrate AG/RS only for groups and backends that support the selected operations. Start with resident, direct AdamW. Extend to declared mixed placements. | Verify the large embedding case, uneven and empty segments, exact-once norm accounting, reference updates, publication and restore under a changed DP degree. Charge every staging slot. |
+| 2. Prepare regions and collectives | Project existing layouts through explicit field maps. Admit AG and RS per route. | Retain direct views, numerical units, CPU sharing and publication semantics. Check disjoint QKV ranges, gaps, overlaps, padding and incompatible collective declarations. |
+| 3. Enable sliced ZeRO-1 | Start with direct AdamW on device. After recovery, extend to PP then VPP. Validate mixed placement independently. | Verify large, uneven and empty segments, exact-once norm accounting, publication, changed-DP restore, joint ordering and shared stage budgets. |
 | 4. Separate Muon state and compute | Retain local and whole-host paths. Add bounded redistribution of split units and return directions to local masters. | Compare whole and headwise recipes separately with their matching unsharded references. Check mixed AdamW/Muon, aligned units without optimizer traffic, split heads, shape scaling, candidate retirement and momentum restore. |
 | 5. Bound weight lifetimes | Introduce FSDP first on one stage with recompute. Add shard accumulation and compare retaining versus reacquiring a view. | Validate several microbatches, repeated uses, reader lifetimes, a complete save/resume and delivery to an independently laid out inference store. Reject premature release under retain. |
-| 6. Compose and optimize | Add HSDP replica synchronization, PP and virtual chunks incrementally. Exercise TP, SP, CP and EP intersections before enabling each combination. | Certify joint ordering, stage-specific memory bounds and replica agreement. Check empty expert routes, failure retirement, resumed updates and held-out workloads before adopting scheduling changes. |
+| 6. Compose and optimize | Add single-stage HSDP and validate TP, SP, CP and EP combinations individually. Evaluate scheduling choices on unequal Blocks. | Check replica agreement, empty expert routes, bounded views, failure retirement and resumed updates. Keep multi-stage FSDP/HSDP outside the release scope. |
+| Scalability, starting at 0 | Measure plan size and validation work. Eliminate redundant local scans before evaluating distributed protocol changes. | Preserve validation results on small and asymmetric plans. Track cold and warm costs separately as the rank count grows. |
 
 Stages 1 and 2 can proceed independently against the stage 0 cases.
-Direct AdamW can exercise stage 5 after stage 3. A claim of sharded Muon
-support also requires stage 4. ZeRO-2 is a possible consequence of the
-gradient lifetime choices, with its own validation before exposure.
+Sliced ZeRO-1 with PP/VPP, mixed placement, sharded Muon and single-stage
+FSDP can proceed independently after 3c. Combining sharded Muon with FSDP
+requires both 4 and 5. ZeRO-2 is a possible consequence of the gradient
+lifetime choices, with its own validation before exposure.
+
+## Development sequence and acceptance cases
+
+**Proposed work.** Start with one regression change. Name selection can ship
+on the current store while field mapping and collective support progress
+independently. The first distributed milestone is a complete AdamW step with
+two owners sharing one transfer group. Numbers refer to the migration stages.
+
+```mermaid
+flowchart TD
+    B["0. Regression cases"] --> N["1a–1c. Name rules and schedules"]
+    B --> Q["Scale checks and validator changes"]
+    B --> L["2a. Field coordinates"]
+    B --> C["2b. Collective admission"]
+    L --> T["3a. Whole owners share a transfer"]
+    C --> T
+    T --> S["3b–3c. Sliced AdamW and restore"]
+    S --> P["3d. Sliced ZeRO-1 with PP then VPP"]
+    S --> O["3e. Optional mixed placement"]
+    S --> M["4. Sharded Muon state"]
+    S --> F["5a–5b. FSDP with AdamW"]
+    F --> H["6. Single-stage HSDP and model parallelism"]
+    F --> J["FSDP with sharded Muon"]
+    M --> J
+```
+
+Keep each new strategy opt-in. Preserve an unchanged whole-bucket configuration
+and a compatible checkpoint for comparison and recovery. Switching layouts
+requires a validated restore. Never retry a failed collective in place with
+a different strategy.
+
+### 0. Establish a reference that can detect the wrong policy or layout
+
+Extend the existing [parallel training checks](../tests/test_parallel_training_benchmark.py)
+and [four-rank subgroup cases](../tests/test_optimizer_sharding_training.py).
+Keep the [two-rank workloads](../examples/benchmarking/parallel_training.json)
+`training_dp` and `training_optimizer_replication` unchanged as controls.
+Use explicit expected assignments in a small test. The
+[dense comparison](../examples/benchmarking/workloads/parallel_training.py)
+also calls `optimizer_configs`, so a policy error can affect both sides.
+
+Run two accepted updates from a fixed initial state with two microbatches
+per update. Compare logical gradients, clipping, published weights, masters,
+moments, update counts and versions. Include two same-shaped matrices with
+different decay settings and a tied parameter used twice. In separate cases
+exercise [nonfinite rejection](../tests/test_hybrid_updates.py) and a
+[successful no-update step](../tests/test_step_behavior_distributed.py).
+The former cannot commit optimizer writes. The latter advances the published
+version while retaining both moments and the update count. This change leaves
+production paths and defaults untouched.
+
+Keep existing [ZeRO-1 subgroup integration](../tests/test_optimizer_shard_integration.py)
+with ordinary and virtual stages in the regression set. Verify the order of
+owner synchronization relative to subsequent reductions and [reader and
+publication fences](../tests/test_gradient_communication_order.py). Compare
+the inherited example placement with a separate `offload=[]` run. Record
+actual host allocations in each. Check [device publication](../tests/test_device_publication.py)
+and [transfer slot sizes](../tests/test_component_buffers.py) independently.
+CPU/Gloo can exercise the logical device path without establishing GPU costs.
+
+### 1. Deliver name selection on today's storage
+
+| Change | Implementation boundary | Evidence to merge |
+| --- | --- | --- |
+| 1a. Preserve the existing recipe | In [model construction](../examples/training/distribution.py), collect all names including aliases before model partitioning. In [session setup](../examples/training/session.py), derive optimizer settings and matrix units together from logical names and shapes. | [Existing nanoGPT updates](../tests/test_nanogpt_training.py) still match. The current two-dimensional router still selects Muon in Muon mode. Tied embedding and head have one update. Old default checkpoints resume. |
+| 1b. Add explicit overrides | Resolve [name rules](#resolve-names-once-before-placement) in [policy](../tierweave/training/policy/README.md). Expose the winning rule in inspection. Pass only managed units to the optimizer task planner. | Select AdamW for the router and Muon for a same-shaped matrix. Reject alias conflicts. Check TP, PP and EP with a rank that sees no local match. Agree on the metadata exchange across ranks even with a default of AdamW and a single Muon override. Reject conflicting declarations before merging rank records. |
+| 1c. Bind group schedules | Connect the resolved controls to [training](../examples/training/train.py), [GRPO](../examples/grpo/policy.py) and [OPD](../examples/opd/policy.py). Preserve `optimizer.lr` and the [resume signature](../examples/training/config.py) when no overrides are supplied. | Vary one group's learning rate on a warm plan. Verify the next update after restore and [controls on a compute rank without local weights](../tests/test_optimizer_runtime_distributed.py). |
+
+### 2. Prepare two independent changes for distributed execution
+
+**2a. Describe existing fields before splitting them.** Project the current
+[bucket plan](../tierweave/training/planning/buckets.py) and
+[persistent regions](../tierweave/training/state/layout.py) into a read-only
+map used by [inspection](../tierweave/training/inspection/README.md). Trace a
+logical key through its TP ranges, local offsets, field owners and transfer
+order. Preserve the existing direct views and default plan signatures.
+Test the [disjoint QKV example](#coordinates-and-value-semantics) in both
+directions. Reject holes, overlaps and padding exposed as data. Keep the
+current placement checks until each consumer can handle multiple regions.
+Use the five- and seven-element [boundary case](#choose-the-cuts-once-per-field)
+to distinguish a cut across keys from equal splits inside each parameter.
+Check one compatible Block containing two buckets, and two Blocks sharing
+an arena with independent materialization times.
+
+**2b. Admit AG and RS per group.** Extend [manifest validation](../tierweave/core/communication.py)
+and [runtime binding](../tierweave/runtime/distributed.py) together. Verify
+input/output sizes, rank order, reduction, queue order and buffer retirement.
+Today the runtime binds a fixed operation set and requires asynchronous
+submission. Request `all_gather_into_tensor` and `reduce_scatter` only on
+routes that use them. For CPU/Gloo, explicitly admit the synchronous
+[`torch_all_reduce_slice`](../tierweave/communication/collectives/reduce_scatter.py)
+and [`torch_all_gather_concat`](../tierweave/communication/collectives/all_gather.py)
+reference path. Budget the RS input clone. Keep async completion checks on
+asynchronous routes. Verify that an unrelated group can still initialize
+without RS and that mismatched manifests fail before submission.
+
+### 3. Prove ownership and storage separately
+
+Join 2a and 2b on two CPU/Gloo ranks. Use FP32 compute weights, gradients,
+masters and both AdamW moments on the compute device, one stage, full gradient
+accumulation and one transfer group. Disable offload explicitly.
+The counts below describe logical collectives for that group per accepted
+update, excluding statistics, control traffic and diagnostic reads.
+
+| Change | Smallest useful case | Expected result |
+| --- | --- | --- |
+| 3a. Share communication across whole owners | Two `[2, 3]` weights in separate update buckets, one owned by each rank. Combine their transfers in [update lowering](../tierweave/training/compilation/updates.py). | One RS after the last contribution, two independent owner updates, one AG to publish. Preserve each key's settings. Persistent ownership and checkpoint geometry stay unchanged. |
+| 3b. Split fields | One `[5, 3]` weight. Send eight elements per rank. The two ranks own eight and seven valid elements respectively. Also cut a transfer across two keys with distinct settings. | Shard masters and both moments in the [store](../tierweave/training/state/store.py). Exclude padding from statistics, updates and logical persistence. Reconstruct 15 compute elements per replica. Repeat with an empty owner and check its participation. |
+| 3c. Recover a sliced run | Extend [checkpoint descriptors](../tierweave/training/checkpointing/store.py) and [resharded restore](../tierweave/training/checkpointing/resharding/README.md). Save after update two, load on the same layout and separately into a one-rank target. | Both third updates match uninterrupted execution. Strict restore rejects changed geometry. Explicit redistribution rejects missing regions, inconsistent counters and mismatched replicas before writing. |
+
+For 3b, also compile the [large embedding case](#current-behavior-and-constraints)
+without allocating tensors. Expect 384 MiB of FP32 master and moment payload
+per rank at DP eight. Report padding, staging and the full gradient separately.
+Update the [benchmark observer](../examples/benchmarking/workloads/parallel_training.py)
+to compare each field at its own coordinates. It currently assumes one
+`entry.spec.owner_rank` and a full local master. Check coverage independently
+so a missing slice cannot disappear from both the result and its reference.
+Keep the new execution internal until 3c passes. Expose it as an explicit
+choice alongside whole-bucket ZeRO-1.
+
+**3d. Sliced ZeRO-1 with PP, then VPP.** Start with two stages and two DP
+ranks per stage. Compare the next update with a single-stage reference.
+Add two virtual chunks per physical rank. Let one chunk reduce while another
+still has readers. Check [per-chunk readiness and publication](../tests/test_virtual_joint_schedule.py),
+P2P order, bounded optimizer windows and the final commit. Inject a missing
+call or wrong group in the local graph and require certification to fail.
+
+**3e. Optional mixed placement.** Move one eligible field at a time. Verify
+[CPU sharing](../tests/test_cpu_bucket_layout.py), copy completion and staging
+budgets. Reject stale transfer work after changing a region or route. Re-run
+the all-device control to detect accidental host traffic. Extend to weight
+shards only after the single-stage FSDP lifecycle is verified.
+
+### 4 and 5. Branch after sliced AdamW
+
+- **4. Muon.** First separate aligned and split units in the
+  [task planner](../tierweave/training/planning/optimizer_tasks.py). Then add
+  the bounded intermediate exchange and return path. The existing
+  [Muon CPU boundary](../tierweave/training/optimizers/muon.py) follows
+  normalization. Sharded momentum needs a distinct exchange point before
+  normalization. Test a mixture of aligned and split heads, a tall whole
+  matrix, rejected candidates and restored momentum against their respective
+  [unit references](../tests/test_headwise_optimizer_training.py).
+- **5a. FSDP with direct AdamW.** Reuse the 3b case with only committed
+  weight shards between uses. With one use per microbatch, immediate release
+  after forward, recomputation and no prefetch, expect four AGs and two RSs
+  for two microbatches. Gather version `v` for forward and backward, accumulate
+  reduced shards, then commit `v+1` without a publication AG. Inspect the
+  [step manifest](../tierweave/training/compilation/step.py) and bound both
+  the full weight view and temporary full gradient. No hidden full persistent
+  backing may survive the step.
+  Verify preview and preparation for an implicit, explicit or engine-created
+  single-stage configuration. Reject both two physical stages and one physical
+  stage with two virtual chunks. Apply this admission check to HSDP as well.
+- **5b. Recovery and reuse.** Check [reader retirement](../tests/test_training_resident_acquire.py)
+  under repeated uses and delayed completion. Reject release of a retained
+  forward lease. Repeat the 3c resume test and project committed shards through
+  the [weight source](../tierweave/training/engine/weight_source.py) into a
+  differently partitioned inference store. Check bounded training initialization
+  from owned regions and report the peak host bytes during restore and handoff.
+  Admit sharded Muon with FSDP only
+  after testing the combined path from 4 and 5.
+
+### 6. Expand one parallel combination at a time
+
+Start after 5b. Each row is a separate integration target.
+
+| Target | First proof |
+| --- | --- |
+| HSDP | Four ranks. AG and RS within `(0,1)` and `(2,3)`. Sum matching gradients across `(0,2)` and `(1,3)`. Check identical committed copies, one contribution per element to the norm and divergence detection. Reject a matching ordinal with mismatched coordinates. Compare `S=1` and `S=D` with their reference updates. |
+| TP/SP, CP, EP | Reuse the [module tests](../tests/test_nanogpt_training_parallel.py). Add one combination at a time. Check disjoint TP ranges, duplicate versus distinct token contributions, and an idle expert with a separate replica group. |
+| Unequal Blocks | Reproduce the [22 MiB shard case](#unequal-blocks-and-scheduling-costs). Vary the order and compute windows. Compare waits and peak live bytes. Disable an infeasible prefetch. Reject a use if the full tensor alone still exceeds the budget after transfer splitting. |
+
+Keep the conservative schedule as a control. Evaluate prefetch, retaining
+views, queue overlap and coalescing independently after correctness. CPU/Gloo
+can establish numerical and ordering evidence. Native asynchronous completion,
+device peak memory and throughput require separate target-device runs using
+the [measurement criteria](#inspection-and-performance-evidence).
+
+### Scalability work and test matrix
+
+Start this work at stage 0. Reuse [metadata-only preview](../tierweave/training/inspection/preview.py)
+and the production validator. Increase case sizes within an explicit host
+budget. Record any uncompiled cases and their limiting resource. The sizes
+below are proposed test inputs, with no implied performance results.
+
+| Change | Evidence and acceptance |
+| --- | --- |
+| Establish the baseline | Vary DP across 1, 8, 64, 256 and 1,024 ranks. Use 32, 80 and 128 Blocks in selected cases. Include equal layers, unequal Blocks, sparse P2P, HSDP and asymmetric expert or optimizer owners. Check the [32-Block arithmetic](#shard-groups-replicas-and-capacity) without allocating tensors. |
+| Reduce local validation work | Index actual P2P peers in call order. Pure DP must enumerate zero P2P pairs. Reuse group membership sets and accumulate [collective completion dependencies](../tierweave/compiler/validation.py) before freezing them. Compare results with the original validator. Retain full all-to-all split checks. |
+| Exercise failures and cache reuse | Cover a missing peer, reversed calls, wrong split, rank-local queue change, cross-rank dependency cycle, stale binding, different certification generations and one rank changing a control. Verify [joint rejection](../tests/test_joint_schedule.py), [queue checks](../tests/test_communication_queues.py) and [cache behavior](../tests/test_training_plan_cache.py). |
+| Evaluate smaller exchanges | With Gloo, compare first certification, a warm hit and forced revalidation. Measure serialized bytes by field, slowest rank time, peak host memory and coordinated error propagation. Preserve local checks and the full diagnostic path. |
+| Scale the protocol if justified | Compare deduplicated rank templates plus explicit differences, a shared validation result or hierarchical exchange against the reference. Check complete cross-group dependencies and failure propagation. Require an improvement on the intended topology without regressing small groups before changing defaults. |
+
+For metadata-only comparisons, record actual call-list visits, unique peer
+pairs, task and edge counts, plan size, planning time and peak host memory.
+Pair those with per-rank field bytes, optimizer work and estimated exposed
+waits. Include the equal-byte [Muon example](#separate-persistent-state-from-temporary-compute)
+and an unknown-time case. Use structural checks for regression tests.
+Keep measured latency and throughput in benchmark reports.
 
 ## Inspection and performance evidence
 
@@ -379,6 +848,8 @@ so a person or agent can trace one logical key to its rule, regions, reduction
 participants, update owners, temporary compute hosts and publication dependencies.
 Show known persistent and peak live bytes by tier, padding, transfer volumes,
 last readers, required staging and unknown workspace separately.
+Report [layout and gradient diagnostics](distributed_tensor_semantics.md#feedback-for-contributors-and-agents)
+separately from graph certification and numerical test results.
 
 Keep optimization outside step execution. Compare candidates for the same
 work, hardware budget, precision and update semantics. A plan identifier
@@ -391,6 +862,7 @@ and label every unmeasured outcome.
 | Evidence | Question it can answer |
 | --- | --- |
 | Metadata compilation and joint validation | Do regions cover the target, do participants agree on order, and do declared resources fit? |
+| Proposed component boundary checks | Do declared inputs and outputs agree on each axis, and does each distinct gradient contribution reach the update exactly once according to the declarations? |
 | Reference and distributed correctness runs | Do logical weights, gradients, states, per-parameter steps, versions and subsequent resumed updates agree within stated precision bounds? |
 | Native execution and failure tests | Do asynchronous transfers and fused kernels complete before reuse, including partial submission or delayed completion? |
 | Completed-step measurements | How do maximum rank time, measured peak memory per tier, packing cost, exposed waits and throughput change on the target topology? |

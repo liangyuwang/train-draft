@@ -28,6 +28,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Adding operators or modules | [Development rule](development/design.md#register-extensions-with-their-owners), [MoE and Attention examples](component_backends.md#when-a-registration-needs-companion-changes) and [communication group checklist](component_backends.md#trace-a-components-communication-groups) |
 | Kernel catalogue, dependencies, modes and capability declarations | [Component backends](component_backends.md) |
 | Logical parameters, physical packing and gradient interpretation | [Parameter layouts](parameter_layouts.md) |
+| Proposed checks for distributed values and gradients | [Lessons from `spmd_types`](distributed_tensor_semantics.md), [TP/SP and MoE examples](distributed_tensor_semantics.md#two-cases-that-distinguish-the-checks) |
 | Storage, computation and communication precision | [Precision](precision.md) |
 | Expert/context parallel computation and backend adapters | [Module parallelism](module_parallelism.md) |
 | Fused operation launch, completion and resource obligations | [Fused operations](fused_operations.md) |
@@ -47,7 +48,8 @@ READMEs locate code; feature documents explain its contracts; the
 | Proposed SSD tier, cold-state priorities and checkpoint boundary | [SSD offload design](ssd_offload.md) (not implemented) |
 | Whole-parameter buckets and arena allocation | [Bucket layout](bucket_layout.md) |
 | Configurable ZeRO-1 ownership groups | [Optimizer sharding](optimizer_sharding.md) |
-| Review the proposed DP, ZeRO-1, FSDP, HSDP and optimizer refactor | [Training sharding design and migration plan](training_sharding.md) |
+| Proposed DP, ZeRO-1, FSDP, HSDP and optimizer refactor | [Architecture and migration](training_sharding.md), [parallel combinations](training_sharding.md#composition-checks) and [development sequence](training_sharding.md#development-sequence-and-acceptance-cases) |
+| Planning and validation at large DP sizes | [Sharding and capacity](training_sharding.md#shard-groups-replicas-and-capacity), [certification costs](training_sharding.md#scalability-of-planning-and-certification) and [proposed test matrix](training_sharding.md#scalability-work-and-test-matrix) |
 | Optimizer algorithms and extension contracts | [Optimizers](optimizers.md) |
 | Profile-based partitioning and placement | [Planning](planning.md) |
 | Ordinary/virtual pipeline composition and transfers | [Pipeline](pipeline.md) |

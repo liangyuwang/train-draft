@@ -80,6 +80,8 @@ the evidence for a decision. Keep validation, resource admission, execution
 and publication under the framework's explicit contracts. Preserve the
 baseline and record enough context to reproduce a decision or revert a
 configuration. Mark unknown costs and unverified capabilities explicitly.
+The [proposed gradient diagnostic](../distributed_tensor_semantics.md#feedback-for-contributors-and-agents)
+shows how to trace a missing reduction to a component, parameter and group.
 
 ## One framework, explicit owners
 
