@@ -692,6 +692,7 @@ def _resource_metadata(
 def compile_training_preview(
     description: TrainingDescription, *, config: EngineConfig = EngineConfig(),
     max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
+    _whole_owner_group: str | None = None,
 ) -> ExecutionPlanPreview:
     """Compile all ranks through TrainingEngine and return inert inspection data.
 
@@ -708,6 +709,13 @@ def compile_training_preview(
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
     policy, fields = _field_metadata(description)
     backend = default_group_backend(description.device_type)
+    selections = {}
+    if _whole_owner_group is not None:
+        # Preview the explicit reference or native pair without probing a device.
+        selections[_whole_owner_group] = {
+            "reduce_scatter": "torch_all_reduce_slice" if backend == "gloo" else "torch_reduce_scatter",
+            "all_gather_into_tensor": "torch_all_gather_concat" if backend == "gloo" else "torch_all_gather_into_tensor",
+        }
     mesh = description.mesh
     pipeline = PipelineConfig(description.boundaries,
         tuple(parameter.placement for parameter in description.parameters), description.gradient_boundaries,
@@ -741,6 +749,7 @@ def compile_training_preview(
                        for rank, calls in resolved_invocations.items()}
     graphs, manifests, resources, coalescing_candidates = {}, {}, [], {}
     update_orders = None
+    transfer = None
     local_cpu = (mesh.world_size == 1 and description.virtual_chunks == 1
                  and description.layout_plan is None and block_plans is None
                  and any(parameter.effective_gradient_reduction_device == "cpu" for parameter in description.parameters))
@@ -754,9 +763,10 @@ def compile_training_preview(
             groups.configure_cpu(description.layout_plan.cpu_communication_plan(), create=False)
         invocations = resolved_invocations[rank.rank]
         engine = TrainingEngine(store, invocations, _NoExecution(), config=config,
-            communicator=None if local_cpu else Communicator(groups),
+            communicator=None if local_cpu else Communicator(groups, implementations=selections),
             pipeline=None if local_cpu else pipeline, parameter_order=description.parameter_order,
-            block_plans=block_plans, scheduling=description.scheduling, behavior=description.behavior)
+            block_plans=block_plans, scheduling=description.scheduling, behavior=description.behavior,
+            _whole_owner_group=_whole_owner_group)
         stage = mesh.stage_of(rank.rank)
         # These objects carry no tensors or model values and cannot leave this
         # compiler adapter. Only the endpoint that consumes a value gets one.
@@ -765,8 +775,9 @@ def compile_training_preview(
                         for _ in range(description.microbatches))
         compiled = engine.compile_step(batches, _loss_metadata if stage == mesh.pp_degree - 1 else None,
                                        capture_external_stream=False)
-        if fields is not None and update_orders is None and compiled.joint_plan is not None:
+        if (fields is not None or selections) and update_orders is None and compiled.joint_plan is not None:
             update_orders = dict(compiled.joint_plan.update_orders)
+            transfer = compiled.joint_plan.whole_owner
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
         coalescing_candidates[str(rank.rank)] = compiled.coalescing_candidates
         resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts(),
@@ -855,6 +866,15 @@ def compile_training_preview(
             "Duration annotations are supplied estimates; physical communication overlap is unmeasured.",
         ),
     }
+    if transfer is not None:
+        metadata["whole_owner_transfer"] = {
+            **transfer.describe(update_orders), "implementations": selections[transfer.group],
+        }
+        # Keep per-bucket lookup available to inspection without assigning
+        # multiple graph tasks to one communication ordinal.
+        for phase in ("reduce", "publish"):
+            for bucket in transfer.buckets:
+                update_orders[f"{phase}/{bucket.id}"] = update_orders[f"{phase}/{transfer.id}"]
     if fields is not None:
         metadata["field_map"] = {**fields.to_dict(), "update_orders": update_orders}
     if policy is not None:

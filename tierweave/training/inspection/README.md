@@ -18,6 +18,8 @@ For [field inspection](../../../docs/bucket_layout.md#inspect-field-coordinates)
 use `TrainingFieldMap(layout, logical_shards=...)` directly or pass an explicit
 `layout_plan` and `include_field_map=True` to `TrainingDescription`.
 The default preview omits this report.
+The [whole-owner transfer](../../../docs/training_sharding.md#whole-owner-transfer)
+has its own report for combined wire offsets, ordinals and scratch limits.
 
 Pass a [resolved optimizer policy](../policy/README.md#resolve-optimizer-names)
 to `TrainingDescription` to include assignments in a preview. Managed storage

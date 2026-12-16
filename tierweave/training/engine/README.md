@@ -28,6 +28,11 @@ and microbatch count. Public capacity descriptions are defensive copies. These
 caches contain metadata only; every step still participates in distributed
 selection and validates live versions, leases and execution ownership.
 
+The internal [whole-owner transfer](../../../docs/training_sharding.md#whole-owner-transfer)
+uses the single-stage joint plan even when the caller omits a pipeline.
+Its certificate includes an optimizer recipe digest. Warm admission checks
+the static settings and allows declared runtime controls to vary.
+
 Each phase owns a `StepBehavior`. Runtime `controls` resolve into fresh
 `StepBindings.step_context`; they do not change template identity. All ranks
 agree on effective values and the schema before execution. The phase's fixed

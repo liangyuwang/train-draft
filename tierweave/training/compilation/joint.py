@@ -20,6 +20,7 @@ from ...core.pipeline_layout import PipelineLayout
 from ...compiler.validation import deterministic_topological_order as _topological
 from .validation import validate_optimizer_ownership
 from .optimizer_tasks import collective_call, collective_schedule, collective_token
+from .whole_owner import WholeOwnerTransfer
 from ..optimizers.distributed import DistributedOptimizerPlan
 
 
@@ -71,6 +72,7 @@ class JointCommunicationPlan:
     global_order: tuple[str, ...]
     communication_nodes: tuple[str, ...]
     block_orders: Mapping[tuple[int, int, str, str], int] = field(default_factory=dict)
+    whole_owner: WholeOwnerTransfer | None = None
 
     @property
     def commit_order(self) -> int:
@@ -137,6 +139,7 @@ def plan_joint_communication(
     block_stages: Mapping[int, Mapping[str, int]] | None = None,
     optimizer_plan: DistributedOptimizerPlan | None = None,
     optimizer_window: int = 2,
+    whole_owner: WholeOwnerTransfer | None = None,
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -150,6 +153,8 @@ def plan_joint_communication(
     share each bucket's reduce/publish ordinal. Ready owner synchronization
     precedes later bucket reductions, while ready PP transfers keep precedence.
     Owners synchronize before statistics or any publication.
+    A whole-owner transfer keeps the original buckets for storage validation
+    and schedules one reduce-scatter and one all-gather for all their keys.
 
     A paired pipeline exchange occupies one ordinal: its constituent transfers
     are posted together and must not acquire sequential completion edges here.
@@ -242,6 +247,8 @@ def plan_joint_communication(
             raise ValueError(f"Parameter {placement.key} spans pipeline stages")
 
     if buckets is None:
+        if whole_owner is not None:
+            raise ValueError("Whole-owner transfers require explicit storage buckets")
         if any(placement.optimizer_owners for placement in placements):
             raise ValueError("Explicit optimizer ownership requires planned buckets from a BucketLayoutPlan")
         buckets = tuple(BucketLayout(
@@ -263,6 +270,22 @@ def plan_joint_communication(
                 bucket.group, bucket.stage, bucket.owner_rank, bucket.dtype, region.shape
             ) or placement.optimizer_owners != bucket.optimizer_owners:
                 raise ValueError(f"Bucket {bucket.id} differs from member placement {region.key}")
+
+    if whole_owner is not None:
+        if not isinstance(whole_owner, WholeOwnerTransfer):
+            raise TypeError("whole_owner must be a WholeOwnerTransfer")
+        if logical_stages != 1 or optimizer_plan is not None:
+            raise ValueError("Whole-owner transfers require one stage and no distributed optimizer plan")
+        group = groups.get(whole_owner.group)
+        if group is None or group.size < 2 or group.size != mesh.world_size or group.ranks != whole_owner.ranks:
+            raise ValueError("Whole-owner rank order must match a replica group covering the world")
+        by_owner = {bucket.owner_rank: bucket for bucket in buckets}
+        if (len(by_owner) != len(buckets)
+                or any(bucket.group != group.name or bucket.optimizer_owners for bucket in buckets)
+                or len({bucket.numel for bucket in buckets}) != 1
+                or tuple(by_owner.get(rank) for rank in group.ranks) != whole_owner.buckets):
+            raise ValueError("Whole-owner transfers must cover one equal-size bucket per rank in the same group")
+    transfers = (whole_owner,) if whole_owner is not None else buckets
 
     logical = dict(pipeline_plan.global_dependencies)
     operations = {node for node in logical
@@ -360,28 +383,25 @@ def plan_joint_communication(
     update_nodes: dict[str, str] = {}
     ready_nodes: dict[str, str] = {}
     previous_publication: str | None = None
-    for index, bucket in enumerate(buckets):
-        key = bucket.id
+    for index, transfer in enumerate(transfers):
+        key = transfer.id
         reduction = f"reduce/{key}"
-        # The abstract PP graph exposes stage boundaries. Every bucket member
-        # contributes a prerequisite here; the lowered rank graph additionally
-        # certifies its actual final gradient contribution and reader releases.
-        dependencies[reduction] = tuple(dict.fromkeys(
-            last_backward(rank, registry[member].stage)
-            for member in bucket.keys for rank in groups[registry[member].group].ranks
-        ))
+        # All members share the validated group and stage. The abstract graph
+        # needs one boundary per rank. Local lowering still checks every key.
+        stage = registry[transfer.keys[0]].stage
+        dependencies[reduction] = tuple(last_backward(rank, stage) for rank in groups[transfer.group].ranks)
         priority[reduction] = (1, 2 * index)
         update_nodes[reduction] = reduction
         ready_nodes[key] = reduction
-        if bucket.owner_group is not None and bucket.owner_group.size > 1:
+        owners = transfer.owner_group if isinstance(transfer, BucketLayout) else None
+        if owners is not None and owners.size > 1:
             synchronization = f"owner_sync/{key}"
             dependencies[synchronization] = (reduction,)
             priority[synchronization] = (1, 2 * index + 1)
             update_nodes[synchronization] = synchronization
             ready_nodes[key] = synchronization
     if statistics:
-        reduction_nodes = tuple(ready_nodes[bucket.id] for bucket in buckets)
-        dependencies["statistics"] = reduction_nodes
+        dependencies["statistics"] = tuple(ready_nodes.values())
         priority["statistics"] = (3, 0)
         update_nodes["statistics"] = "statistics"
     task_schedule = collective_schedule(optimizer_plan, optimizer_window)
@@ -399,8 +419,8 @@ def plan_joint_communication(
         priority[token] = (3, position + 1)
         update_nodes[token] = token
         previous_task = token
-    for index, bucket in enumerate(buckets):
-        key = bucket.id
+    for index, transfer in enumerate(transfers):
+        key = transfer.id
         publication = f"publish/{key}"
         deps = [ready_nodes[key]]
         if statistics:
@@ -408,7 +428,7 @@ def plan_joint_communication(
         if previous_task is not None:
             deps.append(previous_task)
         if virtual_chunks > 1:
-            deps.extend(last_backward(rank, stage) for rank in groups[bucket.group].ranks
+            deps.extend(last_backward(rank, stage) for rank in groups[transfer.group].ranks
                         for stage in layout.stages_for_rank(rank))
         if previous_publication is not None:
             deps.append(previous_publication)
@@ -417,7 +437,7 @@ def plan_joint_communication(
         update_nodes[publication] = publication
         previous_publication = publication
     dependencies["commit"] = tuple(dict.fromkeys(
-        [*(f"publish/{bucket.id}" for bucket in buckets),
+        [*(f"publish/{transfer.id}" for transfer in transfers),
          *(last_backward(rank, stage) for rank in range(mesh.world_size)
            for stage in layout.stages_for_rank(rank))]
     ))
@@ -440,7 +460,12 @@ def plan_joint_communication(
         manifests[rank].append(CommunicationCall(
             assigned[node], contract.group, "fused", (), "fused", fused=contract,
         ))
-    for bucket in buckets:
+    for bucket in transfers:
+        if isinstance(bucket, WholeOwnerTransfer):
+            calls = bucket.calls(update_orders)
+            for rank in bucket.ranks:
+                manifests[rank].extend(calls)
+            continue
         key = bucket.id
         group = groups[bucket.group]
         for rank in group.ranks:
@@ -470,5 +495,5 @@ def plan_joint_communication(
     validate_manifests(mesh.groups(), frozen_manifests)
     return JointCommunicationPlan(
         MappingProxyType(pp_orders), MappingProxyType(update_orders), MappingProxyType(frozen_manifests),
-        MappingProxyType(dependencies), order, communication, MappingProxyType(block_orders),
+        MappingProxyType(dependencies), order, communication, MappingProxyType(block_orders), whole_owner,
     )

@@ -69,7 +69,8 @@ class _PhaseOperations:
         compiled = getattr(self.store, "_optimizer_compile_options", None) is not None
         if signatures is None:
             signatures = self._storage_admission = StorageSignatures(
-                self.store.entries, self.buckets, self.store.rank, compiled_optimizer=compiled)
+                self.store.entries, self.buckets, self.store.rank, compiled_optimizer=compiled,
+                certify_settings=self._whole_owner_group is not None)
         return signatures.read(self.store.entries, optimizer_plan=getattr(self, "optimizer_plan", None),
                                compiled_optimizer=compiled)
 
@@ -89,7 +90,7 @@ class _PhaseOperations:
                 getattr(self.executor, "max_in_flight", None),
                 id(groups), getattr(groups, "mesh", None), getattr(groups, "parallel", None),
                 getattr(self.communicator, "selection_signature", ()),
-                self._mesh, getattr(groups, "rank", None),
+                self._mesh, getattr(groups, "rank", None), self._whole_owner_group,
                 id(self.store), id(self.communicator), id(self.executor),
                 getattr(self.store, "layout_plan", None),
                 getattr(self, "optimizer_plan", None), getattr(self.store, "optimizer_plan", None),

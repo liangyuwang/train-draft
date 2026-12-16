@@ -84,6 +84,7 @@ class _PlanOperations:
             dynamic_step=dynamic_step,
             update_parameters=selected.behavior.update_parameters,
             cpu_optimizer_work=self._prepared_buffer_plan(phase=phase).optimizer_work,
+            whole_owner_group=self._whole_owner_group,
         ))
 
     def _cached_step(

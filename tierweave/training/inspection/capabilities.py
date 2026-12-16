@@ -110,6 +110,16 @@ _CAPABILITIES = CapabilityCatalog((
                   + _tests("tests/test_shard_collectives_gloo.py")),
     ),
     CapabilitySpec(
+        "training.whole_owner_transfer", "implemented",
+        "Share one reduce-scatter and one all-gather across complete AdamW owner buckets.",
+        conditions=("Single stage, one full replica group and one equal-size bucket per rank.",
+                    "Resident FP32 weights, device gradients, masters and both moments.",
+                    "Explicit collective bindings and per-task scratch reservations."),
+        limitations=("Internal opt-in for update steps only. No field splitting or padding.",
+                     "GPU execution and performance require separate validation."),
+        evidence=_tests("tests/test_whole_owner_transfer.py") + _tests("tests/test_whole_owner_transfer_gloo.py"),
+    ),
+    CapabilitySpec(
         "training.optimizer_policy", "implemented",
         "Resolve optimizer settings and matrix units from logical parameter names before placement.",
         conditions=("The caller supplies canonical paths, aliases and global shapes.",

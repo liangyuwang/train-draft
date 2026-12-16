@@ -9,6 +9,7 @@ This package lowers explicit training metadata into one task graph. Start at
 | [step.py](step.py) | `StepCompileRequest` and complete step graph assembly |
 | [blocks.py](blocks.py) | Block/chunk forward-backward lowering and staging lifetimes |
 | [updates.py](updates.py) | Reduction, statistics, optimizer and publication tasks |
+| [whole_owner.py](whole_owner.py) | Internal rank-ordered RS and AG across complete AdamW buckets |
 | [cpu_optimizer.py](cpu_optimizer.py) | Owner-local CPU optimizer work, transform scratch lifetimes and source publication dependencies |
 | [optimizer_tasks.py](optimizer_tasks.py) | Local unit math or fused gradient/update All-to-All, shared commit and bounded lifetimes |
 | [joint.py](joint.py) | Combined PP/block/DP communication order and manifests |
@@ -45,6 +46,11 @@ and commit on the CPU after actual completion. Host weight mirrors and their
 transfer tasks are absent on this path; CPU optimizer-state transfers and
 host-based publication routes remain explicit. Both component and managed
 optimizer task updates use the same publication choice.
+
+The internal [whole-owner transfer](../../../docs/training_sharding.md#whole-owner-transfer)
+combines the gradient and publication calls for equal-size device buckets.
+The joint compiler owns their shared ordinals. The per-bucket preparation,
+optimizer settings, resident targets and version commits stay independent.
 
 With CPU gradients, master and optimizer state, ordinary eager AdamW and Muon
 use independent work buckets. Each work bucket waits for the final reductions

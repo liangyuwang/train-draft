@@ -1,5 +1,56 @@
 # Validation boundaries
 
+## Stage 3a whole-owner transfer
+
+On 2026-12-16, the [internal transfer](training_sharding.md#whole-owner-transfer)
+was tested on macOS arm64 with Python 3.11.10 and PyTorch 2.5.1 CPU.
+Full discovery passed 3,120 tests and skipped 51 out of 3,171.
+The focused metadata run passed 104 tests with `-B -S`, including the joint
+and virtual pipeline schedulers and the training scale baseline. A separate
+32-test run covered CPU/Gloo, admission, plan reuse and preview checks.
+
+- The [two-rank test](../tests/test_whole_owner_transfer_gloo.py) placed two
+  FP32 `[2, 3]` weights in separate buckets in reverse owner order. Both
+  owners kept the master and two moments on the compute device. Each step
+  used two microbatches per rank and one optimizer slot. The ordinary manifest
+  contained two reductions and two broadcasts. The shared path submitted one
+  sum RS and one AG per accepted update, excluding statistics and the fence.
+- Over two steps, the loss, owner gradients, global squared norm, clipped
+  updates, resident weights, masters and both moments matched an independent
+  `torch.optim.AdamW` reference. Only one key's learning rate changed on the
+  second step. The engine reused its compiled and certified plan. Both paths
+  produced identical checkpoint descriptors and the shared path validated
+  the ordinary snapshot. A NaN in one rank's last microbatch prevented AG
+  and left committed weights, moments and counters unchanged. In a separate
+  run, inconsistent static settings failed before executor submission.
+  With a 96-byte RS request and capacities of 96 and 95 bytes, both ranks
+  reported rank 1's shortfall before either submitted work.
+- A separate three-process Gloo check used owners `[2, 0, 1]`, a nine-element
+  weight and three-element bias per bucket, and six learning rates. The first
+  layer ran twice with retained activations. The other layers recomputed.
+  Without clipping or finite checks, both steps used one RS and one AG.
+  The maximum absolute difference from the global AdamW reference was
+  `7.45e-9` for both resident weights and masters.
+- [Plan tests](../tests/test_whole_owner_transfer.py) checked readiness,
+  reader retirement, shared ordinals, commits, reversed owners, multiple
+  keys in a bucket and rejection of a 95-byte budget for a 96-byte request.
+  Additional metadata checks used 4, 8, 16 and 32 ranks with one six-element
+  bucket per rank and confirmed rank-ordered offsets and two payload calls
+  per rank. Looking up the final backward boundary once per rank in each
+  joint plan preserved the 4-, 8- and 16-rank preview IDs. Across all 16
+  rank plans, this reduced RS boundary lookups from 4,096 to 256. Local
+  lowering still waits for every key's last contribution.
+- The default layout signatures and preview IDs matched `f9217e0`
+  for one or two Blocks, resident or streamed weights and field reporting
+  enabled or disabled. Twelve further comparisons with that revision used
+  eight ranks, two physical stages and weight/bias pairs in each bucket.
+  Dependencies, order and manifests matched for one or two chunks per
+  stage, with and without module collectives, across three statistics modes.
+
+GPU execution, large-cluster behavior and end-to-end speedups were not
+measured. Slicing a parameter across owners and restoring sliced state
+remain separate milestones.
+
 ## Stage 2 field maps and shard collectives
 
 On 2026-12-16, full discovery on macOS arm64 with Python 3.11.10 and PyTorch

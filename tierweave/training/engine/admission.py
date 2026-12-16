@@ -23,7 +23,8 @@ class StorageSignatures:
     """Reuse immutable storage descriptions without rebuilding optimizer plans."""
 
     def __init__(self, entries: Mapping[str, Any], buckets: Sequence[BucketLayout], rank: int,
-                 *, compiled_optimizer: bool) -> None:
+                 *, compiled_optimizer: bool, certify_settings: bool = False) -> None:
+        self._certify_settings = certify_settings
         self._records: dict[str, tuple[Any, ...]] = {}
         self._keys: tuple[str, ...] = ()
         self._signature: tuple[Any, ...] = ()
@@ -106,6 +107,9 @@ class StorageSignatures:
                 tuple(entry.optimizer_state),
                 guard[0],
             )
+            if self._certify_settings:
+                # An agreed recipe may only vary through its per-step control bindings.
+                descriptor += (spec.optimizer,)
             changed = changed or previous is None or descriptor != previous[3]
             cacheable = algorithm.plan_cache_key(spec.optimizer) is not None
             self._records[key] = (spec, shape, names, descriptor, algorithm, guard, cacheable)

@@ -6,8 +6,9 @@ and [optimizer tasks](optimizers.md#tp-task-execution). The
 [name resolver](optimizers.md#select-optimizers-by-logical-name) is available
 on today's store. [Field inspection](bucket_layout.md#inspect-field-coordinates)
 and [per-route shard collectives](communication_operations.md#equal-size-shard-collectives)
-are available independently. Default optimizer assignments and checkpoint formats remain
-unchanged. The [migration plan](#migration-plan)
+are available independently. An [internal AdamW path](#whole-owner-transfer)
+combines transfers across owners. Default optimizer assignments and checkpoint
+formats remain unchanged. The [migration plan](#migration-plan)
 defines what to demonstrate before enabling each new path.
 
 **Proposed direction.** Keep one training compiler and one execution graph
@@ -256,8 +257,58 @@ padding and account for scratch. A rank with no useful elements must still
 follow the agreed protocol. For uneven partitions choose a supported transfer
 or reject the candidate before allocation. [AG and RS admission](communication_operations.md#equal-size-shard-collectives)
 checks the selected route, rank order, tensor declarations and scratch budget.
-Groups without a shard operation keep the ordinary runtime bindings. The current
-training update builder still emits the whole-bucket protocol.
+Groups without a shard operation keep the ordinary runtime bindings. By
+default the training update builder emits per-bucket reduce and publication.
+
+### Whole-owner transfer
+
+Stage 3a changes communication for one replica group. Each rank owns one
+complete update bucket. Buckets can contain different numbers and shapes of
+parameters with independent settings. Their total element counts must match.
+The [transfer plan](../tierweave/training/compilation/whole_owner.py) orders
+the buckets by the group's global ranks and preserves the key order within
+each bucket. The store keeps its original views, owners and checkpoint layout.
+
+The internal `_whole_owner_group` argument to `TrainingEngine` and
+`compile_training_preview` defaults to `None`. A group name selects the
+protocol explicitly. It requires an explicit bucket layout, one physical and
+logical stage, a replica group covering all ranks, and a direct AdamW update
+with resident FP32 weights, gradients, masters and moments on the compute
+device. It excludes optimizer subgroups, managed units, offload, padding and
+no-update steps. Changing the group or static settings requires rebuilding
+the engine. Use step controls for scheduled scalars. There is no public
+configuration option for this protocol.
+
+1. The [joint plan](../tierweave/training/compilation/joint.py) reserves
+   one RS ordinal after all members' final contributions. Each rank packs
+   the complete local gradients. RS sums them directly into that rank's
+   existing owner gradient view. Other local views still hold contributions.
+2. [Update lowering](../tierweave/training/compilation/updates.py) uses the
+   existing owner statistics, optional acceptance and clipping, and per-key
+   optimizer computations. Each rank needs one local optimizer slot. Waiting
+   for a peer bucket's publication to free this slot would create a cycle.
+3. After the old readers retire and resident views are prepared, AG gathers
+   updated owner weights. The communication task joins the gather and copies
+   remote segments into the prepared views. Each bucket commits the original
+   view after completion. The existing joint fence closes the step.
+
+Bind both [shard collectives](communication_operations.md#equal-size-shard-collectives)
+on the selected device lane. For a transfer of `B` FP32 payload bytes per
+replica, the RS task reserves `B` for packing plus any implementation scratch.
+The blocking Gloo reference needs another `B` for its clone. AG reserves `B`
+for the receive buffer through the last copy. The tasks execute in sequence.
+Set `communication_temporary_bytes` in the executor and in any explicit
+scheduling policy, including metadata previews. For two six-element buckets
+the Gloo limit is 96 bytes. This excludes persistent fields, optimizer
+workspace, allocator overhead and library-internal storage.
+
+`metadata.whole_owner_transfer` shows the chosen preview implementations,
+rank and bucket order, key offsets in elements, ordinals and task budgets.
+CPU previews model the explicit Gloo references. CUDA previews describe the
+native selections without probing hardware. In the optional field map,
+`wire_offset` stays relative to its original bucket. Per-bucket update order
+lookups point to the shared calls. The [validation record](validation.md#stage-3a-whole-owner-transfer)
+separates execution checks from metadata coverage.
 
 ## Shard groups, replicas and capacity
 
@@ -642,11 +693,12 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–2 have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
-[name selection checks](validation.md#stage-1-optimizer-selection) and
-[field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives).
-Stages 3–6 are proposed. The next distributed milestone is a complete AdamW step with
-two owners sharing one transfer group. Numbers refer to the migration stages.
+**Stages 0–3a have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+[name selection](validation.md#stage-1-optimizer-selection),
+[field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives)
+and [shared transfers](validation.md#stage-3a-whole-owner-transfer).
+The next milestone is Stage 3b, splitting a field across owners and excluding
+padding from all numerical and persistent state.
 
 ```mermaid
 flowchart TD
@@ -748,7 +800,7 @@ update, excluding statistics, control traffic and diagnostic reads.
 
 | Change | Smallest useful case | Expected result |
 | --- | --- | --- |
-| 3a. Share communication across whole owners | Two `[2, 3]` weights in separate update buckets, one owned by each rank. Combine their transfers in [update lowering](../tierweave/training/compilation/updates.py). | One RS after the last contribution, two independent owner updates, one AG to publish. Preserve each key's settings. Persistent ownership and checkpoint geometry stay unchanged. |
+| 3a. [Share communication across whole owners](#whole-owner-transfer) | Two `[2, 3]` weights in separate update buckets, one owned by each rank. | [Two-rank CPU test](../tests/test_whole_owner_transfer_gloo.py) checks one RS after the last contribution, independent owner updates and one AG to publish. Persistent ownership and checkpoint geometry stay unchanged. |
 | 3b. Split fields | One `[5, 3]` weight. Send eight elements per rank. The two ranks own eight and seven valid elements respectively. Also cut a transfer across two keys with distinct settings. | Shard masters and both moments in the [store](../tierweave/training/state/store.py). Exclude padding from statistics, updates and logical persistence. Reconstruct 15 compute elements per replica. Repeat with an empty owner and check its participation. |
 | 3c. Recover a sliced run | Extend [checkpoint descriptors](../tierweave/training/checkpointing/store.py) and [resharded restore](../tierweave/training/checkpointing/resharding/README.md). Save after update two, load on the same layout and separately into a one-rank target. | Both third updates match uninterrupted execution. Strict restore rejects changed geometry. Explicit redistribution rejects missing regions, inconsistent counters and mismatched replicas before writing. |
 

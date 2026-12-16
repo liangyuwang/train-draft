@@ -11,6 +11,10 @@ partition assigns one owner per subgroup: parameters are distributed among
 owners inside a subgroup, and complete FP32 master/optimizer-state copies are
 replicated across subgroups.
 
+The internal [Stage 3a transfer](training_sharding.md#whole-owner-transfer)
+uses the full replica group with one equal-size bucket per rank. It changes
+the communication schedule while retaining the same storage ownership.
+
 The parameter replica group continues to identify every copy of the same logical
 parameter. It determines which gradient contributions form the update. Optimizer
 scope changes storage ownership and communication routing; it does not create

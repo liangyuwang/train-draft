@@ -345,7 +345,9 @@ keys or splitting matrices. `state.ownership.OptimizerOwnership` records the
 subgroup owners; `state.layout` validates replicated state arenas and projects the
 required subgroup/owner groups and CPU communication routes.
 `compilation.updates` synchronizes owners, accounts norm once per logical
-parameter and publishes within subgroups;
+parameter and publishes within subgroups. The internal
+[`compilation.whole_owner`](training_sharding.md#whole-owner-transfer) path
+combines equal-size bucket transfers across direct AdamW owners.
 `state` owns initialization and checkpoint agreement. See
 [optimizer sharding scope](optimizer_sharding.md) for the public setup API.
 PP and VPP share profile accounting

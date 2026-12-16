@@ -403,6 +403,11 @@ without sending data. Without a joint plan the order table is null.
 The extra report changes the preview ID. It leaves graph tasks, the bucket
 layout signature and checkpoint descriptors unchanged.
 
+In the internal [whole-owner transfer](training_sharding.md#whole-owner-transfer)
+preview, multiple bucket IDs resolve to the same reduction and publication
+ordinals. Read `metadata.whole_owner_transfer.wire_offsets` for key offsets
+within that combined payload.
+
 `plan_id` is a canonical SHA256 of the versioned declared plan. Identical metadata
 produces the same identifier; it does not identify executable kernels or prove
 numerical equivalence. `to_dict()` returns an independent copy; `to_json()`

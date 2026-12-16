@@ -88,6 +88,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         scheduling: SchedulingPolicy | None = None,
         plan_cache_size: int = 8,
         behavior: StepBehavior | None = None,
+        _whole_owner_group: str | None = None,
     ) -> None:
         if type(plan_cache_size) is not int or plan_cache_size < 1:
             raise ValueError("plan_cache_size must be a positive integer")
@@ -155,6 +156,17 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         if isinstance(mesh, ParallelLayout):
             mesh = as_parallel_topology(mesh)
         self._mesh = mesh
+        self._whole_owner_group = _whole_owner_group
+        if _whole_owner_group is not None:
+            if (not isinstance(_whole_owner_group, str) or not _whole_owner_group
+                    or mesh is None or self.layout_plan is None):
+                raise ValueError("Whole-owner transfer requires a named group, communicator and bucket layout")
+            if mesh.pp_degree != 1 or (pipeline is not None and pipeline.virtual_chunks != 1):
+                raise ValueError("Whole-owner transfer requires a single stage without PP or VPP")
+            if pipeline is None:
+                # Always certify the transfer, statistics and commit fence in one joint plan.
+                pipeline = PipelineConfig((), self.layout_plan.placements)
+                self.pipeline = pipeline
         if block_plans is not None and mesh is None:
             raise ValueError("Block communication plans require an explicit communicator mesh")
         self._block_plans = None if block_plans is None else normalize_block_plans(mesh, block_plans)
