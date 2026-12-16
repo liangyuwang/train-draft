@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 def _worker(rank, rendezvous):
@@ -47,7 +48,8 @@ def _worker(rank, rendezvous):
         reference_input = tokens.clone().requires_grad_(True)
         local_input = tokens[:, rank * 3:(rank + 1) * 3].clone().requires_grad_(True)
         expected = full(reference_input)
-        actual = local(local_input)
+        with patch.object(dist, "get_process_group_ranks", side_effect=AssertionError("Warm CP membership scan")):
+            actual = local(local_input)
         torch.testing.assert_close(actual, expected[:, rank * 3:(rank + 1) * 3], rtol=2e-5, atol=2e-6)
         (expected * cotangent).sum().backward()
         (actual * cotangent[:, rank * 3:(rank + 1) * 3]).sum().backward()

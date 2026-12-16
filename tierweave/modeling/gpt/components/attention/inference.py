@@ -1,6 +1,7 @@
 """Local prefill and decode comparison using an injected, invocation-scoped cache."""
 from __future__ import annotations
 
+from ....backends.device import module_initialization
 from ..registry import ComponentTrial
 from ..utils import comparison_operands
 
@@ -60,9 +61,7 @@ def _inference_inputs(*, logical, resources, batch_size, sequence_length, hidden
         issue = recipe["check_candidate"](name, torch)
         if issue is not None:
             return issue[1]
-        if target.type == "cuda" and dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
-            return f"{target} does not support bfloat16"
-        with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        with module_initialization(torch):
             torch.default_generator.manual_seed(seed)
             module = source.component_builder(recipe["config"], "attention", name).component("attention")
         if cache and not callable(getattr(module, "cache_spec", None)):
@@ -127,4 +126,5 @@ def _inference_inputs(*, logical, resources, batch_size, sequence_length, hidden
     return dict(conditions={"shape": [batch_size, sequence_length, hidden_size], "dropout": 0.0, "causal": True},
                 metrics=recipe["metrics"](mode=mode, dtype=dtype, history_length=history_length),
                 timing_scope="completed local attention forward including any KV writes, excluding prefix and planning",
-                prepare=prepare, rtol=0.03 if low else 3e-4, atol=0.03 if low else 3e-5)
+                prepare=prepare, requires_bfloat16=dtype == "bfloat16",
+                rtol=0.03 if low else 3e-4, atol=0.03 if low else 3e-5)

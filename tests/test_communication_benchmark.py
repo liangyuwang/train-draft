@@ -235,6 +235,24 @@ def _worker(rank, rendezvous):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
 class CommunicationComparisonTests(unittest.TestCase):
+    def test_unsupported_bf16_excludes_trial_before_payload_preparation(self):
+        import torch
+        from tierweave.benchmarking import BenchmarkNotApplicable
+        from tierweave.benchmarking import groups
+
+        target = torch.device("cuda:2")
+        with (patch.object(groups, "_Participants") as participants,
+              patch.object(torch.cuda, "device", return_value=nullcontext()) as scope,
+              patch.object(torch.cuda, "is_bf16_supported", return_value=False) as probe,
+              patch("tierweave.communication.group_inputs._prepare", side_effect=AssertionError("payload access"))):
+            participants.return_value.measurement_target.return_value = target
+            case = _item("all_reduce").case(device="cuda:2", dtype="bfloat16")
+            probe.assert_not_called()
+            with self.assertRaisesRegex(BenchmarkNotApplicable, "does not support BF16"), case.prepare("functional"):
+                self.fail()
+            scope.assert_called_once_with(target)
+            probe.assert_called_once_with()
+
     def test_fixed_payload_without_a_dtype_option_still_requires_matching_conditions(self):
         import torch
         import torch.distributed as dist

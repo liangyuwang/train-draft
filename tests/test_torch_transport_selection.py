@@ -22,6 +22,7 @@ class NoTorch:
         if fullname == 'torch' or fullname.startswith('torch.'):
             raise AssertionError('Metadata imported tensor runtime: ' + fullname)
 sys.meta_path.insert(0, NoTorch())
+from tierweave.communication import list_group_benchmarks
 from tierweave.communication.backends.torch_distributed import default_group_backend, describe_group_backend
 from tierweave.communication.registry import list_communication_backends
 records = {info.name: info for info in list_communication_backends()}
@@ -29,7 +30,8 @@ for device, backend in (('cpu', 'gloo'), ('cuda', 'nccl')):
     assert default_group_backend(device) == backend
     assert describe_group_backend(backend) is records[backend]
     assert describe_group_backend(backend).devices == (device,)
-assert 'torch' not in sys.modules
+assert list_group_benchmarks()
+assert 'torch' not in sys.modules and 'tierweave.benchmarking' not in sys.modules
 """
         result = subprocess.run([sys.executable, "-B", "-c", source],
                                 cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
@@ -44,6 +46,14 @@ assert 'torch' not in sys.modules
                     describe_group_backend(value)
                 with patch.dict("sys.modules", {"torch": None}), self.assertRaises(ValueError):
                     group_device(value)
+
+    def test_collective_registration_rejects_unknown_group_backends(self):
+        from tierweave.communication.collectives import common
+
+        with patch.object(common, "register_communication_implementation") as register:
+            with self.assertRaisesRegex(ValueError, "Unsupported PyTorch communication backend"):
+                common.register("unknown_reduce", "reduce", self.fail, backends=("gloo", "unknown"))
+            register.assert_not_called()
 
     def test_cpu_group_device_does_not_inspect_an_accelerator(self):
         device = object()

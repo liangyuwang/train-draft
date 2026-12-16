@@ -62,6 +62,7 @@ def _inputs(operation, factory, members, requires_buffer, *, buffer=None, **sett
         signatures={info.name: info.signature for info in members},
         timing_scope=f"completed group {scope} including Work waits, excluding setup, reset and validation",
         prepare=partial(_prepare, operation, plan, settings, buffer),
+        requires_bfloat16=settings.get("dtype") == "bfloat16",
     )
 
 
@@ -75,8 +76,6 @@ def _prepare(operation, plan, settings, buffer, name, group, target, rank, size,
     ctx = _Inputs(name, group, target, rank, size, precision, seed, dtype, plan.async_op, buffer)
     if ctx.high:
         return Trial(partial(plan.reference, ctx), formula=partial(plan.formula, ctx))
-    if target.type == "cuda" and dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
-        return "The selected CUDA device does not support BF16"
     ctx.spec = GroupSpec("comparison", "communication", tuple(dist.get_process_group_ranks(group)))
     if name == "functional":
         if plan.functional is None:

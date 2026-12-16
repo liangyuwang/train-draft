@@ -72,6 +72,8 @@ def make_torch_parallel_linears(
     group: GroupSpec,
     process_group: Any,
     sequence_parallel: bool,
+    *,
+    device_type: str,
 ) -> tuple[Any, Any]:
     """Return local-storage QKV/O projections using an existing native TP group.
 
@@ -98,7 +100,7 @@ def make_torch_parallel_linears(
         raise ValueError("TP projection width must exactly partition the hidden dimension")
     handle = dist.group.WORLD if process_group is None else process_group
     mesh = DeviceMesh.from_group(
-        handle, "cuda" if dist.get_backend(handle) == "nccl" else "cpu",
+        handle, device_type,
         mesh=list(group.ranks), mesh_dim_names=("tp",),
     )
 

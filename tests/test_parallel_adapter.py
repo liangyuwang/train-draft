@@ -211,6 +211,26 @@ class ParallelAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a member"):
             self.invocation(module)
 
+    def test_native_group_checks_live_world_and_local_rank_without_membership_scans(self):
+        class NativeGroup:
+            pass
+
+        dist = self.distributed
+        dist.ProcessGroup = NativeGroup
+        self.handle = NativeGroup()
+        self.members[self.handle] = self.group.ranks
+        dist.get_rank = lambda group=None: 0
+        call = self.invocation(self.marked(process_group=self.handle))
+        context = self.context(call, "forward")
+        with patch.object(dist, "get_process_group_ranks", side_effect=AssertionError("Warm member scan")), \
+                patch.object(FunctionalBlock, "forward") as operation:
+            call.block.forward(None, None, 0, context=context)
+            with patch.object(dist.group, "WORLD", object()), self.assertRaisesRegex(RuntimeError, "lifecycle"):
+                call.block.forward(None, None, 0, context=context)
+            with patch.object(dist, "get_rank", return_value=1), self.assertRaisesRegex(ValueError, "no longer"):
+                call.block.forward(None, None, 0, context=context)
+            operation.assert_called_once()
+
     def test_native_binding_and_membership_cannot_drift_after_construction(self):
         other_handle = object()
         self.members[other_handle] = self.group.ranks

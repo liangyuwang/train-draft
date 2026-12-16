@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from functools import partial
 
+from ...backends.device import complete_before_release, module_initialization
 from ...backends.flashinfer_linear import FlashInferLinearBackend, _check_device, _require_flashinfer
 from .registry import ComponentTrial, resolve_components, use_components
 from .utils import bind_component_kernels, comparison_operands
@@ -74,8 +75,6 @@ def low_precision_inputs(*, logical, resources, batch_size, sequence_length, hid
             contract = contracts[0]
             quantized = "weight_scale" in contract.forward.inputs
             metadata.update(backend=info.backend, contract=contract.to_dict(), prequantized=quantized)
-        if target.type == "cuda" and boundary == "bfloat16" and not torch.cuda.is_bf16_supported():
-            return "The selected device does not support BF16"
         if not reference:
             if (quantized or require_alignment) and (hidden_size % 128 or options.get("intermediate_size", 0) % 128):
                 return "Prepared weights require widths divisible by 128"
@@ -94,14 +93,15 @@ def low_precision_inputs(*, logical, resources, batch_size, sequence_length, hid
         with ExitStack() as stack, torch.no_grad():
             backends = {}
             if functional is None:
-                with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+                with module_initialization(torch):
                     module = _build(logical, setup, name, quantized, dtype).eval()
                 logical.source.bind_component_contract(module, contract.name, mode=mode)
                 module.to(device=target, dtype=None if quantized else compute)
                 if not reference:
-                    backends, weights = bind(module, weights, stack, compute, target, quantized)
-                    if target.type == "cuda":
-                        stack.callback(torch.cuda.synchronize, target)
+                    try:
+                        backends, weights = bind(module, weights, stack, compute, target, quantized)
+                    finally:
+                        complete_before_release(stack, torch, target)
                 if any(param.dtype != weights[key].dtype for key, param in module.named_parameters()):
                     raise ValueError("Component physical parameter dtypes disagree with prepared tensors")
                 module.load_state_dict(weights, strict=True)
@@ -135,7 +135,8 @@ def low_precision_inputs(*, logical, resources, batch_size, sequence_length, hid
             return ComponentTrial(run, start=start, observe=observe, metadata=metadata, close=stack.pop_all().close,
                                   formula=formula if precision is not None else None, resource_bytes=resource_bytes)
 
-    return dict(prepare=prepare, metrics=setup["metrics"](mode=mode, dtype=dtype),
+    return dict(prepare=prepare, requires_bfloat16=dtype == "bfloat16",
+                metrics=setup["metrics"](mode=mode, dtype=dtype),
                 conditions=dict(setup["conditions"]), rtol=0.03, atol=0.03,
                 timing_scope=setup["timing_scope"] + " forward including activation quantization"
                 " where applicable, excluding weight preparation")

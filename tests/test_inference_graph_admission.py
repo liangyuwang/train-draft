@@ -42,11 +42,11 @@ class InferenceGraphAdmissionTests(unittest.TestCase):
         group, handle = GroupSpec(kind, "module", (0, 1)), object()
         owner = ("tierweave.modeling.gpt.components.attention.softmax" if kind == "tp" else
                  "tierweave.modeling.gpt.components.ffn.moe")
-        communication = SimpleNamespace(signature=("test-native", group.ranks))
+        communication = SimpleNamespace(signature=("test-native", group.ranks), local_rank=rank)
         with ExitStack() as stack:
             stack.enter_context(patch(f"{owner}._validate_process_group", return_value=handle))
             stack.enter_context(patch(f"{owner}.bind_communication", return_value=communication))
-            stack.enter_context(patch("torch.distributed.get_rank", return_value=rank))
+            stack.enter_context(patch("torch.distributed.get_rank", side_effect=AssertionError("Redundant rank query")))
             stack.enter_context(patch("torch.distributed.get_backend", return_value="gloo"))
             components = (GPTComponents(attention=partial(build_tensor_parallel_attention,
                 group=group, process_group=handle, sequence_parallel=False), head=head) if kind == "tp" else

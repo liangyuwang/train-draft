@@ -42,6 +42,7 @@ from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from .....communication.binding import bind_communication
+from .....communication.backends.torch_distributed import prepare_group_guard
 from ..contracts import ComponentCommunication
 from ..declarations import low_precision_comparison, matmul_metrics
 from ..precision_recipes import _channel, _matching_contracts
@@ -323,7 +324,6 @@ def _tensor_parallel_mlp(
     process_group = _validate_process_group(group, process_group)
 
     import torch
-    import torch.distributed as dist
     from torch import nn
     from torch.nn import functional as F
     from .....core.parameter_sharding import (
@@ -331,13 +331,14 @@ def _tensor_parallel_mlp(
     )
     from ..parallel_linear import make_tensor_parallel_reductions
 
-    rank = dist.get_rank(process_group)
-    native_group = isinstance(process_group, dist.ProcessGroup)
-    prepared_world = dist.group.WORLD if native_group else None
     local_width = config.intermediate_size // group.size
     communication = bind_communication(
         process_group, group_spec=group, operations=("all_gather", "all_reduce"),
         implementations=communication_implementations, topology=communication_topology,
+    )
+    rank = communication.local_rank
+    check_group = prepare_group_guard(
+        process_group, lambda: _validate_process_group(group, process_group), local_rank=rank,
     )
     copy_to_parallel, reduce_from_parallel = make_tensor_parallel_reductions(communication, group.size)
     dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
@@ -375,13 +376,7 @@ def _tensor_parallel_mlp(
                 raise RuntimeError("TP communication binding changed; rebuild the component")
             if not isinstance(hidden, torch.Tensor):
                 raise TypeError("TP dense MLP expects a Tensor")
-            if native_group:
-                if not dist.is_initialized() or dist.group.WORLD is not prepared_world:
-                    raise RuntimeError("Prepared TP process-group lifecycle changed; rebuild the component")
-                if dist.get_rank(process_group) != rank:
-                    raise ValueError("This rank is no longer a member of the prepared TP process group")
-            else:
-                _validate_process_group(group, process_group)
+            check_group()
             shape = tuple(hidden.shape) if hidden.ndim == 3 else (-1, -1, -1)
             dtype = dtypes.index(hidden.dtype) if hidden.dtype in dtypes else -1
             packet = torch.tensor(

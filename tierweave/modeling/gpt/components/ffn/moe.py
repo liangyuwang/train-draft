@@ -62,6 +62,7 @@ from ..declarations import low_precision_comparison, matmul_metrics
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import ComponentBenchmark, ComponentComparison, register_component, resolve_components, use_components
 from .....communication.binding import bind_communication
+from .....communication.backends.torch_distributed import prepare_group_guard
 from ..utils import _get_component_kernel, _named_parameter_checks, _parameter_check_values, _validate_process_group
 from .....core.communication import GroupSpec
 from .....core.module_effects import declare_composed_forward_rng
@@ -656,7 +657,6 @@ def _build_expert_parallel_moe(
 
     import torch
     from torch import nn
-    import torch.distributed as dist
 
     replicated = token_layout == "replicated"
     communication = bind_communication(process_group, group_spec=group,
@@ -666,7 +666,7 @@ def _build_expert_parallel_moe(
 
     factory = gelu_mlp if expert_factory is None else expert_factory
     local_count = num_experts // group.size
-    rank = dist.get_rank(process_group)
+    rank = communication.local_rank
     first_expert = rank * local_count
 
     class ExpertParallelMoE(nn.Module):
@@ -1294,6 +1294,9 @@ def build_flash_comm_moe(
     process_group = _validate_process_group(group, process_group)
     communication = bind_communication(process_group, group_spec=group,
         operations=("all_gather", "all_reduce", "all_to_all", "differentiable_all_to_all"))
+    check_group = prepare_group_guard(
+        process_group, lambda: _validate_process_group(group, process_group), local_rank=communication.local_rank,
+    )
     local_count = num_experts // group.size
     first_expert = communication.local_rank * local_count
     replay = partial(_flash_comm_reference_replay, process_group=process_group, group_size=group.size,
@@ -1330,7 +1333,7 @@ def build_flash_comm_moe(
         def forward(self, hidden):
             if self.parallel_communication is not communication:
                 raise RuntimeError("FlashComm communication binding changed; rebuild the component")
-            if _validate_process_group(group, process_group) is not process_group:
+            if check_group() is not process_group:
                 raise ValueError("FlashComm process-group binding changed")
             validate(hidden, _parameter_check_values(self), self.parallel_buffer)
             flat = hidden.reshape(-1, config.hidden_size).contiguous()

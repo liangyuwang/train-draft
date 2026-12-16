@@ -82,7 +82,7 @@ from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from .....core.tensors import TensorSpec
 from .....communication.binding import BoundCommunication, bind_communication
-from .....communication.backends.torch_distributed import group_device
+from .....communication.backends.torch_distributed import group_device, prepare_group_guard
 from ..contracts import ComponentCommunication
 from ..declarations import low_precision_comparison, matmul_metrics
 from ..precision_recipes import _channel, _matching_contracts
@@ -754,6 +754,9 @@ def build_context_parallel_attention(
     communication = bind_communication(process_group, group_spec=group,
         operations=("all_gather", exchange), implementations=communication_implementations,
         topology=communication_topology)
+    check_group = prepare_group_guard(
+        process_group, lambda: _validate_process_group(group, process_group), local_rank=communication.local_rank,
+    )
 
     class ContextParallelAttention(nn.Module):
         def __init__(self):
@@ -766,7 +769,7 @@ def build_context_parallel_attention(
             self.parallel_signature = (
                 f"cp_attention.v1;hidden={config.hidden_size};heads={config.num_heads};"
                 f"bias={config.bias};dropout=0;layout=equal-contiguous-sequence;"
-                f"backend={dist.get_backend(process_group)};kv=all-gather;"
+                f"backend={backend};kv=all-gather;"
                 "parameters=replicated;parameter-gradients=local-contributions;"
                 f"communication={communication.signature!r}"
             )
@@ -794,7 +797,7 @@ def build_context_parallel_attention(
         def forward(self, hidden):
             if self.parallel_communication is not communication:
                 raise RuntimeError("CP communication binding changed; rebuild the component")
-            _validate_process_group(group, process_group)
+            check_group()
             batch, length, width = self._check_shards(hidden)
             head_size = width // config.num_heads
             q, k, v = self.qkv(hidden).reshape(
@@ -1075,7 +1078,6 @@ def _build_tensor_parallel_attention(
         ParameterShard, ParameterShardingContract, declare_parameter_sharding,
     )
 
-    rank = dist.get_rank(process_group)
     local_width = config.hidden_size // group.size
     local_heads = config.num_heads // group.size
     head_size = config.hidden_size // config.num_heads
@@ -1087,6 +1089,7 @@ def _build_tensor_parallel_attention(
             operations=("all_gather", *operations), implementations=selections, topology=communication_topology)
     else:
         communication = mesh.tensor
+    rank = communication.local_rank
     participant_group = group if mesh is None else mesh.participants.group_spec
     participant_handle = process_group if mesh is None else mesh.participants.group
     metadata_communication = communication if mesh is None else mesh.participants
@@ -1096,8 +1099,9 @@ def _build_tensor_parallel_attention(
         from torch.distributed.tensor import DTensor
     dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     prepared_device = None
-    native_group = isinstance(process_group, dist.ProcessGroup)
-    prepared_world = dist.group.WORLD if native_group else None
+    check_group = prepare_group_guard(
+        process_group, lambda: _validate_process_group(group, process_group), local_rank=rank,
+    )
 
     def check_metadata(shape, dtype, strided, device, cache_requested=False):
         cache_flags = (int(cache_requested),) if mesh is not None else ()
@@ -1178,6 +1182,7 @@ def _build_tensor_parallel_attention(
 
                 self.qkv, self.projection = make_torch_parallel_linears(
                     config.hidden_size, local_width, config.bias, group, process_group, sequence_parallel,
+                    device_type=execution_device.type,
                 )
             else:
                 self.qkv = nn.Linear(config.hidden_size, 3 * local_width, bias=config.bias)
@@ -1218,15 +1223,7 @@ def _build_tensor_parallel_attention(
                 raise TypeError("TP attention expects a Tensor")
             if torch_parallel and isinstance(hidden, DTensor):
                 raise TypeError("Official TP attention expects an ordinary local Tensor, not a DTensor")
-            # Native membership is immutable even for dynamic input shapes.
-            # Only custom group bindings need membership rediscovery.
-            if native_group:
-                if not dist.is_initialized() or dist.group.WORLD is not prepared_world:
-                    raise RuntimeError("Prepared TP process-group lifecycle changed; rebuild the component")
-                if dist.get_rank(process_group) != rank:
-                    raise ValueError("This rank is no longer a member of the prepared TP process group")
-            else:
-                _validate_process_group(group, process_group)
+            check_group()
             if input_spec is not None:
                 input_spec.check(hidden)
                 if hidden.layout != torch.strided or hidden.device != prepared_device:
@@ -1425,6 +1422,7 @@ def build_transformer_engine_attention(
     backend = TransformerEngineCPBackend(
         process_group, group.ranks, cp_comm_type=cp_comm_type, cp_stream=cp_stream,
     )
+    check_group = prepare_group_guard(process_group, lambda: _validate_process_group(group, process_group))
 
     class TransformerEngineAttention(nn.Module):
         def __init__(self):
@@ -1444,7 +1442,7 @@ def build_transformer_engine_attention(
             )
 
         def forward(self, hidden):
-            _validate_process_group(group, process_group)
+            check_group()
             backend.check_precision()
             _check_te_tensor(hidden, config, self)
             batch, length, width = hidden.shape

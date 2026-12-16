@@ -1,13 +1,32 @@
 """Model kernel preparation follows concrete operands, including after a device move."""
+from contextlib import ExitStack, nullcontext
 import importlib.util
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tierweave.modeling.backends.device import device_capability, kernel_device
+from tierweave.modeling.backends.device import (
+    complete_before_release, device_capability, kernel_device, module_initialization,
+)
 
 
 class ArchitectureTests(unittest.TestCase):
+    def test_parallel_initialization_and_cleanup_use_only_the_bound_device(self):
+        calls = []
+        target = SimpleNamespace(type="cuda", index=3)
+        torch = SimpleNamespace(device=lambda _: nullcontext(),
+                                random=SimpleNamespace(fork_rng=Mock(side_effect=lambda **_: nullcontext())))
+        with module_initialization(torch), ExitStack() as stack:
+            torch.random.fork_rng.assert_called_once_with(devices=[])
+            complete_before_release(stack, torch, SimpleNamespace(type="cpu"))
+        torch.cuda = SimpleNamespace(synchronize=lambda device: calls.append(device))
+        with module_initialization(torch, target), ExitStack() as stack:
+            torch.random.fork_rng.assert_called_with(devices=[3])
+            stack.callback(calls.append, "release")
+            complete_before_release(stack, torch, target)
+            self.assertFalse(calls)
+        self.assertEqual(calls, [target, "release"])
+
     def test_explicit_device_reuses_architecture_but_current_selection_stays_dynamic(self):
         probe = Mock(side_effect=[(8, 0), (9, 0), (10, 0), (9, 0)])
         torch = SimpleNamespace(cuda=SimpleNamespace(get_device_capability=probe))

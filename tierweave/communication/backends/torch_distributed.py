@@ -7,8 +7,9 @@ Availability probes and native group operations remain explicit.
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
+from ...core.communication import GroupSpec
 from ..contracts import CommunicationBackend
 from ..catalog import register_communication_backend
 
@@ -90,6 +91,42 @@ def distributed(dist_module: Any = None) -> Any:
     return dist
 
 
+def validate_process_group(group: GroupSpec, process_group: Any, *, before: str) -> Any:
+    """Resolve WORLD and check the declared rank order, membership and transport."""
+    dist = distributed()
+    if not dist.is_available() or not dist.is_initialized():
+        raise RuntimeError(f"Initialize torch.distributed before {before}")
+    handle = dist.group.WORLD if process_group is None else process_group
+    if handle is dist.GroupMember.NON_GROUP_MEMBER:
+        raise ValueError("This rank is not a member of the module group")
+    members = tuple(dist.get_process_group_ranks(handle))
+    if members != group.ranks or dist.get_rank() not in members:
+        raise ValueError("Native process-group membership/order must match the declared GroupSpec")
+    describe_group_backend(dist.get_backend(handle))
+    return handle
+
+
+def prepare_group_guard(handle: Any, revalidate: Callable[[], Any], *, local_rank: int | None = None,
+                        owner: str = "component") -> Callable[[], Any]:
+    """Guard an already validated group. Only native membership is immutable."""
+    dist = distributed()
+    native_type = getattr(dist, "ProcessGroup", None)
+    if not isinstance(native_type, type) or not isinstance(handle, native_type):
+        return revalidate
+    world = dist.group.WORLD
+    if local_rank is None:
+        local_rank = dist.get_rank(handle)
+
+    def check() -> Any:
+        if not dist.is_initialized() or dist.group.WORLD is not world:
+            raise RuntimeError(f"Parallel process-group lifecycle changed; rebuild the {owner}")
+        if local_rank < 0 or dist.get_rank(handle) != local_rank:
+            raise ValueError("This rank is no longer a member of the bound process group")
+        return handle
+
+    return check
+
+
 def validate_group_backend(backend: str, *, dist_module: Any = None) -> str:
     """Check a transport selection before callers start creating any groups."""
     selected = describe_group_backend(backend.lower() if isinstance(backend, str) else backend).name
@@ -131,5 +168,5 @@ def probe_backend(backend: str, *, dist_module: Any = None) -> dict[str, Any]:
 
 
 __all__ = ("describe_group_backend", "default_group_backend", "group_device", "transport_device",
-           "require_nccl_device", "distributed",
+           "require_nccl_device", "distributed", "validate_process_group", "prepare_group_guard",
            "validate_group_backend", "create_group", "destroy_group", "probe_backend")

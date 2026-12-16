@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 
-from .backends.torch import TORCH_DEVICES, device_metadata, device_scope, target_device
+from .backends.torch import TORCH_DEVICES, device_metadata, device_scope, supports_bfloat16, target_device
 from .backends.torch_distributed import TorchGroup
 from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
 from .runner import AccuracyCheck, BenchmarkCase, PreparedBenchmark, compare_tensors
@@ -199,7 +199,7 @@ class _Local:
 
 def group_case(*, operation, baseline, candidates, seed, device, reference_dtype, performance_baseline,
                process_group, conditions, timing_scope, prepare, signatures=None, rtol=0., atol=0.,
-               distributed=True, backends=(), devices=TORCH_DEVICES, metrics=()):
+               distributed=True, backends=(), devices=TORCH_DEVICES, metrics=(), requires_bfloat16=False):
     """Build a comparison that borrows an initialized group only when measured."""
     participants = _Participants(process_group, device, dict(signatures or {})) if distributed else _Local()
     anchor = f"{baseline}.{reference_dtype}"
@@ -230,6 +230,8 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                 else:
                     target = target_device(torch, "cpu" if high else device)
                 sync = stack.enter_context(device_scope(torch, target))
+                if not high and requires_bfloat16 and not supports_bfloat16(torch, target):
+                    raise BenchmarkNotApplicable(f"{target} does not support BF16")
                 stack.enter_context(torch.inference_mode(False))
                 stack.enter_context(torch.set_grad_enabled(not high))
                 stack.enter_context(torch.autocast(target.type, enabled=False))

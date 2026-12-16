@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from ....communication.binding import bind_communication
+from ...backends.device import module_initialization
 from ..config import GPTComponents
 from .registry import ComponentTrial, bind_component_contract, get_component_info, resolve_components
 from .utils import comparison_operands
@@ -147,8 +148,7 @@ def _native_trial(torch, logical, setup, name, mode, dtype, target, group, resou
         nonlocal module
         # Mesh construction may communicate. Enter only after all ranks
         # have admitted this implementation and its borrowed resources.
-        devices = [target.index] if target.type == "cuda" else []
-        with torch.random.fork_rng(devices=devices), torch.device("cpu"):
+        with module_initialization(torch, target):
             module = factory(setup["config"], **kwargs)
         metadata["parallel_signature"] = module.parallel_signature
         module._tierweave_component_info = info
@@ -251,5 +251,6 @@ def parallel_inputs(*, logical, resources, batch_size, sequence_length, hidden_s
     scope = "completed parallel component forward including communication"
     if training:
         scope += ", backward and required replica gradient sums"
-    return dict(prepare=prepare, metrics=setup["metrics"](mode=mode, dtype=dtype),
+    return dict(prepare=prepare, requires_bfloat16=dtype == "bfloat16",
+                metrics=setup["metrics"](mode=mode, dtype=dtype),
                 timing_scope=scope, rtol=0.03 if loose else 3e-4, atol=0.03 if loose else 3e-5)

@@ -1,6 +1,7 @@
 """Native model kernel placement and immutable CUDA architecture information."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any, Callable
 
@@ -31,3 +32,17 @@ def device_capability(torch: Any, device: Any = None) -> tuple[int, int]:
     if device.index is None or device.type != "cuda":
         return probe(device)
     return _architecture(probe, device.index)
+
+
+@contextmanager
+def module_initialization(torch: Any, target: Any = None):
+    """Isolate model construction on CPU and any explicitly selected parallel device."""
+    devices = [target.index] if target is not None and target.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices), torch.device("cpu"):
+        yield
+
+
+def complete_before_release(stack: Any, torch: Any, target: Any) -> None:
+    """Register completion after borrowed native resources, so it runs before cleanup."""
+    if target.type == "cuda":
+        stack.callback(torch.cuda.synchronize, target)

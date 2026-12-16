@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping
 from ...core.communication import GroupSpec
 from ...core.fused import FusedOpContract
 from ...core.graph import Lane, TaskContext
-from ...communication.backends.torch_distributed import describe_group_backend
+from ...communication.backends.torch_distributed import prepare_group_guard, validate_process_group
 from ...runtime.fused import FusedImplementation
 from ...modeling.gpt.components.registry import get_component_binding
 from .contracts import BlockCommunication, GradientSink, Invocation
@@ -25,19 +25,7 @@ _UNDECLARED = object()
 
 
 def _validate_process_group(group: GroupSpec, process_group: Any) -> Any:
-    """Resolve explicit WORLD and validate the native binding at each use."""
-    import torch.distributed as dist
-
-    if not dist.is_available() or not dist.is_initialized():
-        raise RuntimeError("Initialize torch.distributed before binding parallel invocations")
-    handle = dist.group.WORLD if process_group is None else process_group
-    if handle is dist.GroupMember.NON_GROUP_MEMBER:
-        raise ValueError("This rank is not a member of the module group")
-    members = tuple(dist.get_process_group_ranks(handle))
-    if members != group.ranks or dist.get_rank() not in members:
-        raise ValueError("Native process-group membership/order must match the declared GroupSpec")
-    describe_group_backend(dist.get_backend(handle))
-    return handle
+    return validate_process_group(group, process_group, before="binding parallel invocations")
 
 
 def _describe(
@@ -118,8 +106,9 @@ class _ParallelFunctionalBlock(FunctionalBlock):
         import torch.distributed as dist
 
         self._world_handle = dist.group.WORLD
-        native_type = getattr(dist, "ProcessGroup", None)
-        self._native_group = isinstance(native_type, type) and isinstance(process_group, native_type)
+        self._check_group = prepare_group_guard(
+            process_group, lambda: _validate_process_group(group, process_group), owner="adapter",
+        )
 
     def _validate_context(self, context: TaskContext, phase: str) -> None:
         protocol = self.protocols[0 if phase == "forward" else 1]
@@ -142,19 +131,7 @@ class _ParallelFunctionalBlock(FunctionalBlock):
             self._context_signatures[phase] = contract.signature
         self._schema.check_topology()
         self._schema.check_metadata()
-        if self._native_group:
-            import torch.distributed as dist
-
-            # A native ProcessGroup's membership is immutable. Check its live
-            # registration and WORLD generation without rebuilding rank lists.
-            if not dist.is_initialized() or dist.group.WORLD is not self._world_handle:
-                raise RuntimeError("Parallel process-group lifecycle changed; rebuild the adapter")
-            if dist.get_rank(self._process_group) < 0:
-                raise ValueError("This rank is no longer a member of the bound process group")
-        else:
-            # Custom group adapters may expose mutable membership and must
-            # retain their full protocol validation until they supply a guard.
-            _validate_process_group(self._group, self._process_group)
+        self._check_group()
         context.retain(self.module, self._group, self._process_group)
 
     def forward(self, input: Any, lease: Any, version: int, *, context: TaskContext) -> ForwardRecord:

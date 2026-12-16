@@ -1,13 +1,14 @@
 """Shared inert declarations used by the PyTorch collective families.
 
-register supplies correlated NCCL/CUDA and Gloo/CPU conditions by default;
-individual registrations may restrict the backend list and completion modes.
+register takes device conditions from the selected PyTorch group backends.
+Individual registrations may restrict the backend list and completion modes.
 The complete registered records own dtype, reduction, split and layout support.
 All ordinary collectives borrow an explicitly bound process group; TP/EP/CP/DP
 roles are caller choices, not restrictions on these generic operations.
 """
 from __future__ import annotations
 
+from ..backends.torch_distributed import describe_group_backend
 from ..contracts import CommunicationConditions, CommunicationImplementation
 from ..catalog import register_communication_implementation
 from ..comparisons import Trial
@@ -21,7 +22,7 @@ def register(name, operation, execute, *, backends=("nccl", "gloo"), reductions=
              splits=("equal",), differentiable=False, coalescing=False, async_modes=(False, True),
              default=True, constraints=(), completion=None):
     conditions = tuple(CommunicationConditions(
-        backend, ("cuda",) if backend == "nccl" else ("cpu",), FLOATS if differentiable else DTYPES,
+        backend, describe_group_backend(backend).devices, FLOATS if differentiable else DTYPES,
         reductions=reductions, split_modes=splits, async_modes=async_modes) for backend in backends)
     if completion is None:
         completion = "calling_stream_joined" if async_modes == (False,) else "calling_stream_or_work"

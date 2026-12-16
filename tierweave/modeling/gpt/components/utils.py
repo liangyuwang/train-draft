@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from ....core.communication import GroupSpec
 from ....core.parameter_execution import get_parameter_checks
-from ....communication.backends.torch_distributed import describe_group_backend
+from ....communication.backends.torch_distributed import validate_process_group
 
 
 _component_kernels: ContextVar[Mapping[int, Callable[..., Any]] | None] = ContextVar(
@@ -172,15 +172,4 @@ def _named_parameter_checks(module: Any) -> Any:
 
 def _validate_process_group(group: GroupSpec, process_group: Any) -> Any:
     """Check standalone component inputs and return the explicit native handle."""
-    import torch.distributed as dist
-
-    if not dist.is_available() or not dist.is_initialized():
-        raise RuntimeError("Initialize torch.distributed before constructing a parallel module")
-    handle = dist.group.WORLD if process_group is None else process_group
-    if handle is dist.GroupMember.NON_GROUP_MEMBER:
-        raise ValueError("This rank is not a member of the module group")
-    members = tuple(dist.get_process_group_ranks(handle))
-    if members != group.ranks or dist.get_rank() not in members:
-        raise ValueError("Native process-group membership/order must match the declared GroupSpec")
-    describe_group_backend(dist.get_backend(handle))
-    return handle
+    return validate_process_group(group, process_group, before="constructing a parallel module")

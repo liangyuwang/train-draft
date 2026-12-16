@@ -51,8 +51,13 @@ def _complete():
     """CPU calls complete on return."""
 
 
+def supports_bfloat16(torch, target):
+    """Run only inside the selected device scope."""
+    return target.type != "cuda" or torch.cuda.is_bf16_supported()
+
+
 def require_bfloat16(torch, target):
-    if target.type == "cuda" and not torch.cuda.is_bf16_supported():
+    if not supports_bfloat16(torch, target):
         raise BenchmarkUnavailable(f"{target} does not support bfloat16")
 
 
