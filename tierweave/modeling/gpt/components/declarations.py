@@ -3,9 +3,9 @@ from .registry import ComponentComparison
 
 
 def _projection_inputs(**settings):
-    from .low_precision import _inputs
+    from .low_precision import low_precision_inputs
 
-    return _inputs(**settings)
+    return low_precision_inputs(**settings)
 
 
 def low_precision_comparison(base, name, *, workload=None, inputs=_projection_inputs, **options):
@@ -15,30 +15,6 @@ def low_precision_comparison(base, name, *, workload=None, inputs=_projection_in
         logical=base.workload, reference=base.reference, inputs=inputs, devices=("cuda",),
         defaults={**base.defaults, "hidden_size": 128, "mode": "prefill", "dtype": "bfloat16", **options},
     )
-
-
-# Older ComponentComparison pickles reference these two functions by name.
-# Reuse the current owner's checks only for an unambiguous matching schema.
-def _restore_inputs(distributed, *, logical, resources, **settings):
-    from .registry import list_components
-
-    owners = {id(item): item for info in list_components(logical.kind) for item in info.comparisons
-              if item.logical == logical.workload and bool(item.backends) == distributed
-              and (distributed or item.workload.endswith(".low_precision"))}
-    if len(owners) != 1:
-        raise ValueError("Comparison declaration changed; rediscover it from the current component registry")
-    owner, = owners.values()
-    if settings.keys() != owner.defaults.keys():
-        raise ValueError("Comparison parameters changed; rediscover the current declaration")
-    return owner.inputs(logical=logical, resources=resources, **settings)
-
-
-def parallel_inputs(*, attention_tokens=None, **settings):
-    return _restore_inputs(True, **settings)
-
-
-def _low_precision_inputs(**settings):
-    return _restore_inputs(False, **settings)
 
 
 def matmul_metrics(shape, forward_macs, work, *, mode, dtype=None):

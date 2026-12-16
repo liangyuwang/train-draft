@@ -171,7 +171,10 @@ and preserve their types (`str`, `int`, `bool`). Two optional runner settings
 are `reference_dtype` and `performance_baseline`. Keep them and `shape`,
 `device`, `seed`, `rtol`, `atol`, `logical_operands` and `reference` out of `defaults`. The manifest's
 `baseline` must match `reference`. Use `"candidates": "registered"` for
-all declared alternatives. The serialized declaration contains no callable.
+all declared alternatives. The JSON declaration contains no callable.
+Store manifests and JSON reports across versions and rediscover the input
+factory from the installed registry. Python comparison objects reference
+live functions and can be exchanged between workers running the same code.
 
 ### Input factory return format
 

@@ -534,11 +534,11 @@ def _quantized_attention(config, implementation, attention_backend, output_dtype
 
 
 def _low_precision_attention_inputs(*, mode, **settings):
-    from ..low_precision import _inputs
+    from ..low_precision import low_precision_inputs
 
     if mode != "prefill":
         raise ValueError("Uncached SDPA compares full-sequence prefill")
-    setup = _inputs(mode=mode, **settings)
+    setup = low_precision_inputs(mode=mode, **settings)
     setup["conditions"]["attention_backend"] = "sdpa"
     return setup
 

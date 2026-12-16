@@ -43,8 +43,8 @@ def _bind_projections(module, weights, stack, dtype, target, quantized):
     return backends, weights
 
 
-def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dtype, mode,
-            bind=_bind_projections, require_alignment=False, **options):
+def low_precision_inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dtype, mode,
+                         bind=_bind_projections, require_alignment=False, **options):
     """Bind the family's physical representation to one logical inference comparison."""
     shape = (batch_size, sequence_length, hidden_size)
     if resources is not None or min(shape) < 1 or dtype not in ("float16", "bfloat16"):

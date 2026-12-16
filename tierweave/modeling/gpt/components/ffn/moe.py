@@ -392,11 +392,11 @@ def _bind_expert_weights(module, weights, stack, dtype, target, quantized):
 
 
 def _low_precision_moe_inputs(*, dtype, bias, **settings):
-    from ..low_precision import _inputs
+    from ..low_precision import low_precision_inputs
 
     if dtype != "bfloat16" or bias:
         raise ValueError("Prepared local MoE requires BF16 and bias=False")
-    return _inputs(dtype=dtype, bias=bias, bind=_bind_expert_weights, require_alignment=True, **settings)
+    return low_precision_inputs(dtype=dtype, bias=bias, bind=_bind_expert_weights, require_alignment=True, **settings)
 
 
 _SWIGLU_BENCHMARK = _moe_benchmark("swiglu", _swiglu_moe_inputs)
