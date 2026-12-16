@@ -39,6 +39,27 @@ class PreparedModuleTests(unittest.TestCase):
         mapping.start()
         self.addCleanup(mapping.stop)
 
+    def test_previous_serialized_input_factories_use_current_owner_checks(self):
+        import pickle
+        from functools import partial
+        from tierweave.modeling.gpt.components import declarations
+
+        cases = {item.workload: item for item in list_benchmarks(gpt)}
+        for name, old, invalid in (
+            ("attention.parallel", partial(declarations.parallel_inputs, attention_tokens=None), {"mode": "decode"}),
+            ("attention.causal.low_precision", declarations._low_precision_inputs, {"mode": "decode"}),
+            ("ffn.moe.swiglu.low_precision", declarations._low_precision_inputs, {"bias": True}),
+        ):
+            item = cases[name]
+            spec = pickle.loads(pickle.dumps(replace(item.declaration, inputs=old)))
+            settings = dict(spec.defaults, logical=item.logical, resources=None)
+            with self.subTest(workload=spec.workload):
+                self.assertIn("prepare", spec.inputs(**settings))
+                with self.assertRaises(ValueError):
+                    spec.inputs(**{**settings, **invalid})
+                with self.assertRaisesRegex(ValueError, "rediscover"):
+                    spec.inputs(**settings, cache=True, history_length=0, page_size=8)
+
     def test_ordinary_imports_keep_measurement_implementations_dormant(self):
         source = """
 import sys
