@@ -142,6 +142,13 @@ class OptimizerShardIntegrationTests(unittest.TestCase):
                         model = description(chunks=chunks, cpu=cpu)
                         plan = joint_plan(model, statistics=statistics)
                         validate_manifests(model.mesh.groups(), plan.manifests)
+                        # PP transfers may interleave. Check launch order only,
+                        # allowing owner synchronization to overlap the next reduction.
+                        reductions = sorted(model.layout_plan.buckets,
+                                            key=lambda bucket: plan.update_orders[f"reduce/{bucket.id}"])
+                        for first, second in zip(reductions, reductions[1:]):
+                            self.assertLess(plan.update_orders[f"owner_sync/{first.id}"],
+                                            plan.update_orders[f"reduce/{second.id}"])
                         for bucket in model.layout_plan.buckets:
                             reduce_token, sync_token, publish_token = (
                                 f"{operation}/{bucket.id}" for operation in ("reduce", "owner_sync", "publish"))
@@ -157,6 +164,9 @@ class OptimizerShardIntegrationTests(unittest.TestCase):
                                 self.assertEqual(reduction.group, bucket.optimizer_group_for(rank).name)
                                 self.assertEqual(reduction.root, bucket.owner_for(rank))
                                 self.assertEqual(reduction.domain, "cpu" if cpu else "device")
+                                publication = calls[plan.update_orders[publish_token]]
+                                self.assertEqual((publication.operation, publication.group, publication.root),
+                                                 ("broadcast", reduction.group, reduction.root))
                                 sync = calls.get(plan.update_orders[sync_token])
                                 self.assertEqual(sync is not None, rank in bucket.owner_ranks)
                                 if sync is not None:

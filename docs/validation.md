@@ -1,5 +1,86 @@
 # Validation boundaries
 
+## Stage 0 training baseline
+
+On 2026-12-16, the full suite ran 3,106 tests on macOS arm64 with
+Python 3.11.10 and PyTorch 2.5.1 CPU. It passed 3,055 and skipped 51.
+The final focused run passed 143 checks and skipped two GPU tests.
+All 21 scale and distributed optimizer planning tests passed with `-B -S`.
+
+The [two-rank Gloo comparison](../tests/test_parallel_training_benchmark.py)
+ran the unchanged DP and optimizer replication workloads. Separate checks
+verified explicit AdamW and Muon assignments, including router and headwise
+units. The [four-rank suite](../tests/test_optimizer_sharding_training.py)
+covered 16 configurations. Its tied case used two different microbatches
+per step for two steps, two optimizer subgroups, and independent dense
+gradients, clipping and AdamW equations. Each rank performed full graph
+certification on the first step and reused it on the second.
+See the [Stage 0 checks](training_sharding.md#0-establish-a-reference-that-can-detect-the-wrong-policy-or-layout)
+for rejection, no-update steps, PP/VPP order and publication fences.
+
+Each FP32 field in the tiny placement control occupied 3,968 bytes.
+Published weights, masters and AdamW moments matched within test tolerances
+across inherited placement and `offload=[]`. Each replica kept a CPU weight mirror.
+For singleton optimizer groups every rank follows the owner row.
+
+| Role | All store arenas on CPU in this simulation | Host-designated arenas, inherited → empty list | Peak leased staging, inherited → empty list |
+| --- | ---: | ---: | ---: |
+| Owner | 23,808 B | 15,872 → 3,968 B | 3,968 → 0 B |
+| Other replica | 11,904 B | 3,968 → 3,968 B | 3,968 → 0 B |
+
+These counts exclude initialization peaks and allocator overhead. CPU
+execution exercises both logical tiers. GPU transfers remain unmeasured.
+
+### Cold planning with logical ranks
+
+Each [training-scale command](benchmarking.md#measure-training-plan-scale)
+ran once in a fresh Python process with `-B -S`. Full previews passed joint
+validation. Time includes description, layout and compilation. Peak RSS
+includes the subsequent JSON export. The last two columns count unique
+P2P peers by group and record visits in the original pair loop for one
+pass, derived from the generated manifests.
+
+| Case | DP | Blocks | Tasks | Effective edges | Calls | JSON bytes | Seconds | RSS MiB | Peers | Visits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dense | 1 | 32 | 529 | 35,021 | 34 | 1,550,605 | 0.076 | 53.8 | 0 | 0 |
+| Dense | 8 | 32 | 3,400 | 210,598 | 528 | 8,616,081 | 0.433 | 115.5 | 0 | 11,088 |
+| Dense | 64 | 32 | 25,856 | 1,580,771 | 4,224 | 63,508,079 | 5.684 | 526.1 | 0 | 798,336 |
+| Dense | 1 | 80 | 1,297 | 107,645 | 82 | 4,815,535 | 0.194 | 80.3 | 0 | 0 |
+| Dense | 1 | 128 | 2,065 | 198,704 | 130 | 9,023,227 | 0.370 | 116.8 | 0 | 0 |
+| Uneven | 8 | 32 | 3,400 | 210,608 | 528 | 8,619,286 | 0.436 | 116.6 | 0 | 11,088 |
+| Uneven | 64 | 3 | 3,410 | 9,773 | 512 | 3,018,656 | 0.705 | 78.0 | 0 | 96,768 |
+| Pipeline, 16 ranks | 8 | 32 | 5,192 | 296,058 | 1,088 | 13,688,495 | 0.794 | 157.4 | 8 | 29,376 |
+
+Dense 32-Block previews at DP 256 and 1,024 returned `skipped` before mesh
+creation. Both exceed the default 64-rank and 2,048 rank-Block budgets.
+The following two experiments ran independently at all five DP sizes.
+
+| DP | Whole master layout ms | Ranks without masters | Max master GiB | Manifest validation ms | Validator process RSS MiB | Group pairs | Record visits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.025 | 0 | 32 | 0.242 | 39.2 | 0 | 0 |
+| 8 | 1.383 | 0 | 4 | 1.495 | 39.8 | 28 | 5,600 |
+| 64 | 6.859 | 32 | 1 | 16.203 | 43.7 | 2,016 | 403,200 |
+| 256 | 61.866 | 224 | 1 | 145.048 | 58.7 | 32,640 | 6,528,000 |
+| 1,024 | 878.148 | 992 | 1 | 1,850.823 | 117.7 | 523,776 | 104,755,200 |
+
+The layout planner assigned 32 one-GiB matrices. At DP 1,024 the mean
+master load was 32 MiB. [Cuts within each matrix](training_sharding.md#shard-groups-replicas-and-capacity)
+at shard degree 1,024 would give every rank that load. The validator
+received a separate single group of 100 all-reduces per rank, with zero
+P2P peers. Increasing rank count still increases the current pair scan.
+
+The uneven three-Block input gives 22 MiB per rank under hypothetical
+64-way cuts. The first two full views total 1,152 MiB. Assuming 4 ms for
+the gather and 1 ms for overlapping compute gives a 3 ms wait lower bound.
+The [equal-byte Muon control](../tests/test_distributed_optimizer_planning.py)
+shows the planner balances one square matrix against four rectangular ones
+before assigning the next unit. Even with known local shard timings,
+the duration of each assembled unit remains unknown.
+
+These single observations set no timing thresholds. They do not measure
+FSDP/HSDP execution, distributed certification latency, network traffic,
+GPU memory or cluster throughput.
+
 ## Native backend ownership and ordinary CPU execution
 
 On 2026-12-15, the full suite ran 3,097 tests on macOS arm64 with

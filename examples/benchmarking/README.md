@@ -153,18 +153,23 @@ project. Neither the package nor the examples impose an official scoring policy.
 
 ## Standalone experiments
 
-Use the same [CLI](../../scripts/benchmark.py) for the four experiments
+Use the same [CLI](../../scripts/benchmark.py) for experiments
 with dedicated timing boundaries and report formats. The previous script
 paths have been retired. Append `--help` to inspect each command.
 
 | Command after `python scripts/benchmark.py` | Experiment |
 | --- | --- |
 | `training-optimizer` | [Complete single-rank training steps](experiments/training_optimizer.py) and native optimizer dispatch |
+| `training-scale` | [Training plans, owner loads and manifest validation](experiments/training_scale.py) with logical ranks and no tensor allocation |
 | `tp-optimizer` | [Tensor-parallel training steps](experiments/tp_optimizer.py) under torchrun with two or four ranks |
 | `decode-graph` | [Eager and graph decode](experiments/decode_graph.py), replay and streaming latency |
 | `python-overhead` | [Execution overhead](experiments/python_overhead.py) and optional cProfile output |
 
-For cross-checkout runs, select a trusted framework checkout with
+For [training scale](../../docs/benchmarking.md#measure-training-plan-scale), use
+the current checkout. Start with `python scripts/benchmark.py training-scale --dp 8`.
+Use `--case capacity` or `--case manifest` to inspect larger groups independently.
+
+For experiments offering cross-checkout runs, select a trusted framework checkout with
 `--source-root` in a fresh process. The experiment code stays with the CLI.
 See [profiling](../../docs/runtime_profiling.md) and [decode graphs](../../docs/native_graphs.md)
 for complete commands and hardware requirements.

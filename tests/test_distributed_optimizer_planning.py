@@ -90,6 +90,24 @@ class DistributedOptimizerPlanningTests(unittest.TestCase):
         self.assertEqual([group.numel * 4 for group in default.microgroups], [256 << 20, 128 << 20])
         self.assertEqual([group.numel * 4 for group in small.microgroups], [128 << 20] * 3)
 
+    def test_equal_byte_muon_units_balance_by_matrix_work(self):
+        # Every matrix is 64 MiB. With the same phases the square unit costs
+        # four rectangular units, so rank 1 catches up after a, b, c and d.
+        parameters, groups, bindings = fixture(units=("a", "b", "c", "d", "e", "square"))
+        for i, binding in enumerate(bindings):
+            shape = (4096, 4096) if binding.logical_key == "square" else (1024, 16384)
+            rows = shape[0] // 2
+            shard = ParameterShard("weight", shape, 0, ((binding.rank * rows, (binding.rank + 1) * rows),))
+            # Known shard timings cannot predict the duration of an assembled matrix.
+            parameters[i] = replace(parameters[i], shape=shard.local_shape, optimizer_seconds=0.01)
+            bindings[i] = replace(binding, shard=shard)
+        layout = plan(parameters, groups, bindings, optimizer_group_bytes=384 << 20)
+        tasks = layout.optimizer_plan.tasks
+        self.assertEqual({t.numel * 4 for t in tasks}, {64 << 20})
+        self.assertEqual({t.unit_key: t.host_rank for t in tasks},
+                         {"square": 0, "a": 1, "b": 1, "c": 1, "d": 1, "e": 0})
+        self.assertEqual(dict(layout.seconds_by_rank), {0: None, 1: None})
+
     def test_task_routing_cannot_silently_swap_original_coordinates(self):
         parameters, groups, bindings = fixture()
         result = plan(parameters, groups, bindings)

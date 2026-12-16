@@ -301,6 +301,7 @@ return a failing exit status when the requested device or runtime is unavailable
 | Step scheduling through [`TrainingEngine.train_step`](integrated_training.md) | Prefetch/optimizer/gradient windows, clipping and finite rejection have [EffectSpec](../tierweave/training/policy/options.py) declarations. | [Step behavior Test](../tests/test_step_behavior_engine.py), [cache Test](../tests/test_training_plan_cache.py), [cleanup Test](../tests/test_training_cleanup.py), [optimizer controls](../tests/test_nanogpt_training.py), [value lifetime](../tests/test_executor.py), [window Test](../tests/test_training_step_configuration.py). | Local step Case compares all three windows and checks plan reuse. Scripts cover selected optimizer and dispatch workloads. | [Recipe counts](validation.md#step-controls-task-lifetimes-and-serving). Nonempty slot capacities and dependency changes are distinct from measured lease peaks and completed durations. | Nonfinite/no-update behavior, clipping and phase comparisons. No portable speed threshold. |
 | CPU offload and hierarchy through [`OffloadPolicy`, `ResourceTopology`](cpu_offload.md) | Weight/master/gradient/state placement and reduction device. Mathematical equivalence has same-dtype/formula/lifecycle conditions. | [Effects Test](../tests/test_offload_configuration.py), [hybrid Test](../tests/test_hybrid_updates.py), [hierarchy Test](../tests/test_cpu_hierarchy.py). | Local step Case and optimizer Scripts cover selected placement paths. | Arena/slot Estimates and local staging lease peaks. Actual shared-memory residency and DMA bandwidth need measurement. | Matched placement combinations with completed transfers, CPU/device peaks and rounding evidence. SSD remains unimplemented. |
 | DP/TP/CP/SP/EP/PP/VPP through [training layouts](module_parallelism.md), [pipeline](pipeline.md) | Explicit groups, replica normalization, optimizer units and schedule boundaries. Supported combinations are owner-defined. | [Training Test](../tests/test_nanogpt_training_parallel.py), [TP/EP Test](../tests/test_tp_ep_training.py), [VPP Test](../tests/test_vpp_engine.py). Reconstruct logical gradients/weights. | [Parallel training Case](../examples/benchmarking/README.md#compare-training-configurations) for DP, TP, CP, SP, EP and optimizer sharding. PP and VPP retain separate tests. | Planner capacity/liveness Estimates, not physical peaks. | Strong/weak scaling with fixed global work. Real NCCL overlap and partition/RNG alignment. |
+| [Training plan scale](#measure-training-plan-scale) | Logical DP, block sizes, PP and expert groups, preview budgets. | [Structural controls](../tests/test_training_scale.py) for owners, peers, validation and skipped cases. | [Single-process CPU record](validation.md#stage-0-training-baseline) for cold previews, layouts and manifest validation. | Serialized plans, process RSS and field bytes. Shard cuts and exposed waits are estimates. | Distributed certification, warm hit cost and hardware scaling. |
 
 ## Inference and online workflows
 
@@ -483,6 +484,57 @@ The measurement covers a forward pass, mean next-token cross entropy and
 backward. Compare logits, loss and every unique parameter gradient. The
 token embedding and output head share one gradient. For optimizer state,
 weight publication or scheduling controls, use the completed-step case below.
+
+### Measure training plan scale
+
+Run one [training-scale experiment](../examples/benchmarking/experiments/training_scale.py)
+per fresh process. The command writes one JSON object and needs only the
+standard library. All ranks are logical. No training step or network exchange runs.
+
+```sh
+python -B -S scripts/benchmark.py training-scale --dp 8 --blocks 32
+python -B -S scripts/benchmark.py training-scale --case uneven --dp 64 --blocks 3 --compute-ms 1 --gather-ms 4
+python -B -S scripts/benchmark.py training-scale --case pipeline --dp 8 --blocks 32
+python -B -S scripts/benchmark.py training-scale --case capacity --dp 1024
+python -B -S scripts/benchmark.py training-scale --case manifest --dp 1024
+```
+
+`--dp` counts dense replicas per stage (1–1,024, default 8). Model cases use
+`--blocks` across all stages (1–128, default 32). Each FP32 matrix gets its
+own AdamW bucket with device placement. Choose the measurement with `--case`.
+
+| Case | What runs |
+| --- | --- |
+| `dense` (default) | Compile and validate a one-microbatch preview with a 1 GiB matrix per Block. |
+| `uneven` | Cycle through 128, 1,024 and 256 MiB matrices. Report the first two full views and [hypothetical cuts](training_sharding.md#unequal-blocks-and-scheduling-costs). Requires at least two Blocks. |
+| `pipeline` | Split Blocks across two stages. Each Block has one 64 MiB expert on each of two lanes. Requires even DP and at least two Blocks. Exercises sparse stage transfers and expert ownership. Token routing is outside this case. |
+| `capacity` | Plan dense whole buckets for a single group. Compare the actual FP32 master loads with arithmetic cuts inside each matrix for every divisor of DP, including per-copy padding. |
+| `manifest` | Validate one group with 100 all-reduces per rank. Rank lists share immutable calls. Omit `--blocks`. |
+
+For `uneven`, optional `--compute-ms` and `--gather-ms` are finite nonnegative
+assumptions. The wait lower bound is `max(0, gather − compute)` if gathering
+the second matrix starts with the first computation. Missing inputs leave it
+`null`. These values have no effect on the plan.
+
+In full previews, `fields_by_rank` includes the planned CPU weight mirror
+even with device placement. These byte counts describe model storage.
+The preview process allocates only metadata. AdamW elements count work
+assigned to each owner. Missing optimizer durations remain unknown.
+
+Full previews check two positive integer budgets before constructing the mesh.
+`--max-preview-ranks` defaults to 64 physical positions including PP.
+`--max-rank-blocks` defaults to 2,048 for DP times total Blocks. Exceeding
+either returns `status=skipped` with a reason. These bounds limit case size.
+Check available memory before increasing them. Capacity and manifest cases
+avoid full graph expansion and use their own timing fields.
+
+`planning_seconds` includes model description and cold compilation through
+validation and plan identity. `plan_json_bytes` measures a separate compact
+UTF-8 export. `peak_process_rss_bytes` includes imports and export on macOS
+and Linux and is `null` elsewhere. `baseline_pair_scan` derives the original
+loop's work for one pass from each group and its actual rank-list lengths.
+`p2p_peers` counts distinct unordered peers per group in the manifests.
+See the [measurements and limits](validation.md#stage-0-training-baseline).
 
 ### Compare local optimizer calculations
 

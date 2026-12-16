@@ -642,7 +642,8 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Proposed work.** Start with one regression change. Name selection can ship
+**Stage 0 has a [CPU reference and scale record](validation.md#stage-0-training-baseline).**
+The remaining implementation stages are proposed. Name selection can ship
 on the current store while field mapping and collective support progress
 independently. The first distributed milestone is a complete AdamW step with
 two owners sharing one transfer group. Numbers refer to the migration stages.
@@ -672,31 +673,37 @@ a different strategy.
 
 ### 0. Establish a reference that can detect the wrong policy or layout
 
-Extend the existing [parallel training checks](../tests/test_parallel_training_benchmark.py)
-and [four-rank subgroup cases](../tests/test_optimizer_sharding_training.py).
-Keep the [two-rank workloads](../examples/benchmarking/parallel_training.json)
+The [parallel training checks](../tests/test_parallel_training_benchmark.py)
+keep the [two-rank workloads](../examples/benchmarking/parallel_training.json)
 `training_dp` and `training_optimizer_replication` unchanged as controls.
-Use explicit expected assignments in a small test. The
+The tests check explicit assignments for dense and expert keys, including
+the router and managed Muon units. The
 [dense comparison](../examples/benchmarking/workloads/parallel_training.py)
 also calls `optimizer_configs`, so a policy error can affect both sides.
 
-Run two accepted updates from a fixed initial state with two microbatches
-per update. Compare logical gradients, clipping, published weights, masters,
-moments, update counts and versions. Include two same-shaped matrices with
-different decay settings and a tied parameter used twice. In separate cases
-exercise [nonfinite rejection](../tests/test_hybrid_updates.py) and a
+The tied case in the [four-rank reference](../tests/test_optimizer_sharding_training.py)
+runs two accepted updates from a fixed initial state with two distinct
+microbatches per update. A dense autograd reference and independent AdamW
+equations check logical gradients, clipping, published weights, masters
+and moments. The test also checks update counts and versions.
+Two same-shaped matrices have different decay settings
+and one appears twice. Separate tests cover
+[nonfinite rejection](../tests/test_engine.py) and a
 [successful no-update step](../tests/test_step_behavior_distributed.py).
 The former cannot commit optimizer writes. The latter advances the published
 version while retaining both moments and the update count. This change leaves
 production paths and defaults untouched.
 
-Keep existing [ZeRO-1 subgroup integration](../tests/test_optimizer_shard_integration.py)
-with ordinary and virtual stages in the regression set. Verify the order of
-owner synchronization relative to subsequent reductions and [reader and
-publication fences](../tests/test_gradient_communication_order.py). Compare
-the inherited example placement with a separate `offload=[]` run. Record
-actual host allocations in each. Check [device publication](../tests/test_device_publication.py)
-and [transfer slot sizes](../tests/test_component_buffers.py) independently.
+The [ZeRO-1 subgroup checks](../tests/test_optimizer_shard_integration.py)
+verify that owner synchronization launches before the next reduction in
+ordinary and virtual stages. The operations may overlap. Separate
+[publication checks](../tests/test_gradient_communication_order.py) require
+readers to release storage before overwrite and publication to finish before
+version commit. The two-rank test compares the inherited placement with
+`offload=[]`, including allocated arenas, leased staging and published values.
+Separate tests cover
+[device publication](../tests/test_device_publication.py) and
+[transfer slot sizes](../tests/test_component_buffers.py).
 CPU/Gloo can exercise the logical device path without establishing GPU costs.
 
 ### 1. Deliver name selection on today's storage
@@ -820,10 +827,13 @@ the [measurement criteria](#inspection-and-performance-evidence).
 
 ### Scalability work and test matrix
 
-Start this work at stage 0. Reuse [metadata-only preview](../tierweave/training/inspection/preview.py)
-and the production validator. Increase case sizes within an explicit host
-budget. Record any uncompiled cases and their limiting resource. The sizes
-below are proposed test inputs, with no implied performance results.
+Stage 0 uses [metadata-only preview](../tierweave/training/inspection/preview.py),
+the bucket planner and the production validator. Run the
+[scale experiment](benchmarking.md#measure-training-plan-scale) under an explicit
+host budget. Keep [structural controls](../tests/test_training_scale.py) and
+[measured results](validation.md#stage-0-training-baseline) separate. Record
+uncompiled cases and their limiting resource. Validator and protocol changes
+remain future work.
 
 | Change | Evidence and acceptance |
 | --- | --- |

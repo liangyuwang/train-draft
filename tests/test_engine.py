@@ -348,6 +348,26 @@ class EngineNumericsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             engine.train_step([batch], self.loss)
 
+    def test_nonfinite_second_microbatch_preserves_published_adamw_state(self):
+        torch = self.torch
+        engine, _ = self.make_engine(torch.nn.Linear(2, 2, bias=False))
+        valid = self.Microbatch(torch.eye(2), torch.zeros(2, 2))
+        engine.train_step([valid, valid], self.loss)
+        entry = engine.store.entries["weight"]
+        self.assertEqual(set(entry.optimizer_state), {"first_moment", "second_moment"})
+        self.assertTrue(all(torch.count_nonzero(value) for value in entry.optimizer_state.values()))
+        before = {name: value.clone() for name, value in entry.optimizer_state.items()}
+        master, published = entry.master.clone(), entry.backing.clone()
+
+        invalid = self.Microbatch(valid.input, torch.full_like(valid.target, float("nan")))
+        with self.assertRaises(FloatingPointError):
+            engine.train_step([valid, invalid], self.loss)
+        self.expected_backend_failures[engine.executor.backend] = FloatingPointError
+        torch.testing.assert_close(entry.optimizer_state, before, rtol=0, atol=0)
+        torch.testing.assert_close(entry.master, master, rtol=0, atol=0)
+        torch.testing.assert_close(entry.backing, published, rtol=0, atol=0)
+        self.assertEqual((engine.version, entry.version, entry.master_version, entry.optimizer_step), (1, 1, 1, 1))
+
     def test_rank_local_numeric_rejection_does_not_close_the_backend(self):
         from tierweave.training.optimizers.norms import accepted_coefficient
 

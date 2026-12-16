@@ -154,9 +154,15 @@ class GradientCommunicationOrderTests(unittest.TestCase):
                     self.assertTrue(set(plan.reduction_ids.values()) <= _ancestors(graph, plan.statistics_id))
                     for bucket in buckets:
                         commit = f"step0/publish/{bucket.id}/commit"
-                        self.assertIn(f"release/{bucket.id}", _ancestors(graph, commit))
+                        # The payload can overwrite a reader's storage before the version commit.
+                        release = f"release/{bucket.id}"
+                        prepare = "device" if bucket.device_publication else "cpu_broadcast"
+                        self.assertIn(release, _ancestors(graph, f"step0/publish/{bucket.id}/{prepare}"))
+                        self.assertTrue({release, plan.publication_ids[bucket.id]} <= _ancestors(graph, commit))
                         if rank in bucket.owner_ranks:
                             stage = f"step0/optimizer/{bucket.id}/component_stage"
+                            device_commit = f"step0/optimizer/{bucket.id}/component_device_commit"
+                            self.assertIn(release, _ancestors(graph, device_commit))
                             self.assertIn(plan.reduction_ids[bucket.id], _ancestors(graph, stage))
                             self.assertIn(plan.acceptance_id, _ancestors(graph, stage))
                             self.assertIn(stage, _ancestors(graph, commit))

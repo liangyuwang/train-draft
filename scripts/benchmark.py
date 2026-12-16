@@ -3,6 +3,7 @@
     python scripts/benchmark.py list
     python scripts/benchmark.py compare before.json after.json --max-regression-percent 5
     python scripts/benchmark.py training-optimizer --help
+    python scripts/benchmark.py training-scale --help
     torchrun --standalone --nproc-per-node=2 scripts/benchmark.py tp-optimizer --help
     python scripts/benchmark.py decode-graph --help
     python scripts/benchmark.py python-overhead --help
@@ -379,7 +380,7 @@ def main(argv=None) -> int:
     # These experiments may select a different framework checkout. Dispatch
     # before arguments() imports TierWeave, using only known entry points.
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] in ("training-optimizer", "tp-optimizer", "decode-graph", "python-overhead"):
+    if argv and argv[0] in ("training-optimizer", "training-scale", "tp-optimizer", "decode-graph", "python-overhead"):
         from importlib import import_module
 
         experiment = import_module("examples.benchmarking.experiments." + argv[0].replace("-", "_"))

@@ -1,4 +1,5 @@
 """Check the same global nanoGPT update through the manifest and group runner."""
+from contextlib import closing
 from datetime import timedelta
 import importlib.util
 from pathlib import Path
@@ -8,6 +9,11 @@ import unittest
 from unittest.mock import patch
 
 from examples.benchmarking.workloads import parallel_training
+from examples.model.nanogpt import NanoGPTConfig
+from examples.parallel import ParallelConfig
+from examples.training.config import TrainConfig
+from examples.training.distribution import training_topology
+from examples.training.session import causal_loss_sum, make_session
 from tierweave.benchmarking import BenchmarkRegistry, run_benchmark, run_manifest
 
 
@@ -18,6 +24,59 @@ def _registry():
     registry = BenchmarkRegistry()
     parallel_training.register_parallel_training(registry)
     return registry
+
+
+def _check_dp_placement(test, rank, shard_size, offload):
+    import torch
+    import torch.distributed as dist
+    from tierweave.runtime import Communicator, ProcessGroups
+    from tierweave.training import Microbatch
+
+    parallel = ParallelConfig(dp=2)
+    model = NanoGPTConfig(vocab_size=17, block_size=8, n_layer=1, n_head=2, n_embd=8)
+    config = TrainConfig(parallel=parallel, optimizer_shard_size=shard_size,
+                         batch_size=1, microbatches=1, offload=offload)
+    tokens = torch.arange(8).reshape(1, 8) + rank
+    decayed = {"embedding.token.weight", "embedding.position.weight",
+               "blocks.0.attention.qkv.weight", "blocks.0.attention.projection.weight",
+               "blocks.0.mlp.up.weight", "blocks.0.mlp.down.weight"}
+    # Two embeddings, QKV and projection, two MLP matrices and three norm scales.
+    payload = 4 * ((17 + 8) * 8 + (4 + 8) * 8 * 8 + 3 * 8)
+    # One bucket fits this model. Singleton groups replicate all AdamW fields.
+    owns = rank == 0 or shard_size == 1
+    inherited = offload is None
+    with closing(ProcessGroups.create(training_topology(parallel), backend="gloo", warmup=False)) as groups:
+        with make_session(model, config, rank=rank, world_size=2, communicator=Communicator(groups),
+                          control_group=dist.group.WORLD) as session:
+            store = session.store
+            step = session.engine.train_step((Microbatch(tokens, tokens + 1),), causal_loss_sum,
+                                             loss_scale=1 / 16, control_group=dist.group.WORLD)
+            # CPU simulates both tiers. Count actual arenas once, then
+            # distinguish host placement from physical CPU allocation.
+            host_arenas = sum(store.arenas[b.id].nbytes for b in store.layout_plan.buffers_for_rank(rank)
+                              if b.location == "cpu")
+            cpu_arenas = sum(t.nbytes for t in store.arenas.values() if t.device.type == "cpu")
+            test.assertEqual(cpu_arenas, payload * (6 if owns else 3))
+            test.assertEqual(host_arenas, payload * (4 if owns and inherited else 1))
+            test.assertEqual(store.entries.keys(), decayed | {"head.norm.weight", "blocks.0.attention_norm.weight",
+                                                              "blocks.0.mlp_norm.weight"})
+            for key, entry in store.entries.items():
+                recipe = entry.spec.optimizer
+                test.assertEqual((recipe.kind, recipe.weight_decay), ("adamw", .1 if key in decayed else 0.), key)
+                test.assertEqual(entry.master is not None, owns)
+                test.assertEqual(set(entry.optimizer_state), {"first_moment", "second_moment"} if owns else set())
+                test.assertEqual(entry.gpu_version, 1)
+                test.assertEqual(entry.weight.backing_version, 1 if inherited else 0)
+            tasks = [span.task_id for span in step.execution.spans if "/publish/" in span.task_id]
+            test.assertEqual(any(t.endswith("/device") for t in tasks), not inherited)
+            test.assertEqual(any(t.endswith("/load") for t in tasks), inherited)
+            test.assertEqual(any(t.endswith("/broadcast") for t in tasks), shard_size is None)
+            test.assertEqual(store.pool.peak_bytes, payload if inherited else 0)
+            test.assertEqual(store.pool.used_bytes, 0)
+            # A device publication can leave the CPU backing one version behind.
+            return {key: (entry.gpu_weight.clone(), entry.master.clone() if owns else None,
+                          {name: value.clone() for name, value in entry.optimizer_state.items()})
+                    for key, entry in store.entries.items()}
 
 
 def _worker(rank, rendezvous):
@@ -42,6 +101,10 @@ def _worker(rank, rendezvous):
         test.assertTrue(suite.passed)
         test.assertTrue(torch.equal(torch_rng, torch.get_rng_state()))
         test.assertEqual(python_rng, random.getstate())
+        for shard_size in (None, 1):
+            inherited = _check_dp_placement(test, rank, shard_size, None)
+            device = _check_dp_placement(test, rank, shard_size, [])
+            torch.testing.assert_close(device, inherited)
         published = parallel_training._published
 
         def corrupt(*args):
@@ -66,6 +129,46 @@ def _worker(rank, rendezvous):
 
 
 class ParallelTrainingBenchmarkTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
+    def test_session_assignments_are_independent_of_the_dense_reference(self):
+        import torch
+
+        # Both sides of the numerical comparison use optimizer_configs. Check
+        # the installed recipes against explicit names, including the router.
+        model = NanoGPTConfig(vocab_size=17, block_size=8, n_layer=1, n_head=2, n_embd=8,
+                              num_experts=2, bias=True)
+        matrices = ("blocks.0.attention.qkv.weight", "blocks.0.attention.projection.weight",
+                    "blocks.0.mlp.router.weight", "blocks.0.mlp.experts.0.up.weight",
+                    "blocks.0.mlp.experts.0.down.weight", "blocks.0.mlp.experts.1.up.weight",
+                    "blocks.0.mlp.experts.1.down.weight")
+        scales = ("head.norm.weight", "blocks.0.attention_norm.weight", "blocks.0.mlp_norm.weight")
+        biases = tuple(key.removesuffix("weight") + "bias" for key in matrices if key != "blocks.0.mlp.router.weight")
+        self.addCleanup(random.setstate, random.getstate())
+        for kind in ("adamw", "muon"):
+            config = TrainConfig(optimizer=kind, weight_decay=.03)
+            expected = {**dict.fromkeys(("embedding.token.weight", "embedding.position.weight"), ("adamw", .03)),
+                        **dict.fromkeys(matrices, (kind, .03)), **dict.fromkeys(scales + biases, ("adamw", 0.))}
+            with self.subTest(kind=kind), torch.random.fork_rng(devices=[]), make_session(model, config) as session:
+                store = session.store
+                recipes = {key: entry.spec.optimizer for key, entry in store.entries.items()}
+                self.assertEqual({k: (v.kind, v.weight_decay) for k, v in recipes.items()}, expected)
+                for recipe in recipes.values():
+                    self.assertEqual(dict(recipe.bindings), {"lr": "optimizer.lr"})
+                if kind == "adamw":
+                    self.assertIsNone(store.optimizer_plan)
+                    continue
+                tasks = store.optimizer_plan.tasks
+                self.assertEqual(len(tasks), 2)
+                self.assertEqual({t.unit_key: (t.unit_layout.signature, t.math_plan.parameter_shape) for t in tasks},
+                                 {"blocks.0.attention.qkv.weight": ((0, 4), (6, 4, 8)),
+                                  "blocks.0.attention.projection.weight": ((1, 4), (2, 8, 4))})
+                managed = {task.unit_key for task in tasks}
+                for key in matrices:
+                    self.assertEqual(set(store.entries[key].optimizer_state), set() if key in managed else {"momentum"})
+                for task in tasks:
+                    self.assertEqual(task.optimizer, recipes[task.unit_key])
+                    self.assertEqual(set(store.optimizer_unit_states[task.id].states), {"momentum"})
+
     def test_manifest_validation_needs_no_runtime(self):
         registry = _registry()
         self.assertEqual(registry.distributed_workloads, {"training.nanogpt.parallel"})
