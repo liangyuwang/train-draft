@@ -13,6 +13,9 @@ from typing import Any, Callable
 
 from ...core.communication import GroupSpec
 from ...core.graph import Lane, TaskContext
+from ...runtime.backends.streams import (
+    drain_failed_device, join_streams, require_external_stream, validate_stream_devices,
+)
 from ...runtime.fused import FusedImplementation
 from .contracts import Invocation
 from .functional import FunctionalBlock
@@ -26,11 +29,8 @@ def _streams(module: Any) -> tuple[tuple[str, Any], ...]:
     streams = []
     for path, child in module.named_modules():
         if getattr(child, "parallel_adapter", None) == "transformer_engine":
-            import torch
-
             stream = getattr(child, "parallel_stream", None)
-            if not isinstance(stream, torch.cuda.Stream):
-                raise TypeError("Transformer Engine parallel_stream must be an explicit CUDA stream")
+            require_external_stream(stream, "Transformer Engine parallel_stream")
             streams.append((path, stream))
     return tuple(streams)
 
@@ -56,10 +56,8 @@ class _TransformerEngineFunctionalBlock(_ParallelFunctionalBlock):
         self._validate_context(context, phase)
         if any(getattr(child, "parallel_stream", None) is not stream for child, stream in self._stream_owners):
             raise RuntimeError("Transformer Engine parallel streams changed after invocation construction")
-        device = getattr(context.backend, "device", None)
-        if self._streams and (getattr(device, "type", None) != "cuda"
-                              or any(stream.device != device for stream in self._unique_streams)):
-            raise ValueError("Transformer Engine streams must use the CUDA task backend's device")
+        if self._streams:
+            validate_stream_devices(getattr(context.backend, "device", None), self._unique_streams, "Transformer Engine")
         # Shared streams are joined once, while child paths still participate in
         # the binding check above. A new record belongs to each scheduled phase.
         completion = _TECompletion(self._unique_streams)
@@ -92,15 +90,10 @@ def _finish_transformer_engine(context: TaskContext) -> None:
     completion = completions[0]
     if not completion.streams:
         return
-    import torch
-
-    # The phase validator restricts all streams to the backend's one device.
     if completion.failed:
-        torch.cuda.synchronize(context.backend.device)
+        drain_failed_device(context.backend.device)
     else:
-        current = torch.cuda.current_stream(context.backend.device)
-        for stream in completion.streams:
-            current.wait_stream(stream)
+        join_streams(context.backend.device, completion.streams)
 
 
 def make_transformer_engine_invocation_factory(

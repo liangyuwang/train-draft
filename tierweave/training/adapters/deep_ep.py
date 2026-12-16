@@ -13,8 +13,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from ...communication.backends.torch_distributed import require_nccl_device
 from ...core.communication import GroupSpec
 from ...core.graph import Lane, TaskContext
+from ...runtime.backends.streams import drain_failed_device
 from ...runtime.fused import FusedImplementation
 from .contracts import Invocation
 from .functional import FunctionalBlock
@@ -24,7 +26,7 @@ from .parallel import _ParallelFunctionalBlock, _UNDECLARED, _make_parallel_invo
 _PROTOCOLS = ("tierweave.deep_ep.forward.v1", "tierweave.deep_ep.backward.v1")
 
 
-def _buffers(module: Any) -> tuple[tuple[str, Any, Any], ...]:
+def _buffers(module: Any, world: Any) -> tuple[tuple[str, Any, Any], ...]:
     bindings = []
     for path, child in module.named_modules():
         if getattr(child, "parallel_adapter", None) != "deep_ep":
@@ -37,11 +39,7 @@ def _buffers(module: Any) -> tuple[tuple[str, Any, Any], ...]:
         if runtime is None:
             raise RuntimeError("DeepEP parallel_buffer is uninitialized or destroyed")
         handle = child.parallel_process_group
-        if handle is None:
-            import torch.distributed as dist
-
-            handle = dist.group.WORLD
-        if getattr(buffer, "group", None) is not handle:
+        if getattr(buffer, "group", None) is not (world if handle is None else handle):
             raise ValueError("DeepEP buffer group differs from the module process-group binding")
         bindings.append((path, buffer, runtime))
     return tuple(bindings)
@@ -60,20 +58,13 @@ class _DeepEPFunctionalBlock(_ParallelFunctionalBlock):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._buffers = _buffers(self.module)
+        self._buffers = _buffers(self.module, self._world_handle)
         children = dict(self._schema.nodes)
         self._buffer_owners = tuple((children[path], buffer, runtime) for path, buffer, runtime in self._buffers)
         unique = {id(buffer): (buffer, runtime) for _, buffer, runtime in self._buffers}
         self._unique_buffers = tuple(pair[0] for pair in unique.values())
         self._unique_runtimes = tuple(pair[1] for pair in unique.values())
-        self._device = None
-        if self._buffers:
-            import torch
-            import torch.distributed as dist
-
-            if dist.get_backend(self._process_group) != "nccl":
-                raise ValueError("DeepEP invocations require an NCCL process group")
-            self._device = torch.device("cuda", torch.cuda.current_device())
+        self._device = require_nccl_device(self._process_group, "DeepEP invocations") if self._buffers else None
 
     def _prepare_completion(self, context: TaskContext, phase: str) -> _DeepEPCompletion:
         self._validate_context(context, phase)
@@ -115,11 +106,7 @@ def _finish_deep_ep(context: TaskContext) -> None:
         raise RuntimeError("DeepEP finalization requires its bound phase completion record")
     completion = completions[0]
     if completion.failed and completion.buffers:
-        import torch
-
-        # A failed external call may not have joined its unexposed comm stream.
-        # This is fail-stop cleanup, not distributed failure recovery.
-        torch.cuda.synchronize(context.backend.device)
+        drain_failed_device(context.backend.device)
 
 
 def make_deep_ep_invocation_factory(

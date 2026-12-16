@@ -8,6 +8,7 @@ ownership and completion, then follow the relevant entry below.
 | --- | --- |
 | [torch.py](torch.py) | `TorchBackend`, CPU workers, CUDA lane streams/events, tracked Work, fused finalization and completion cleanup |
 | [coalescing.py](coalescing.py) | Resolve the execution device and validate registered NCCL routes against the loaded communication adapter |
+| [streams.py](streams.py) | External stream validation, native waits and failed-launch cleanup |
 | [placement.py](placement.py) | Lossless device selection for storage, RNG, compilation and execution. Explicit CUDA metadata does not query hardware. |
 | [device.py](device.py) | `get_device_capabilities`, `prepare_device_operations` and `device_operations_for`: CPU/CUDA metadata, staging, copies and external-event callbacks |
 | [rng.py](rng.py) | `prepare_rng`, selected CUDA RNG device normalization and scratch-generator state validation |

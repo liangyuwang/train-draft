@@ -63,6 +63,26 @@ def group_device(backend: str, *, torch_module: Any = None) -> Any:
     return torch_module.device(device_type, index)
 
 
+def transport_device(handle: Any, backend: str, endpoint: Any) -> Any:
+    """Place transport scratch separately from the owner's tensor storage."""
+    devices = describe_group_backend(backend).devices
+    if devices == ("cpu",):
+        return "cpu"
+    if endpoint.type not in devices or endpoint.index is None:
+        raise ValueError(f"{backend.upper()} transport requires an explicit {devices[0].upper()} device")
+    bound = getattr(handle, "bound_device_id", None)
+    if bound is not None and bound != endpoint:
+        raise ValueError("Transport and endpoint must use the same bound device")
+    return endpoint
+
+
+def require_nccl_device(handle: Any, owner: str) -> Any:
+    """Bind an NCCL-only integration to the selected local accelerator."""
+    if distributed().get_backend(handle) != "nccl":
+        raise ValueError(f"{owner} require an NCCL process group")
+    return transport_device(handle, "nccl", group_device("nccl"))
+
+
 def distributed(dist_module: Any = None) -> Any:
     if dist_module is not None:
         return dist_module
@@ -110,5 +130,6 @@ def probe_backend(backend: str, *, dist_module: Any = None) -> dict[str, Any]:
             "torch_version": torch.__version__, "library_version": version}
 
 
-__all__ = ("describe_group_backend", "default_group_backend", "group_device", "distributed",
+__all__ = ("describe_group_backend", "default_group_backend", "group_device", "transport_device",
+           "require_nccl_device", "distributed",
            "validate_group_backend", "create_group", "destroy_group", "probe_backend")

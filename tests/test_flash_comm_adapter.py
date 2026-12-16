@@ -127,6 +127,16 @@ class FlashCommAdapterTests(unittest.TestCase):
         call = self.call(module)
         self.assertIs(call.block._process_group, self.handle)
 
+    def test_device_selection_requires_nccl_and_matches_group_placement(self):
+        torch = sys.modules['torch']
+        with patch.object(torch.distributed, 'get_backend', return_value='gloo'), \
+                patch.object(torch.cuda, 'current_device', side_effect=AssertionError('unexpected CUDA probe')):
+            with self.assertRaisesRegex(ValueError, 'FlashComm invocations require an NCCL process group'):
+                self.call(self.module())
+        self.handle = SimpleNamespace(bound_device_id=SimpleNamespace(type='cuda', index=1))
+        with self.assertRaisesRegex(ValueError, 'bound device'):
+            self.call(self.module())
+
 
 if __name__ == '__main__':
     unittest.main()

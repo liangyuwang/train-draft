@@ -10,8 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from ...communication.backends.torch_distributed import require_nccl_device
 from ...core.communication import GroupSpec
 from ...core.graph import Lane, TaskContext
+from ...runtime.backends.streams import drain_failed_device
 from ...runtime.fused import FusedImplementation
 from .contracts import Invocation
 from .functional import FunctionalBlock
@@ -21,7 +23,7 @@ from .parallel import _ParallelFunctionalBlock, _UNDECLARED, _make_parallel_invo
 _PROTOCOLS = ("tierweave.flash_comm.forward.v1", "tierweave.flash_comm.backward.v1")
 
 
-def _bindings(module: Any) -> tuple[tuple[str, Any, Any], ...]:
+def _bindings(module: Any, world: Any) -> tuple[tuple[str, Any, Any], ...]:
     result = []
     for path, child in module.named_modules():
         if getattr(child, "parallel_adapter", None) != "flash_comm":
@@ -35,11 +37,7 @@ def _bindings(module: Any) -> tuple[tuple[str, Any, Any], ...]:
         if context is None or getattr(kernels, "_finalized", True):
             raise RuntimeError("FlashComm context is uninitialized or finalized")
         handle = child.parallel_process_group
-        if handle is None:
-            import torch.distributed as dist
-
-            handle = dist.group.WORLD
-        if getattr(kernels, "ep_group", None) is not handle:
+        if getattr(kernels, "ep_group", None) is not (world if handle is None else handle):
             raise ValueError("FlashComm context group differs from the module binding")
         result.append((path, kernels, context))
     return tuple(result)
@@ -57,17 +55,10 @@ class _FlashCommFunctionalBlock(_ParallelFunctionalBlock):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._bindings = _bindings(self.module)
+        self._bindings = _bindings(self.module, self._world_handle)
         children = dict(self._schema.nodes)
         self._binding_owners = tuple((children[path], kernels, overlap) for path, kernels, overlap in self._bindings)
-        self._device = None
-        if self._bindings:
-            import torch
-            import torch.distributed as dist
-
-            if dist.get_backend(self._process_group) != "nccl":
-                raise ValueError("FlashComm invocations require NCCL")
-            self._device = torch.device("cuda", torch.cuda.current_device())
+        self._device = require_nccl_device(self._process_group, "FlashComm invocations") if self._bindings else None
 
     def _prepare(self, context: TaskContext, phase: str) -> _FlashCommCompletion:
         self._validate_context(context, phase)
@@ -111,9 +102,7 @@ def _finish_flash_comm(context: TaskContext) -> None:
     if len(completions) != 1:
         raise RuntimeError("FlashComm finalization requires its bound phase completion record")
     if completions[0].failed and completions[0].bindings:
-        import torch
-
-        torch.cuda.synchronize(context.backend.device)
+        drain_failed_device(context.backend.device)
 
 
 def make_flash_comm_invocation_factory(

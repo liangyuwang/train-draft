@@ -5,17 +5,18 @@ are borrowed. The caller owns the training-step boundary and rollout schedule.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any, Callable, Mapping
 
+from ..communication.backends.torch_distributed import describe_group_backend, transport_device
 from ..communication.binding import bind_communication
 from ..core.communication import P2PTransfer
 from ..core.graph import wait_for_works
 from ..resharding.layout import Layout
 from ..runtime.backends.device import IncompleteNativeCompletion
-from ..runtime.backends.placement import resolve_device
+from ..runtime.backends.placement import prepare_transfer, resolve_device
 from ..runtime.weights import WeightSpec, WeightStore
 from ._transfer_plan import compile_batches
 
@@ -41,6 +42,15 @@ class Target:
 class PublishedWeights:
     store: WeightStore
     version: int
+
+
+@dataclass(frozen=True)
+class _Placement:
+    device: Any
+    wire_device: Any
+    status_device: Any
+    device_scope: Callable[[], Any]
+    current_completion: Callable[[], Callable[[], None] | None]
 
 
 class HandoffError(RuntimeError):
@@ -114,7 +124,7 @@ def _pack(batch, wire, weights):
     return operations, receives
 
 
-def _transfer(data, wire, stream, operations, receives):
+def _transfer(data, wire, complete, operations, receives):
     works = ()
     try:
         works = data.batch_p2p(operations)
@@ -131,16 +141,16 @@ def _transfer(data, wire, stream, operations, receives):
         raise failure from cause
     for local, view in receives:
         local.copy_(view)
-    if stream is not None:
+    if complete is not None:
         # NCCL Work.wait orders the stream. Host retirement and scratch reuse
         # on other devices require actual completion.
-        stream.synchronize()
+        complete()
 
 
 class _Link:
-    def __init__(self, data, control, endpoint, device, slots, batches, staging_bytes):
+    def __init__(self, data, control, endpoint, placement, slots, batches, staging_bytes):
         self._data, self._control = data, control
-        self._endpoint, self._device, self._slots = endpoint, device, slots
+        self._endpoint, self._placement, self._slots = endpoint, placement, slots
         self._batches = batches
         self._staging_bytes = staging_bytes
         self._broken = False
@@ -163,7 +173,6 @@ class _Link:
 
     def _run(self, sending, version):
         import torch
-        import torch.distributed as dist
 
         def announce():
             if self._broken:
@@ -174,10 +183,8 @@ class _Link:
                 raise ValueError("Publication version must be a nonnegative integer")
             return version
 
-        with ExitStack() as stack:
-            if self._device.type == "cuda":
-                stack.enter_context(torch.cuda.device(self._device))
-            stack.enter_context(torch.no_grad())
+        placement = self._placement
+        with placement.device_scope(), torch.no_grad(), ExitStack() as stack:
             votes = _agree(self._control, "version admission", announce, gather=True)
             versions = {v for v in votes if v is not None}
             if len(versions) != 1:
@@ -188,28 +195,27 @@ class _Link:
 
             def prepare():
                 nonlocal store
-                wire_device = self._device if self._data.backend == "nccl" else "cpu"
-                wire = torch.empty(self.staging_bytes, dtype=torch.uint8, device=wire_device)
-                flag_device = self._device if dist.get_backend(self._control) == "nccl" else "cpu"
-                status = torch.empty((), dtype=torch.int32, device=flag_device)
+                # The caller may publish successive generations on different streams.
+                complete = placement.current_completion()
+                wire = torch.empty(self.staging_bytes, dtype=torch.uint8, device=placement.wire_device)
+                status = torch.empty((), dtype=torch.int32, device=placement.status_device)
                 if sending:
                     weights = readers.enter_context(self._endpoint.store.export_weights(self._slots, generation))
                     for key, (shape, dtype) in self._slots.items():
                         if tuple(weights[key].shape) != shape or weights[key].dtype != getattr(torch, dtype):
                             raise ValueError(f"Published tensor {key!r} differs from the bound source layout")
                 else:
-                    store = WeightStore(device=self._device, rank=self._data.global_rank)
+                    store = WeightStore(device=placement.device, rank=self._data.global_rank)
                     weights = {key: store.allocate_received(spec, self._slots[key][0], generation)
                                for key, spec in self._endpoint.specs.items()}
-                return wire, weights, status
+                return wire, weights, status, complete
 
-            wire, weights, status = _agree(self._control, "storage admission", prepare)
-            stream = torch.cuda.current_stream(self._device) if self._device.type == "cuda" else None
+            wire, weights, status, complete = _agree(self._control, "storage admission", prepare)
 
             def retire_on_error(exc_type, exc, traceback):
-                if exc_type is not None and stream is not None:
+                if exc_type is not None and complete is not None:
                     try:
-                        stream.synchronize()
+                        complete()
                     except BaseException as cause:
                         self._broken = True
                         failure = IncompleteNativeCompletion("Could not retire handoff copies after failure")
@@ -220,7 +226,7 @@ class _Link:
                 operations, receives = _agree(self._control, "packing", _pack, batch, wire, weights, status=status)
                 try:
                     _agree(self._control, "payload transfer", _transfer, self._data, wire,
-                           stream, operations, receives, status=status)
+                           complete, operations, receives, status=status)
                 except Exception:
                     self._broken = True
                     raise
@@ -229,8 +235,8 @@ class _Link:
                 if store is not None:
                     if weights:
                         store.finish_received()
-                    if stream is not None:
-                        stream.synchronize()
+                    if complete is not None:
+                        complete()
                     return PublishedWeights(store, generation)
                 return None
 
@@ -251,34 +257,32 @@ def bind(*, group, endpoint: Source | Target | Callable[[], Source | Target], co
     import torch.distributed as dist
 
     data = bind_communication(group, operations=("p2p",))
-    control = data.group if control_group is None else control_group
+    data_group = data.process_group
+    control = data_group if control_group is None else control_group
 
     def control_binding():
         if set(dist.get_process_group_ranks(control)) != set(data.group_spec.ranks):
             raise ValueError("Control and data groups must have the same participants")
-        return control.group_name, dist.get_backend(control)
+        return control.group_name, describe_group_backend(dist.get_backend(control)).name
 
     # Use the common data group before depending on the chosen control group.
     # This also initializes an NCCL communicator with every participant present.
-    controls = _agree(data.group, "control group admission", control_binding, gather=True)
+    controls = _agree(data_group, "control group admission", control_binding, gather=True)
     if len(set(controls)) != 1:
         raise HandoffError("Participants supplied different handoff control groups")
-    slots, device = None, None
+    slots, placement = None, None
 
     def describe():
-        nonlocal slots, device, endpoint
+        nonlocal slots, placement, endpoint
         if callable(endpoint):
             endpoint = endpoint()
         slots = _local_slots(endpoint)
         source = isinstance(endpoint, Source)
-        device = resolve_device(torch, endpoint.store.device if source else endpoint.device)
-        if device.type not in ("cpu", "cuda"):
-            raise ValueError("Weight handoff supports CPU and CUDA endpoints")
-        if (data.backend == "nccl" or controls[0][1] == "nccl") and device.type != "cuda":
-            raise ValueError("NCCL handoff requires a CUDA device on every endpoint")
-        if device.type == "cuda":
-            with torch.cuda.device(device):
-                torch.cuda.current_stream(device)
+        device = resolve_device(torch, endpoint.store.device if source else endpoint.device, execution=True)
+        wire_device = transport_device(data_group, data.backend, device)
+        status_device = transport_device(control, controls[0][1], device)
+        device_scope, current_completion = prepare_transfer(torch, device)
+        placement = _Placement(device, wire_device, status_device, device_scope, current_completion)
         if type(max_staging_bytes) is not int or max_staging_bytes <= 0:
             raise ValueError("max_staging_bytes must be a positive integer")
         if not source:
@@ -289,10 +293,10 @@ def bind(*, group, endpoint: Source | Target | Callable[[], Source | Target], co
 
     reports = _agree(control, "endpoint admission", describe, gather=True)
     local_layouts, budgets = zip(*reports)
-    with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+    with placement.device_scope():
         batches, capacity = _agree(control, "planning", lambda:
             compile_batches(local_layouts, data.global_rank, min(budgets)))
-    return _Link(data, control, endpoint, device, slots, batches, capacity)
+    return _Link(data, control, endpoint, placement, slots, batches, capacity)
 
 
 __all__ = ("Source", "Target", "PublishedWeights", "HandoffError", "bind")

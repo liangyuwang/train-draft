@@ -210,6 +210,7 @@ class TransformerEngineAdapterTests(unittest.TestCase):
     def test_stream_capability_and_context_drift_fail_before_launch(self):
         changes = (
             lambda module, context: setattr(module, "parallel_stream", self.Stream("replacement")),
+            lambda module, context: setattr(module.parallel_stream, "device", SimpleNamespace(type="cuda", index=1)),
             lambda module, context: setattr(module, "parallel_adapter", "native"),
             lambda module, context: setattr(module, "parallel_signature", "changed"),
             lambda module, context: setattr(context.backend, "device", SimpleNamespace(type="cpu", index=None)),

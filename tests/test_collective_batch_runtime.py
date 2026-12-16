@@ -342,6 +342,11 @@ class CollectiveBatchRuntimeTests(unittest.TestCase):
         self.assertFalse(probe_coalescing_capability(self.groups, "cuda:0").supported)
         self.assertEqual(self.log, [])
 
+    def test_unavailable_cuda_does_not_require_a_current_device(self):
+        with patch.object(self.torch.cuda, "is_available", return_value=False), \
+                patch.object(self.torch.cuda, "current_device", side_effect=AssertionError("unexpected binding")):
+            self.assertFalse(probe_coalescing_capability(self.groups, "cuda").supported)
+
     def test_probe_rejects_a_narrowed_ordinal_before_querying_cuda(self):
         with patch.object(self.torch, "device", return_value=_device("cuda:0")), \
                 patch.object(self.torch.cuda, "is_available", side_effect=AssertionError("unexpected probe")):

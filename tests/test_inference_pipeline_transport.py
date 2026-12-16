@@ -55,6 +55,14 @@ class PipelineTransportTests(unittest.TestCase):
         self.context = TaskContext("transfer", {}, SimpleNamespace(device=torch.device("cpu"), torch=torch),
                                    lane=Lane.COMM, communication_order=0, communication_queue="pp")
 
+    def test_gloo_rejects_unqualified_cuda_without_reading_a_device(self):
+        from tierweave.inference.backends.pipeline import PipelineTransport
+
+        with mock.patch(f"{BACKEND}.bind_communication", return_value=self.binding), \
+                mock.patch.object(self.torch.cuda, "current_device", side_effect=AssertionError("CUDA probe")):
+            with self.assertRaisesRegex(ValueError, "execution device"):
+                PipelineTransport(self.group, self.handle, "cuda")
+
     def test_preparation_validates_and_contiguizes_before_native_posting(self):
         value = self.torch.arange(24, dtype=self.torch.float32).reshape(2, 4, 3).transpose(1, 2)
         prepared = self.transport.prepare(self.context, value, (2, 3, 4), "float32")

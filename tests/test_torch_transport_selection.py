@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tierweave.communication.backends.torch_distributed import (
-    default_group_backend, describe_group_backend, group_device, validate_group_backend,
+    default_group_backend, describe_group_backend, group_device, require_nccl_device, transport_device,
+    validate_group_backend,
 )
 from tierweave.communication.binding import bind_communication
 
@@ -58,6 +59,24 @@ assert 'torch' not in sys.modules
         torch.cuda.current_device.assert_called_once_with()
         torch.cuda.set_device.assert_not_called()
         torch.device.assert_called_once_with("cuda", 3)
+
+    def test_transport_scratch_respects_group_binding_and_endpoint_placement(self):
+        first, other = (SimpleNamespace(type="cuda", index=index) for index in (1, 2))
+        handle = SimpleNamespace(bound_device_id=first)
+        with patch.dict("sys.modules", {"torch": None}):
+            self.assertEqual(transport_device(object(), "gloo", other), "cpu")
+            self.assertIs(transport_device(handle, "nccl", first), first)
+            with self.assertRaisesRegex(ValueError, "bound device"):
+                transport_device(handle, "nccl", other)
+            with self.assertRaisesRegex(ValueError, "CUDA"):
+                transport_device(handle, "nccl", SimpleNamespace(type="cpu"))
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                transport_device(handle, "unknown", other)
+        dist = SimpleNamespace(get_backend=lambda _: "nccl")
+        with patch("tierweave.communication.backends.torch_distributed.distributed", return_value=dist), \
+                patch("tierweave.communication.backends.torch_distributed.group_device", return_value=other):
+            with self.assertRaisesRegex(ValueError, "bound device"):
+                require_nccl_device(handle, "Invocations")
 
     def test_availability_is_probed_only_by_explicit_native_validation(self):
         dist = SimpleNamespace(is_nccl_available=Mock(return_value=False),

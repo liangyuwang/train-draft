@@ -10,7 +10,7 @@ from ...communication.backends.coalescing import coalescing_manager
 from ...communication.backends.nccl import (
     _nccl_version, coalescing_group_error, coalescing_library_error, cuda_available,
 )
-from .placement import resolve_device
+from .placement import parse_device, resolve_device
 
 
 @dataclass(frozen=True)
@@ -48,13 +48,15 @@ def probe_coalescing_capability(groups: Any, device: Any) -> CoalescingCapabilit
         import torch
         import torch.distributed as dist
 
-        selected = resolve_device(torch, device)
+        selected = parse_device(torch, device)
         version = str(torch.__version__)
         prefix = (version, str(selected))
         if selected.type != "cuda":
             return CoalescingCapability(False, "Collective coalescing requires CUDA/NCCL", prefix)
         if not cuda_available(torch) or not dist.is_available() or not dist.is_initialized():
             return CoalescingCapability(False, "CUDA distributed communication is not initialized", prefix)
+        if selected.index is None:
+            selected = resolve_device(torch, selected)
         if getattr(groups, "_closed", False):
             return CoalescingCapability(False, "Process groups are closed", prefix)
         nccl = _nccl_version(torch)

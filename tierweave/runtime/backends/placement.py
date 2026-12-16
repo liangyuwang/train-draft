@@ -1,15 +1,13 @@
-"""Parse explicit Torch ordinals without probing a device or losing its identity."""
+"""Parse device ordinals losslessly and prepare device-bound transfers."""
 from __future__ import annotations
 
-from typing import Any
+from contextlib import nullcontext
+from functools import partial
+from typing import Any, Callable
 
 
-def resolve_device(torch: Any, value: Any, *, execution: bool = False) -> Any:
-    """Validate the requested ordinal before using Torch's narrowed device.
-
-    Explicit metadata is valid on hosts without CUDA. Only an unqualified
-    CUDA request needs the current device. Check inventory at execution setup.
-    """
+def parse_device(torch: Any, value: Any) -> Any:
+    """Reject lossy ordinals before selecting or probing a device."""
     if isinstance(value, bool):
         raise TypeError("A device index cannot be bool")
     if isinstance(value, int):
@@ -20,10 +18,17 @@ def resolve_device(torch: Any, value: Any, *, execution: bool = False) -> Any:
     # Keep the original spelling until the conversion has been checked.
     ordinal = value.partition(":")[2] if isinstance(value, str) else ""
     device = torch.device(value)
-    if ordinal and ordinal != str(device.index):
+    index = getattr(device, "index", None)
+    if ordinal and ordinal != str(index):
         raise ValueError("Device index cannot be represented by PyTorch")
-    if device.index is not None and device.index < 0:
+    if index is not None and index < 0:
         raise ValueError("A device index must be nonnegative")
+    return device
+
+
+def resolve_device(torch: Any, value: Any, *, execution: bool = False) -> Any:
+    """Only an unspecified CUDA ordinal or live execution needs native queries."""
+    device = parse_device(torch, value)
     if device.type == "cuda":
         if execution and not torch.cuda.is_available():
             raise RuntimeError("CUDA is unavailable; use an existing CUDA-enabled environment")
@@ -35,3 +40,19 @@ def resolve_device(torch: Any, value: Any, *, execution: bool = False) -> Any:
         if execution and device.index >= torch.cuda.device_count():
             raise ValueError("CUDA device index is out of range")
     return device
+
+
+def prepare_transfer(torch: Any, device: Any) -> tuple[Callable, Callable]:
+    """Bind the device scope once and capture the caller's stream per transfer."""
+    if device.type == "cpu":
+        return nullcontext, lambda: None
+    if device.type != "cuda":
+        raise ValueError("Transfers require a CPU or CUDA device")
+
+    def current_completion():
+        return torch.cuda.current_stream(device).synchronize
+
+    scope = partial(torch.cuda.device, device)
+    with scope():
+        current_completion()
+    return scope, current_completion

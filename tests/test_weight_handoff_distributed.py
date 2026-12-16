@@ -1,5 +1,5 @@
 """Live weight handoff between disjoint training and inference process groups."""
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 from functools import partial
 import importlib.util
@@ -287,8 +287,8 @@ class HandoffCompletionTests(unittest.TestCase):
         target = SimpleNamespace(copy_=lambda view: trace.append(view))
         _transfer(data, wire, None, (), ())
         self.assertEqual(trace, [])
-        _transfer(data, wire, None, (object(), object()), ((target, wire),))
-        self.assertEqual(trace, ["wait", wire])
+        _transfer(data, wire, lambda: trace.append("complete"), (object(), object()), ((target, wire),))
+        self.assertEqual(trace, ["wait", wire, "complete"])
 
     def test_unconfirmed_p2p_waits_for_other_transfers_without_copying_the_wire(self):
         from tierweave.orchestration.weight_handoff import _transfer
@@ -312,6 +312,113 @@ class HandoffCompletionTests(unittest.TestCase):
                     work.wait.assert_called_once_with()
                 target.copy_.assert_not_called()
                 retain.assert_called_once_with((wire, operations, works, data))
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")
+class HandoffPlacementTests(unittest.TestCase):
+    """Simulate the remote receiver and native transport, retaining real source leases."""
+
+    def setUp(self):
+        import torch
+        import torch.distributed as dist
+        from tierweave.orchestration import weight_handoff
+        from tierweave.resharding import Layout, Shard, Slot, TensorLayout
+        from tierweave.runtime.weights import Residency, WeightSpec, WeightStore
+
+        self.torch, self.handoff = torch, weight_handoff
+        self.device = torch.device("cuda:1")
+        self.world = SimpleNamespace(backend="nccl", bound_device_id=self.device)
+        self.control = SimpleNamespace(backend="gloo", group_name="control")
+        shape = (2,)
+        layout = Layout((TensorLayout(("weight", "w"), shape, "float32",
+                                     (Shard.full(shape, (Slot(0, "w"),)),)),))
+        store = WeightStore(self.device)
+        self.entry = store.register(WeightSpec("w", residency=Residency.STREAMED, dtype="float32"), torch.ones(shape))
+        self.source = weight_handoff.Source(store, layout)
+
+        def gather(packets, packet, *, group):
+            _, error, value = packet
+            if not error and isinstance(value, tuple) and value[0] == (0, "source", layout):
+                value = (1, "target", layout), value[1]
+            packets[:] = [packet, (1, None, value)]
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.backend = Mock(side_effect=lambda group: group.backend)
+        stack.enter_context(patch.multiple(dist, group=SimpleNamespace(WORLD=self.world),
+            is_initialized=lambda: True, get_rank=lambda group=None: 0, get_world_size=lambda group: 2,
+            get_process_group_ranks=lambda group: (0, 1), get_backend=self.backend,
+            all_gather_object=gather, all_reduce=Mock()))
+        self.stream = Mock()
+        stack.enter_context(patch.multiple(torch.cuda, is_available=lambda: True, device_count=lambda: 2,
+            device=lambda device: nullcontext(), current_stream=self.stream))
+        self.post = stack.enter_context(patch("tierweave.communication.binding.BoundCommunication.batch_p2p",
+                                              return_value=(Mock(),)))
+        self.allocations = []
+        empty = torch.empty
+
+        def allocate(*args, device, **kwargs):
+            self.allocations.append(torch.device(device))
+            return empty(*args, device="cpu", **kwargs)
+
+        stack.enter_context(patch.object(torch, "empty", allocate))
+
+    def bind(self):
+        return self.handoff.bind(group=None, control_group=self.control, endpoint=self.source, max_staging_bytes=4)
+
+    def test_transport_devices_are_bound_once_but_stream_is_per_publication(self):
+        setup, first, second = Mock(), Mock(), Mock()
+        self.stream.side_effect = [setup, first, second]
+        link = self.bind()
+        self.backend.side_effect = AssertionError("Repeated transport lookup")
+        link.publish(version=0)
+        link.publish(version=0)
+        self.assertEqual(self.allocations, [self.device, self.torch.device("cpu")] * 2)
+        setup.synchronize.assert_not_called()
+        for stream in (first, second):
+            self.assertEqual(stream.synchronize.call_count, 2)  # Two wire batches on that caller's stream.
+        self.assertEqual(self.entry.active_leases, 0)
+
+    def test_stream_lookup_failure_joins_admission_and_allows_retry(self):
+        self.stream.side_effect = [Mock(), RuntimeError("stream unavailable"), Mock()]
+        link = self.bind()
+        with self.assertRaisesRegex(self.handoff.HandoffError, "storage admission.*stream unavailable"):
+            link.publish(version=0)
+        self.post.assert_not_called()
+        self.assertEqual(self.entry.active_leases, 0)
+        link.publish(version=0)
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_control_and_endpoint_mismatches_fail_collectively_before_transfer(self):
+        self.control.backend = "unknown"
+        with self.assertRaisesRegex(self.handoff.HandoffError, "control group admission.*unknown"):
+            self.bind()
+        self.control.backend = "nccl"
+        self.control.bound_device_id = self.torch.device("cuda:0")
+        with self.assertRaisesRegex(self.handoff.HandoffError, "endpoint admission.*bound device"):
+            self.bind()
+        self.control.backend = "gloo"
+        self.world.bound_device_id = self.torch.device("cuda:0")
+        with self.assertRaisesRegex(self.handoff.HandoffError, "endpoint admission.*bound device"):
+            self.bind()
+        self.assertFalse(self.allocations)
+
+    def test_unconfirmed_stream_cleanup_retains_source_reader_and_breaks_link(self):
+        from tierweave.runtime.backends.device import IncompleteNativeCompletion
+
+        stream = Mock()
+        stream.synchronize.side_effect = RuntimeError("drain failed")
+        self.stream.side_effect = [Mock(), stream]
+        link = self.bind()
+        with patch.object(IncompleteNativeCompletion, "retain") as retain:
+            with self.assertRaisesRegex(IncompleteNativeCompletion, "retire handoff copies"):
+                link.publish(version=0)
+        self.assertEqual(stream.synchronize.call_count, 2)
+        self.assertEqual(self.entry.active_leases, 1)
+        with self.assertRaisesRegex(self.handoff.HandoffError, "rebind"):
+            link.publish(version=0)
+        retain.call_args.args[0][0].close()
+        self.assertEqual(self.entry.active_leases, 0)
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")

@@ -14,7 +14,7 @@ from ...communication.backends.torch_distributed import describe_group_backend
 from ...core.communication import GroupSpec, P2PTransfer
 from ...core.graph import Lane, TaskContext
 from ...core.tensors import TensorSpec
-from ...runtime.backends.placement import resolve_device
+from ...runtime.backends.placement import parse_device
 
 
 class PipelineTransport:
@@ -33,7 +33,7 @@ class PipelineTransport:
         self.group = group
         self.process_group = self.communication.process_group
         self.rank = self.communication.local_rank
-        self.device = resolve_device(torch, device)
+        self.device = parse_device(torch, device)
         if self.device.type not in describe_group_backend(self.communication.backend).devices:
             raise ValueError("Pipeline transport must support the execution device")
         self._dist = self.communication.dist

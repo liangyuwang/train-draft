@@ -209,6 +209,11 @@ class DeepEPAdapterTests(unittest.TestCase):
         with patch.object(FunctionalBlock, "forward", return_value="output"):
             self.execute(call, "forward", self.context(call, "forward"))
 
+    def test_invocation_rejects_group_bound_to_another_cuda_device(self):
+        self.handle = SimpleNamespace(bound_device_id=SimpleNamespace(type="cuda", index=1))
+        with self.assertRaisesRegex(ValueError, "bound device"):
+            self.invocation()
+
 
 if __name__ == "__main__":
     unittest.main()
