@@ -4,10 +4,22 @@ import importlib.util
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from tierweave.benchmarking import BenchmarkCase, Measurement, PreparedBenchmark, format_report, get_benchmark, run_benchmark
+from tierweave.benchmarking import (
+    BenchmarkCase, BenchmarkUnavailable, Measurement, PreparedBenchmark, format_report, get_benchmark, run_benchmark,
+)
 from tierweave.benchmarking.resources import measure_resources
+
+
+def _cuda_torch():
+    target = MagicMock(type="cuda", index=3)
+    target.__str__.return_value = "cuda:3"
+    cuda = Mock()
+    cuda.is_available.return_value = True
+    cuda.device_count.return_value = 4
+    cuda.current_device.return_value = 3
+    return SimpleNamespace(cuda=cuda, device=Mock(return_value=target))
 
 
 class ResourceTests(unittest.TestCase):
@@ -58,32 +70,46 @@ class ResourceTests(unittest.TestCase):
                 measure_resources(prepared, device="cpu", peak_bytes={"storage": 2})
 
     def test_cuda_delta_excludes_reset_validation_and_accounting(self):
-        cuda = Mock()
+        torch = _cuda_torch()
+        cuda = torch.cuda
         cuda.get_allocator_backend.return_value = "native"
         cuda.memory_allocated.return_value, cuda.memory_reserved.return_value = 101, 240
         cuda.max_memory_allocated.return_value, cuda.max_memory_reserved.return_value = 209, 240
         cuda.validate.return_value = None
         prepared = PreparedBenchmark(run=cuda.run, before_each=cuda.reset, synchronize=cuda.wait,
                                      validate_sample=cuda.validate, resource_bytes=lambda: {"declared": {"pool": 80}})
-        with patch.dict(sys.modules, {"torch": SimpleNamespace(cuda=cuda)}):
+        with patch.dict(sys.modules, {"torch": torch}):
             report = measure_resources(prepared, device="cuda:3")
         self.assertEqual([name for name, _, _ in cuda.method_calls], [
-            "reset", "wait", "get_allocator_backend", "synchronize", "memory_allocated", "memory_reserved",
-            "reset_peak_memory_stats", "run", "wait", "synchronize", "max_memory_allocated", "max_memory_reserved",
-            "validate"])
-        cuda.reset_peak_memory_stats.assert_called_once_with("cuda:3")
+            "reset", "wait", "is_available", "device_count", "get_allocator_backend", "synchronize",
+            "memory_allocated", "memory_reserved", "reset_peak_memory_stats", "run", "wait", "synchronize",
+            "max_memory_allocated", "max_memory_reserved", "validate"])
+        torch.device.assert_called_once_with("cuda", 3)
+        cuda.reset_peak_memory_stats.assert_called_once_with(torch.device.return_value)
+        cuda.max_memory_allocated.assert_called_once_with(torch.device.return_value)
         self.assertEqual(report["observed"], {"cuda.allocated_baseline": 101, "cuda.reserved_baseline": 240,
                                               "cuda.allocated_peak_delta": 108, "cuda.reserved_peak_delta": 0})
         self.assertEqual(report["declared"], {"pool": 80})
 
     def test_unknown_allocator_omits_peaks_and_leaves_counters_alone(self):
-        cuda = Mock()
+        torch = _cuda_torch()
+        cuda = torch.cuda
         cuda.get_allocator_backend.return_value = "cudaMallocAsync"
-        with patch.dict(sys.modules, {"torch": SimpleNamespace(cuda=cuda)}):
+        with patch.dict(sys.modules, {"torch": torch}):
             report = measure_resources(PreparedBenchmark(lambda: None), device="cuda")
+        cuda.current_device.assert_called_once_with()
         cuda.reset_peak_memory_stats.assert_not_called()
+        self.assertEqual(report["device"], "cuda:3")
         self.assertEqual(report["observed"], {})
         self.assertIn("cudaMallocAsync", report["cuda_peak_scope"])
+
+    def test_out_of_range_cuda_ordinal_cannot_reset_another_devices_peaks(self):
+        torch = _cuda_torch()
+        with patch.dict(sys.modules, {"torch": torch}), self.assertRaisesRegex(BenchmarkUnavailable, "256"):
+            measure_resources(PreparedBenchmark(self.fail), device="cuda:256")
+        torch.device.assert_not_called()
+        torch.cuda.get_allocator_backend.assert_not_called()
+        torch.cuda.reset_peak_memory_stats.assert_not_called()
 
     def test_rank_local_counter_failure_votes_after_transport_but_not_on_transport_error(self):
         events = []
@@ -93,7 +119,7 @@ class ResourceTests(unittest.TestCase):
             events.append(stage)
             yield
 
-        with patch("tierweave.benchmarking.resources._cuda_peaks", side_effect=RuntimeError("counter error")):
+        with patch("tierweave.benchmarking.resources.prepare_cuda_peaks", side_effect=RuntimeError("counter error")):
             prepared = PreparedBenchmark(lambda: events.append("run"))
             with self.assertRaisesRegex(RuntimeError, "counter error"):
                 measure_resources(prepared, device="cuda", local_step=local_step)

@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 import math
 import re
 from typing import Any, Protocol
 
-from .runner import (
-    BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
+from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
+from .runner import BenchmarkCase, PreparedBenchmark, compare_tensors
+from .torch_support import (
+    TORCH_DEVICES, device_metadata, device_scope, module_rng, require_bfloat16, target_device, validate_device,
 )
-from .torch_support import device_metadata, target_device, validate_device
 from ..core.parameter_layout import get_parameter_layout_contract
 
 
@@ -42,7 +43,7 @@ def _logical_operands(values, shape, parameters, output_shape, *, dtype, index_d
 
     def copy_tensor(name, tensor, size, *, indices=False):
         if (type(tensor) not in (torch.Tensor, torch.nn.Parameter) or tensor.layout != torch.strided
-                or tensor.device.type not in ("cpu", "cuda") or tensor.shape != size):
+                or tensor.device.type not in TORCH_DEVICES or tensor.shape != size):
             raise ValueError(f"{name} requires a complete dense tensor of shape {size}")
         if indices:
             if tensor.dtype != getattr(torch, index_dtype):
@@ -255,11 +256,7 @@ def local_module_case(
 
     def build(name, torch, target, contract, precision):
         # Factories may randomly initialize their parameters before loading canonical weights.
-        devices = [target.index] if device_type == "cuda" else []
-        with torch.random.fork_rng(devices=devices), torch.device("cpu"):
-            torch.default_generator.manual_seed(seed)
-            if device_type == "cuda":
-                torch.cuda.manual_seed(seed)
+        with module_rng(torch, target, seed):
             try:
                 if name in local_modules:
                     module = local_modules[name](config, build_component)
@@ -289,9 +286,9 @@ def local_module_case(
         except ImportError as error:
             raise BenchmarkUnavailable(str(error)) from error
         target = target_device(torch, device)
-        with (torch.cuda.device(target) if device_type == "cuda" else nullcontext()), torch.inference_mode(False):
-            if device_type == "cuda" and precision == "bfloat16" and not torch.cuda.is_bf16_supported():
-                raise BenchmarkUnavailable(f"{target} does not support bfloat16")
+        with device_scope(torch, target) as sync, torch.inference_mode(False):
+            if precision == "bfloat16":
+                require_bfloat16(torch, target)
             if selected is not None and check_candidate is not None:
                 issue = check_candidate(name, torch)
                 if issue is not None:
@@ -358,7 +355,6 @@ def local_module_case(
             def snapshot(values):
                 return tuple(value.detach().to("cpu", copy=True) for value in values)
 
-            sync = (lambda: torch.cuda.synchronize(target)) if device_type == "cuda" else (lambda: None)
             with torch.set_grad_enabled(training), torch.autocast(device_type, enabled=False):
                 yield PreparedBenchmark(run=run, synchronize=sync, validate_sample=validate_sample,
                                         snapshot=snapshot, metadata=metadata)

@@ -2,11 +2,13 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import count
+import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from tierweave.benchmarking import (
-    AccuracyCheck, BenchmarkCase, Measurement, Metric, PreparedBenchmark, format_report, run_benchmark,
+    AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, Measurement, Metric, PreparedBenchmark, format_report,
+    run_benchmark,
 )
 from tierweave.benchmarking.measurement import variability
 
@@ -80,17 +82,41 @@ class MeasurementTests(unittest.TestCase):
         for mode, policy in (("accuracy", Measurement("stable")), ("performance", Measurement(cuda_events=True))):
             with self.assertRaises(ValueError):
                 run_benchmark(self.case, ["x"], mode=mode, measurement=policy)
+        for policy in (Measurement(cuda_events=True), Measurement(resources=True)):
+            with self.assertRaises(ValueError):
+                run_benchmark(replace(self.case, conditions={"device": "cuda:-1"}), ["x"],
+                              mode="performance", measurement=policy)
         self.assertFalse(self.order)
 
+    def test_cuda_events_reject_narrowed_ordinals_before_using_a_stream(self):
+        torch = MagicMock()
+        torch.cuda.device_count.return_value = 300
+        torch.device.return_value.index = 0  # A narrowed cuda:256 must not silently select cuda:0.
+        with patch.dict(sys.modules, {"torch": torch}), self.assertRaisesRegex(BenchmarkUnavailable, "256"):
+            run_benchmark(replace(self.case, conditions={"device": "cuda:256"}), ["x"],
+                          mode="performance", warmup=0, measurement=Measurement(cuda_events=True))
+        torch.cuda.current_stream.assert_not_called()
+        torch.cuda.Event.assert_not_called()
+
     def test_cuda_events_are_secondary_to_completion_time(self):
+        torch = MagicMock()
+        torch.cuda.device_count.return_value = 4
+        torch.cuda.current_device.return_value = 2
+        target = torch.device.return_value
+        target.type, target.index = "cuda", 2
         start, end, stream = MagicMock(), MagicMock(), object()
+        torch.cuda.Event.side_effect = (start, end)
+        torch.cuda.current_stream.return_value = stream
         start.elapsed_time.return_value = 2.
-        with patch("tierweave.benchmarking.runner.prepare_events", return_value=(start, end, stream)), \
-                patch("tierweave.benchmarking.runner.perf_counter", side_effect=[2., 3.]):
-            report = run_benchmark(replace(self.case, conditions={"device": "cuda:0"}), ["x"],
-                                   mode="performance", warmup=0, repeats=1, measurement=Measurement(cuda_events=True))
-        start.record.assert_called_once_with(stream)
-        end.record.assert_called_once_with(stream)
-        end.synchronize.assert_called_once()
-        self.assertEqual(report.results[0].seconds, (1.,))
-        self.assertEqual(report.results[0].cuda_seconds, (.002,))
+        with patch.dict(sys.modules, {"torch": torch}), patch("tierweave.benchmarking.runner.perf_counter",
+                                                             side_effect=[2., 3., 4., 6.]):
+            report = run_benchmark(replace(self.case, conditions={"device": "cuda"}), ["x"],
+                                   mode="performance", warmup=0, repeats=2, measurement=Measurement(cuda_events=True))
+        torch.cuda.current_device.assert_called_once_with()
+        torch.device.assert_called_once_with("cuda", 2)
+        torch.cuda.current_stream.assert_called_once_with(target)
+        self.assertEqual(start.record.call_args_list, [call(stream)] * 3)  # Setup and two timed calls.
+        self.assertEqual(end.record.call_args_list, start.record.call_args_list)
+        self.assertEqual(end.synchronize.call_count, 3)
+        self.assertEqual(report.results[0].seconds, (1., 2.))
+        self.assertEqual(report.results[0].cuda_seconds, (.002, .002))

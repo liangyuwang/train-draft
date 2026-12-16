@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import math
 from statistics import mean, median, stdev
 
+from .torch_support import validate_device
+
 
 @dataclass(frozen=True)
 class Measurement:
@@ -38,8 +40,12 @@ class Measurement:
     def validate(self, mode, device):
         if mode == "accuracy" and (self.profile != "quick" or self.cuda_events or self.resources):
             raise ValueError("Timing options require a performance pass")
-        if self.cuda_events and str(device).split(":")[0] != "cuda":
-            raise ValueError("CUDA event timing requires a CUDA target")
+        if self.cuda_events or self.resources:
+            device = str(device)
+            if device.partition(":")[0] == "cuda":
+                validate_device(device)
+            elif self.cuda_events:
+                raise ValueError("CUDA event timing requires a CUDA target")
 
     def settings(self):
         if self.profile == "quick" and not self.cuda_events and not self.resources:
@@ -60,19 +66,6 @@ def variability(samples):
     index = math.floor(n / 2 - math.sqrt(n * math.log(40) / 2))
     return {"samples": n, "cv": stdev(ordered) / average if n > 1 and average else None,
             "median_ci95_seconds": [ordered[index], ordered[-1 - index]] if index >= 0 else None}
-
-
-def prepare_events(device):
-    """Use the selected current stream only. Wall time still includes owner completion."""
-    import torch
-
-    stream = torch.cuda.current_stream(device)
-    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-    # Initialize both events outside timing.
-    start.record(stream)
-    end.record(stream)
-    end.synchronize()
-    return start, end, stream
 
 
 def warm_up(prepared, minimum, clock, participants):

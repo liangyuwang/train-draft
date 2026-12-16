@@ -11,13 +11,12 @@ from .database import (
 from .history import HistoryComparison, compare_reports
 from .measurement import Measurement
 from .metrics import Metric, metric_values, rank_metrics
+from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
 from .runner import (
     AccuracyCheck,
     BenchmarkCase,
-    BenchmarkNotApplicable,
     BenchmarkReport,
     BenchmarkResult,
-    BenchmarkUnavailable,
     PreparedBenchmark,
     compare_tensors,
     run_benchmark,

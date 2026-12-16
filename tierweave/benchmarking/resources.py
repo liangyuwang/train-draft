@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 
+from .torch_support import prepare_cuda_peaks
+
 
 def _add(section, counts, prefix=""):
     if not isinstance(counts, Mapping):
@@ -22,30 +24,6 @@ def _add(section, counts, prefix=""):
         if name in section:
             raise ValueError(f"Duplicate resource scope {name!r}")
         section[name] = value
-
-
-def _cuda_peaks(report, device):
-    import torch
-
-    cuda = torch.cuda
-    allocator = cuda.get_allocator_backend()
-    if allocator != "native":
-        report["cuda_peak_scope"] = f"Unavailable for {allocator} allocator"
-        return None
-    cuda.synchronize(device)
-    allocated, reserved = cuda.memory_allocated(device), cuda.memory_reserved(device)
-    cuda.reset_peak_memory_stats(device)
-    report["cuda_peak_scope"] = "Reset process-wide PyTorch allocator peaks on this device after setup"
-
-    def finish():
-        cuda.synchronize(device)
-        _add(report["observed"], {
-            "cuda.allocated_baseline": allocated, "cuda.reserved_baseline": reserved,
-            "cuda.allocated_peak_delta": cuda.max_memory_allocated(device) - allocated,
-            "cuda.reserved_peak_delta": cuda.max_memory_reserved(device) - reserved,
-        })
-
-    return finish
 
 
 def measure_resources(prepared, *, device, peak_bytes=None, metadata=None, local_step=None):
@@ -63,9 +41,9 @@ def measure_resources(prepared, *, device, peak_bytes=None, metadata=None, local
     # A rank agreement allocates temporary CUDA tensors. Keep votes out of the
     # peak interval. Defer a local counter error until all ranks finish the call.
     finish = error = None
-    if device.split(":")[0] == "cuda":
+    if device.partition(":")[0] == "cuda":
         try:
-            finish = _cuda_peaks(report, device)
+            report["device"], report["cuda_peak_scope"], finish = prepare_cuda_peaks(device)
         except Exception as exc:
             if local_step is None:
                 raise
@@ -78,7 +56,7 @@ def measure_resources(prepared, *, device, peak_bytes=None, metadata=None, local
         if error is not None:
             raise error
         if finish is not None:
-            finish()
+            _add(report["observed"], finish())
         if prepared.validate_sample is not None and prepared.validate_sample(sample) is not None:
             raise TypeError("validate_sample must return None or raise a validation error")
         if peak_bytes is not None or prepared.measure_peak_bytes is not None:

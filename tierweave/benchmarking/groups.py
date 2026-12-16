@@ -7,10 +7,9 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 
-from .runner import (
-    AccuracyCheck, BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
-)
-from .torch_support import device_metadata, target_device
+from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
+from .runner import AccuracyCheck, BenchmarkCase, PreparedBenchmark, compare_tensors
+from .torch_support import TORCH_DEVICES, device_metadata, device_scope, target_device
 
 
 class _Participants:
@@ -221,7 +220,7 @@ class _Local:
 
 def group_case(*, operation, baseline, candidates, seed, device, reference_dtype, performance_baseline,
                process_group, conditions, timing_scope, prepare, signatures=None, rtol=0., atol=0.,
-               distributed=True, backends=(), devices=("cpu", "cuda"), metrics=()):
+               distributed=True, backends=(), devices=TORCH_DEVICES, metrics=()):
     """Build a comparison that borrows an initialized group only when measured."""
     participants = _Participants(process_group, device, dict(signatures or {})) if distributed else _Local()
     anchor = f"{baseline}.{reference_dtype}"
@@ -248,9 +247,7 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                 if not high and device.split(":")[0] not in devices:
                     raise BenchmarkNotApplicable(f"Supported devices: {devices}")
                 target = target_device(torch, "cpu" if high else device)
-                cuda = target.type == "cuda"
-                if cuda:
-                    stack.enter_context(torch.cuda.device(target))
+                sync = stack.enter_context(device_scope(torch, target))
                 stack.enter_context(torch.inference_mode(False))
                 stack.enter_context(torch.set_grad_enabled(not high))
                 stack.enter_context(torch.autocast(target.type, enabled=False))
@@ -264,7 +261,6 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                 stack.callback(trial.close)
                 if high and not callable(trial.formula):
                     raise ValueError("A group reference requires an independent formula")
-            sync = (lambda: torch.cuda.synchronize(target)) if cuda else (lambda: None)
             with participants.local_step("Collective setup", preparing=True):
                 try:
                     trial.start()

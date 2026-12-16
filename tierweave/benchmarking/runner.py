@@ -11,16 +11,10 @@ from statistics import median
 from time import perf_counter
 from typing import Any, ContextManager, Protocol
 
-from .measurement import Measurement, prepare_events, variability, warm_up
+from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
+from .measurement import Measurement, variability, warm_up
 from .metrics import Metric, metric_values, rank_metrics
-
-
-class BenchmarkNotApplicable(Exception):
-    """The owner determined during preparation that the case does not apply."""
-
-
-class BenchmarkUnavailable(Exception):
-    """The case applies but its required runtime or hardware is unavailable."""
+from .torch_support import prepare_events
 
 
 def _text(value: str, field_name: str) -> None:
@@ -353,15 +347,14 @@ def _sample(
         prepared.synchronize()
         start = perf_counter()
         if events is not None:
-            events[0].record(events[2])
+            events.start()
         value = prepared.run()
         if events is not None:
-            events[1].record(events[2])
+            events.stop()
         prepared.synchronize()
         duration = perf_counter() - start
         if events is not None:
-            events[1].synchronize()
-            cuda_seconds.append(events[0].elapsed_time(events[1]) / 1000.)
+            cuda_seconds.append(events.seconds())
         if minimum and case.participants is not None:
             duration = case.participants.maximum(duration)
         elapsed += duration
@@ -645,5 +638,5 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
                            warmup, repeats, tuple(results.values()), baseline, mode, measurement)
 
 
-__all__ = ["AccuracyCheck", "BenchmarkCase", "BenchmarkNotApplicable", "BenchmarkReport",
-           "BenchmarkResult", "BenchmarkUnavailable", "PreparedBenchmark", "compare_tensors", "run_benchmark"]
+__all__ = ["AccuracyCheck", "BenchmarkCase", "BenchmarkReport",
+           "BenchmarkResult", "PreparedBenchmark", "compare_tensors", "run_benchmark"]

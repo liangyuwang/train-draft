@@ -149,8 +149,13 @@ tierweave/
     registry.py            Bind experiment identifiers to caller-supplied workloads
     suite.py               Run comparisons over seeds and report results
     runner.py              Comparison contracts, correctness checks and timed measurements
+    errors.py              Shared preparation exclusions for unavailable or inapplicable trials
+    measurement.py         Sampling policies, warmup and timing statistics
+    resources.py           Independent resource observations outside timed samples
+    metrics.py             Comparable rates, observations and rankings
+    history.py             Validate and compare saved reports
     report.py              Format timing and accuracy results as plain text
-    torch_support.py       Case setup helpers for caller-supplied Torch devices and environment metadata
+    torch_support.py       Torch device binding, RNG, completion, event timing and allocator probes
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
     discovery.py           Discover module, tensor and group comparisons from a caller-supplied registry

@@ -22,13 +22,16 @@ CPU-only checkpointing remains supported; see the
 
 ## Runtime execution and memory
 
-The [local module comparisons](../tierweave/benchmarking/modules.py)
-share target availability checks and synchronize the selected CUDA device
-around each sample. The shared runner delegates completion to the prepared case.
-
-The [benchmark device helpers](../tierweave/benchmarking/torch_support.py)
-check CUDA availability, validate device indices before narrowing and
-record environment metadata during case setup. The
+The [benchmark device adapter](../tierweave/benchmarking/torch_support.py)
+owns CUDA selection, index checks before narrowing, BF16 support, RNG isolation,
+completion, current-stream events and process-wide allocator peak counters.
+[Module](../tierweave/benchmarking/modules.py), [tensor](../tierweave/benchmarking/tensors.py)
+and [group](../tierweave/benchmarking/groups.py) cases bind completion at preparation.
+Group measurements currently require Gloo on CPU or NCCL on CUDA.
+[Event timing](../tierweave/benchmarking/measurement.py) and
+[resource observation](../tierweave/benchmarking/resources.py) are opt-in.
+Resetting allocator peaks requires exclusive access to those counters.
+CPU calls and metadata inspection do not probe CUDA. The
 [prefix case](../examples/benchmarking/workloads/inference.py) uses the engine's completed
 CPU outputs as its timing boundary. The [gradient storage case](../examples/benchmarking/workloads/gradient_accumulation.py)
 uses the store's prepared external completion operation on the current stream.

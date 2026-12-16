@@ -6,13 +6,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
+from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
 from .measurement import Measurement
 from .registry import BenchmarkPoint, BenchmarkRegistry
 from .report import format_report
-from .runner import (
-    BenchmarkCase, BenchmarkNotApplicable, BenchmarkReport, BenchmarkUnavailable,
-    _validate_trials, run_benchmark,
-)
+from .runner import BenchmarkCase, BenchmarkReport, _validate_trials, run_benchmark
 
 
 @dataclass(frozen=True)
