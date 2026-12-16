@@ -132,11 +132,19 @@ class BoundCommunication:
         selected = self._require("all_gather", input, *outputs, async_op=async_op)
         return selected.execute(self, list(outputs), input, async_op=async_op)
 
-    def all_gather_into_tensor(self, output: Any, input: Any, *, async_op: bool = False) -> Any:
+    def all_gather_into_tensor(
+        self, output: Any, input: Any, *, async_op: bool = False,
+        on_post_error: Callable[[BaseException], None] | None = None,
+    ) -> Any:
         if input.ndim < 1 or output.shape != (input.shape[0] * self.group_spec.size, *input.shape[1:]):
             raise ValueError("All-gather tensor output must concatenate equal input shapes on dimension zero")
         selected = self._require("all_gather_into_tensor", output, input, async_op=async_op)
-        return selected.execute(self, output, input, async_op=async_op)
+        try:
+            return selected.execute(self, output, input, async_op=async_op)
+        except BaseException as error:
+            if on_post_error is not None:
+                on_post_error(error)
+            raise
 
     def differentiable_all_gather(self, input: Any) -> Any:
         selected = self._require("differentiable_all_gather", input)
@@ -144,11 +152,19 @@ class BoundCommunication:
 
     functional_all_gather = differentiable_all_gather
 
-    def reduce_scatter_tensor(self, output: Any, input: Any, *, op: str = "sum", async_op: bool = False) -> Any:
+    def reduce_scatter_tensor(
+        self, output: Any, input: Any, *, op: str = "sum", async_op: bool = False,
+        on_post_error: Callable[[BaseException], None] | None = None,
+    ) -> Any:
         if output.ndim < 1 or input.shape != (output.shape[0] * self.group_spec.size, *output.shape[1:]):
             raise ValueError("Reduce-scatter input must concatenate equal output shapes on dimension zero")
         selected = self._require("reduce_scatter", output, input, reduction=op, async_op=async_op)
-        return selected.execute(self, output, input, op=op, async_op=async_op)
+        try:
+            return selected.execute(self, output, input, op=op, async_op=async_op)
+        except BaseException as error:
+            if on_post_error is not None:
+                on_post_error(error)
+            raise
 
     def batch_p2p(
         self, transfers: Sequence[P2PTransfer], *,

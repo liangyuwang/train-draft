@@ -393,6 +393,16 @@ then returns immutable `ExecutionPlanPreview` data without actions, tensors or
 process-group handles. Generic callers can use
 `tierweave.compiler.describe_execution_plan` for their own graphs.
 
+With an explicit `layout_plan`, set `TrainingDescription.include_field_map=True`
+to export [field coordinates](bucket_layout.md#inspect-field-coordinates)
+under `metadata.field_map`. The default is `False`. The report links
+`storage_keys`, `parameters`, `arenas`, `transfers` and `optimizer_tasks`.
+Match `update_orders["reduce/" + bucket_id]` and `update_orders["publish/" + bucket_id]`
+to each rank's manifest. A singleton can reserve a publication ordinal
+without sending data. Without a joint plan the order table is null.
+The extra report changes the preview ID. It leaves graph tasks, the bucket
+layout signature and checkpoint descriptors unchanged.
+
 `plan_id` is a canonical SHA256 of the versioned declared plan. Identical metadata
 produces the same identifier; it does not identify executable kernels or prove
 numerical equivalence. `to_dict()` returns an independent copy; `to_json()`

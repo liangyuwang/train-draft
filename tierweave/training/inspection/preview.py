@@ -22,7 +22,7 @@ from ...core.fused import SchedulingPolicy
 from ..state.ownership import ParameterPlacement
 from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..state.optimizer_buckets import cpu_adamw_split
-from ..optimizers.distributed import validate_optimizer_shard_coverage
+from .field_map import TrainingFieldMap, resolve_field_shards
 from ..optimizers.runtime import plain_optimizer_settings
 from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE, MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE, ParameterPrecision, ResolvedBlockPrecision, _GradientReductionPlacement, cpu_optimizer_inputs
 from ...core.tensors import TensorSpec
@@ -177,6 +177,7 @@ class TrainingDescription:
     stage_costs: tuple[tuple[float, float], ...] = ()
     optimizer_policy: ResolvedOptimizerPolicy | None = None
     behavior: StepBehavior | None = None
+    include_field_map: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.mesh, (ParallelMesh, ParallelTopology)):
@@ -194,6 +195,10 @@ class TrainingDescription:
                      if self.gradient_boundaries is not None else boundaries)
         if not parameters or any(not isinstance(item, ParameterDescription) for item in parameters):
             raise ValueError("parameters must contain nonempty ParameterDescription entries")
+        if type(self.include_field_map) is not bool:
+            raise TypeError("include_field_map must be a bool")
+        if self.include_field_map and self.layout_plan is None:
+            raise ValueError("Field inspection requires layout_plan (BucketLayoutPlan)")
         placements = tuple(item.placement for item in parameters)
         if self.layout_plan is None and any(placement.optimizer_owners for placement in placements):
             raise ValueError("Explicit optimizer ownership requires layout_plan (BucketLayoutPlan)")
@@ -294,54 +299,54 @@ class TrainingDescription:
         object.__setattr__(self, "parameter_order", order)
 
 
-def _optimizer_policy_metadata(description: TrainingDescription) -> dict | None:
-    """Link the caller's resolved policy to storage without inferring names from rank suffixes."""
+def _field_metadata(description: TrainingDescription) -> tuple[dict | None, TrainingFieldMap | None]:
+    """Resolve coordinates once for policy checks and optional field inspection."""
     policy = description.optimizer_policy
-    if policy is None and not any(p.logical_shard for p in description.parameters):
-        return None
+    declared = {p.placement.key: p.logical_shard for p in description.parameters if p.logical_shard is not None}
+    tasks = description.layout_plan.optimizer_plan if description.layout_plan is not None else None
+    if policy is None and not declared and tasks is None and not description.include_field_map:
+        return None, None
     if policy is not None and not isinstance(policy, ResolvedOptimizerPolicy):
         raise TypeError("optimizer_policy must be the result of resolve_optimizer_policy")
-    tasks = description.layout_plan.optimizer_plan if description.layout_plan is not None else None
-    managed = {b.store_key: b for b in tasks.parameter_shards} if tasks else {}
-    managed_names = {binding.logical_key for binding in managed.values()}
-    names, direct = {}, {}
+    fields = None
+    if description.layout_plan is not None:
+        mapping = TrainingFieldMap(description.layout_plan, declared)
+        shards = mapping.logical_shards
+        if description.include_field_map:
+            fields = mapping
+    else:
+        definitions = {}
+        for parameter in description.parameters:
+            placement = parameter.placement
+            states = get_optimizer(parameter.optimizer).plan(placement.shape, parameter.optimizer).state_names
+            definitions[placement.key] = placement.shape, placement.dtype, states
+        shards = resolve_field_shards(definitions, declared, None)
+    names, direct_optimizers = {}, {}
     for parameter in description.parameters:
         key = parameter.placement.key
-        shard = parameter.logical_shard
-        if key in managed:
-            binding = managed[key]
-            if shard is not None and shard != binding.shard:
-                raise ValueError(f"Conflicting optimizer shard declarations for {key!r}")
-            name, shape = binding.logical_key, binding.shard.global_shape
-            layout = tasks.tasks_by_key[key][0].unit_layout
-        else:
-            shard = shard or ParameterShard(key, parameter.placement.shape)
-            name, shape = shard.key, shard.global_shape
-            layout = None
-            if name in managed_names:
-                raise ValueError(f"Parameter {name!r} cannot mix direct updates and optimizer tasks")
-            direct.setdefault(name, []).append(shard)
-            if shard.is_sharded:
-                # Local matrix math or reductions would silently redefine the global unit.
-                plan = get_optimizer(parameter.optimizer).plan(shape, parameter.optimizer)
-                if any(phase.kind != "elementwise" for phase in plan.phases):
-                    raise ValueError(f"Split parameter {name!r} needs an optimizer task for storage key {key!r}")
+        shard = shards[key]
+        name, shape = shard.key, shard.global_shape
+        managed = tasks.tasks_by_key.get(key, ()) if tasks else ()
+        layout = managed[0].unit_layout if managed else None
+        if not managed and shard.is_sharded:
+            previous = direct_optimizers.setdefault(name, parameter.optimizer)
+            if previous != parameter.optimizer:
+                raise ValueError(f"Conflicting optimizers for direct shards of {name!r} at storage key {key!r}")
+            # Local matrix math or reductions would silently redefine the global unit.
+            plan = get_optimizer(parameter.optimizer).plan(shape, parameter.optimizer)
+            if any(phase.kind != "elementwise" for phase in plan.phases):
+                raise ValueError(f"Split parameter {name!r} needs an optimizer task for storage key {key!r}")
         if policy is not None:
             choice = policy.assignments.get(name)
             if (choice is None or choice.parameter.shape != shape or choice.optimizer != parameter.optimizer
                     or choice.unit_layout != layout):
                 raise ValueError(f"Optimizer policy for {name!r} disagrees with storage key {key!r}")
         names[key] = name
-    for name, shards in direct.items():
-        try:
-            validate_optimizer_shard_coverage(tuple(shards))
-        except ValueError as error:
-            raise ValueError(f"Invalid direct shards for {name!r}: {error}") from error
     if policy is None:
-        return None
+        return None, fields
     if set(names.values()) != policy.assignments.keys():
         raise ValueError("Optimizer policy contains logical parameters missing from this training description")
-    return {**policy.to_dict(), "logical_names": names}
+    return {**policy.to_dict(), "logical_names": names}, fields
 
 
 @dataclass(frozen=True)
@@ -701,7 +706,7 @@ def compile_training_preview(
     if not isinstance(config, EngineConfig):
         raise TypeError("config must be an EngineConfig")
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
-    policy = _optimizer_policy_metadata(description)
+    policy, fields = _field_metadata(description)
     backend = default_group_backend(description.device_type)
     mesh = description.mesh
     pipeline = PipelineConfig(description.boundaries,
@@ -735,6 +740,7 @@ def compile_training_preview(
         block_plans = {rank: tuple(call.plan for call in calls)
                        for rank, calls in resolved_invocations.items()}
     graphs, manifests, resources, coalescing_candidates = {}, {}, [], {}
+    update_orders = None
     local_cpu = (mesh.world_size == 1 and description.virtual_chunks == 1
                  and description.layout_plan is None and block_plans is None
                  and any(parameter.effective_gradient_reduction_device == "cpu" for parameter in description.parameters))
@@ -759,6 +765,8 @@ def compile_training_preview(
                         for _ in range(description.microbatches))
         compiled = engine.compile_step(batches, _loss_metadata if stage == mesh.pp_degree - 1 else None,
                                        capture_external_stream=False)
+        if fields is not None and update_orders is None and compiled.joint_plan is not None:
+            update_orders = dict(compiled.joint_plan.update_orders)
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
         coalescing_candidates[str(rank.rank)] = compiled.coalescing_candidates
         resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts(),
@@ -789,7 +797,9 @@ def compile_training_preview(
         "optimizer_execution_mode": "eager",
         "optimizer_group_bytes": getattr(description.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
         "parameters": [{**asdict(parameter.placement), "residency": parameter.residency.value,
-                        **({"logical_shard": asdict(parameter.logical_shard)} if parameter.logical_shard else {}),
+                        **({"logical_shard": asdict(fields.logical_shards[parameter.placement.key]
+                                                    if fields else parameter.logical_shard)}
+                           if parameter.logical_shard else {}),
                         "gradient_residency": parameter.gradient_residency,
                         "gradient_reduction_device": parameter.effective_gradient_reduction_device,
                         "master_weight_residency": parameter.master_weight_residency,
@@ -845,6 +855,8 @@ def compile_training_preview(
             "Duration annotations are supplied estimates; physical communication overlap is unmeasured.",
         ),
     }
+    if fields is not None:
+        metadata["field_map"] = {**fields.to_dict(), "update_orders": update_orders}
     if policy is not None:
         metadata["optimizer_policy"] = policy
     if description.behavior is not None:

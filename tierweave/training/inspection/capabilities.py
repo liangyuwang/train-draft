@@ -91,6 +91,25 @@ _CAPABILITIES = CapabilityCatalog((
         evidence=_tests("tests/test_cpu_hierarchy.py") + _tests("tests/test_cpu_updates.py"),
     ),
     CapabilitySpec(
+        "inspection.training_fields", "implemented",
+        "Map logical pieces to transfer buckets, persistent fields and managed optimizer tasks.",
+        conditions=("Supply a bucket layout and explicit logical shards for partitioned direct keys.",),
+        limitations=("This read-only projection preserves the whole-parameter storage layout.",
+                     "Task-owned state follows its declared optimizer geometry."),
+        evidence=(_tests("tests/test_field_coordinates.py") + _tests("tests/test_training_field_map.py")
+                  + _tests("tests/test_training_preview.py")),
+    ),
+    CapabilitySpec(
+        "communication.shard_collectives", "implemented",
+        "Admit equal-size all-gather and sum reduce-scatter on explicitly selected routes.",
+        conditions=("Rank order, leading dimensions, dtype, queues and temporary capacity must agree.",
+                    "Blocking Gloo reduce-scatter needs a full input clone."),
+        limitations=("These primitives do not change the training update protocol.",
+                     "Native asynchronous overlap requires target-device validation."),
+        evidence=(_tests("tests/test_shard_collective_manifests.py") + _tests("tests/test_shard_collective_runtime.py")
+                  + _tests("tests/test_shard_collectives_gloo.py")),
+    ),
+    CapabilitySpec(
         "training.optimizer_policy", "implemented",
         "Resolve optimizer settings and matrix units from logical parameter names before placement.",
         conditions=("The caller supplies canonical paths, aliases and global shapes.",

@@ -244,6 +244,10 @@ class _CommunicationOperations:
                         scope = communication_validation()
                 with scope:
                     offer = self._communication_offer()
+                    shard_calls = getattr(cached, "shard_collectives", ())
+                    if shard_calls:
+                        self.communicator.validate_shard_collectives(
+                            shard_calls, execution_device=getattr(self.executor.backend, "device", self.store.device))
                     coalescing_offer = self._coalescing_offer(settings)
                     if (self._communication_offer_snapshot is not None
                             and offer != self._communication_offer_snapshot):

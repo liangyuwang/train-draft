@@ -46,6 +46,7 @@ from .policy.options import get_offload_registry, get_training_registry
 from .policy.offload import OffloadPolicy
 from .policy.precision import BlockConfig, AppliedBlockConfig, PrecisionPolicy, apply_block_config, get_precision_registry
 from .inspection.capabilities import get_training_capabilities
+from .inspection.field_map import TrainingFieldMap
 from .inspection.preview import InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, compile_training_preview
 from .inspection.configuration import CandidateValidation, InvalidCandidateError, preview_training_candidate, validate_training_candidate
 
@@ -73,6 +74,7 @@ __all__ = [
     "BucketHierarchy",
     "BucketLayout",
     "BucketLayoutPlan",
+    "TrainingFieldMap",
     "OptimizerShardLayout",
     "ParameterLayoutSpec",
     "PersistentBufferSpec",

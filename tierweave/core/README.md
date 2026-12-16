@@ -38,6 +38,10 @@ Its [wait helper](graph.py) also serves point-to-point weight handoff and
 aggregate collectives. See [runtime ownership](../runtime/README.md#ownership-and-lifetime)
 for failure handling and resource retention.
 
+Backends supply each task's immutable `Task.resources` as
+`TaskContext.resources`. Actions can check their own admission before
+allocating temporary storage, as in [reduce-scatter](../../docs/communication_operations.md#equal-size-shard-collectives).
+
 `TaskValue` declares reference-only results without inspecting arbitrary Python
 actions. Element projections accept only exact tuple/list values and exact int
 indices; field, mapping and custom indexing callbacks remain ordinary tasks.

@@ -1,5 +1,43 @@
 # Validation boundaries
 
+## Stage 2 field maps and shard collectives
+
+On 2026-12-16, full discovery on macOS arm64 with Python 3.11.10 and PyTorch
+2.5.1 CPU passed 3,115 tests and skipped 51 out of 3,166. The focused field,
+preview, manifest, runtime, policy and configuration suites passed 77 checks
+with `-B -S`. A separate 44-test run covered Gloo, route selection, plan
+reuse and the [scale baseline](#stage-0-training-baseline).
+
+- [Coordinate checks](../tests/test_field_coordinates.py) inverted disjoint
+  QKV rows, compared every nonempty interval of a small 3D shard to an
+  element-wise oracle and represented a column slice across a trillion
+  logical rows with at most nine rectangles. [Field queries](../tests/test_training_field_map.py)
+  split a 12-element transfer at element six across keys of lengths five and
+  seven. They rejected reserved gaps and conflicting compute dtypes or
+  optimizer state names across shards of the same logical weight.
+- [Previews](../tests/test_training_preview.py) traced both one Block using
+  two buckets and two independently loaded Blocks sharing an arena. With the
+  optional report disabled, layout signatures and preview IDs matched
+  `6c5f27e` across both cases with streamed and resident weights.
+- [Two Gloo ranks](../tests/test_shard_collectives_gloo.py) exercised both
+  communication lanes on CPU. Sum RS took a 4-by-3 FP32 input to a 2-by-3
+  local shard. AG reconstructed the element-wise sum and the input remained
+  unchanged. A 48-byte RS reservation succeeded. A 47-byte declaration on
+  one rank, mismatched shapes or rank order, an incompatible executor device
+  declaration and divergent route selections failed preflight before payload
+  communication.
+- [Graph checks](../tests/test_shard_collective_manifests.py) rejected
+  conflicting orders under shared scratch capacity, including a producer
+  blocked by a local collective that needed its output on another rank.
+  [Runtime checks](../tests/test_shard_collective_runtime.py) rejected
+  under-reserved tasks before cloning the RS input. They used test doubles
+  for mismatched accelerator devices, asynchronous submission and completion
+  failures.
+
+The scale checks use metadata. GPU execution, large-cluster performance and
+the [multi-owner AdamW step](training_sharding.md#3-prove-ownership-and-storage-separately)
+remain unverified.
+
 ## Stage 1 optimizer selection
 
 On 2026-12-16, [logical-name selection](training_sharding.md#1-deliver-name-selection-on-todays-storage)

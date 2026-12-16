@@ -15,6 +15,55 @@ replica backing/gradient arenas     owner master/state shard arenas
 parameter views + bucket views + bounded reusable transfer slots
 ```
 
+## Inspect field coordinates
+
+`TrainingFieldMap` reads a validated `BucketLayoutPlan` without allocating
+tensors or changing a view. The input mapping associates storage keys with
+`ParameterShard` records. Their keys are canonical model names. Direct keys
+default to complete tensors. For managed units, the optimizer plan supplies
+the logical key and coordinates. All offsets below count elements in the
+corresponding field. The right endpoint is exclusive.
+
+```python
+from tierweave.core import GroupSpec
+from tierweave.training import ParameterLayoutSpec, TrainingFieldMap
+from tierweave.training.planning import plan_bucket_layout
+
+parameters = [
+    ParameterLayoutSpec("a", (5,), 0, "dp", ready_order=0),
+    ParameterLayoutSpec("b", (7,), 0, "dp", ready_order=1),
+]
+layout = plan_bucket_layout(parameters, (GroupSpec("dp", "dp", (0, 1)),),
+                            rank_stages={0: 0, 1: 0}, bucket_target_bytes=1024)
+fields = TrainingFieldMap(layout)
+bucket, = layout.buckets
+left = fields.bucket_interval(bucket.id, 0, 6)
+assert [(part.key, part.start, part.stop) for part in left] == [("a", 0, 5), ("b", 0, 1)]
+arena, start, stop = fields.arena_offsets("b", "gradient", left[1].pieces)
+assert fields.arena_interval(arena, start, stop) == left[1:]
+```
+
+This query cuts a transfer at six elements. The layout still assigns the
+whole bucket to its original owner. For a partitioned model, pass
+`TrainingFieldMap(layout, logical_shards=by_storage_key)`. Direct shards
+must cover each logical tensor exactly once and agree on the compute dtype
+and set of optimizer state names. Owners, lengths and storage locations can
+differ. The map keeps ordered
+rectangle offsets in both the global and local shapes, including disjoint
+[QKV rows](training_sharding.md#coordinates-and-value-semantics). Bucket
+and arena queries locate the first region by binary search and visit only
+touched regions. Reading reserved padding fails. An empty interval returns
+no pieces. Inversion needs a nonempty cover of one contiguous local range.
+
+Follow `storage_keys[logical_name]` to find the storage keys in transfer order.
+`to_dict()` links each key to its wire offset, persistent arena offsets and
+managed task IDs. Check `arenas` for rank visibility, CPU allocation endpoints
+and padding. Check `transfers` for norm owners, optimizer copies and device
+publication. Managed state follows `optimizer_tasks` with its own host, math
+shape and state shapes. It need not share the master's offset or dimensions.
+For the actual joint communication order, request the
+[training preview](public_interfaces.md#what-a-preview-contains).
+
 ## Planning and initialization
 
 ```python

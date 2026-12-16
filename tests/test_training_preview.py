@@ -42,6 +42,73 @@ def description(stages=2, *, replicas=2, microbatches=3, device_type="cuda"):
 
 
 class TrainingPreviewTests(unittest.TestCase):
+    def test_changing_algorithm_preserves_weight_coordinates_but_changes_required_state(self):
+        from tierweave.training import ParameterLayoutSpec
+        from tierweave.training.planning import plan_bucket_layout
+
+        mesh = ParallelMesh(1, 1)
+        ranks = (RankDescription(0, (InvocationDescription("block", ("projection",)),)),)
+        reports = {}
+        for kind, states in (("adamw", ("first_moment", "second_moment")), ("muon", ("momentum",))):
+            optimizer = OptimizerConfig(kind=kind)
+            policy = resolve_optimizer_policy([LogicalParameter("projection", (4, 4))],
+                                              {"projection": OptimizerChoice(optimizer)})
+            spec = ParameterLayoutSpec("projection", (4, 4), 0, "dense_dp/0", state_names=states)
+            plan = plan_bucket_layout((spec,), mesh.groups(), rank_stages={0: 0})
+            parameter = ParameterDescription(plan.placements[0], optimizer=optimizer)
+            model = TrainingDescription(mesh, (parameter,), ranks, (), device_type="cpu", layout_plan=plan,
+                                        optimizer_policy=policy, include_field_map=True)
+            report = compile_training_preview(model).to_dict()["metadata"]
+            row = report["optimizer_policy"]["assignments"]["projection"]
+            self.assertEqual((row["winner"], row["optimizer"]["kind"]), ("projection", kind))
+            fields = reports[kind] = report["field_map"]
+            self.assertEqual({a["state_name"] for a in fields["arenas"].values() if a["kind"] == "state"}, set(states))
+        self.assertEqual(reports["adamw"]["parameters"]["projection"]["pieces"],
+                         reports["muon"]["parameters"]["projection"]["pieces"])
+        with self.assertRaisesRegex(ValueError, "state names"):
+            replace(model, parameters=(replace(parameter, optimizer=OptimizerConfig(kind="adamw")),))
+
+    def test_field_map_distinguishes_block_lifetimes_bucket_order_and_direct_arena_views(self):
+        from tierweave.training import ParameterLayoutSpec
+        from tierweave.training.planning import plan_bucket_layout
+
+        mesh = ParallelMesh(2, 1)
+        specs = [ParameterLayoutSpec(key, (4, 4), 0, "dense_dp/0", owner_rank=i, residency="streamed")
+                 for i, key in enumerate(("a", "b"))]
+        layout = plan_bucket_layout(specs, mesh.groups(), rank_stages={0: 0, 1: 0}, bucket_target_bytes=64)
+        parameters = tuple(ParameterDescription(p, Residency.STREAMED) for p in layout.placements)
+        signature = layout.signature
+        for blocks in ((("a", "b"),), (("a",), ("b",))):
+            calls = tuple(InvocationDescription(f"block{i}", keys) for i, keys in enumerate(blocks))
+            ranks = tuple(RankDescription(rank, calls) for rank in range(2))
+            model = TrainingDescription(mesh, parameters, ranks, (), layout_plan=layout, device_type="cpu")
+            original = compile_training_preview(model).to_dict()
+            self.assertNotIn("field_map", original["metadata"])
+            preview = compile_training_preview(replace(model, include_field_map=True))
+            document = json.loads(preview.to_json())
+            self.assertEqual(document["ranks"], original["ranks"])
+            self.assertEqual(document["metadata"]["bucket_layout_signature"], signature)
+            report = document["metadata"]["field_map"]
+            self.assertEqual([t["keys"] for t in report["transfers"]], [["a"], ["b"]])
+            backing = layout.region("a", "backing")[0].id
+            for i, key in enumerate(("a", "b")):
+                row = report["parameters"][key]
+                self.assertEqual(row["wire_offset"], 0)
+                self.assertIn({"arena": backing, "offset": i * 16}, row["fields"])
+                for token, op in (("reduce", "reduce"), ("publish", "broadcast")):
+                    order = report["update_orders"][f"{token}/{row['bucket']}"]
+                    for rank in document["ranks"]:
+                        wire = next(item for item in rank["manifest"] if item["order"] == order)
+                        self.assertEqual((wire["operation"], wire["root"]), (op, i))
+            for rank in document["ranks"]:
+                ids = {task["id"] for task in rank["tasks"]}
+                for phase in ("f", "b"):
+                    for action in ("load", "release"):
+                        actual = {key for key in ids if key.startswith(f"step0/mb0/{phase}") and key.endswith("/" + action)}
+                        self.assertEqual(actual, {f"step0/mb0/{phase}{i}/{action}" for i in range(len(blocks))})
+        with self.assertRaisesRegex(ValueError, "layout_plan"):
+            replace(description(), include_field_map=True)
+
     def test_optimizer_policy_reports_logical_names_and_checks_direct_recipes(self):
         model = description(1, microbatches=1, device_type="cpu")
         self.assertNotIn("optimizer_policy", compile_training_preview(model).to_dict()["metadata"])
@@ -81,6 +148,12 @@ class TrainingPreviewTests(unittest.TestCase):
             layout_plan=layout, device_type="cpu", optimizer_policy=policy)
         report = compile_training_preview(model).to_dict()["metadata"]["optimizer_policy"]
         self.assertEqual(report["logical_names"], {"qkv/storage/0": "qkv", "qkv/storage/1": "qkv"})
+        declared = tuple(replace(p, logical_shard=b.shard) for p, b in zip(model.parameters, bindings))
+        meta = compile_training_preview(replace(model, parameters=declared, include_field_map=True)).to_dict()["metadata"]
+        for parameter in meta["parameters"]:
+            row = meta["field_map"]["parameters"][parameter["key"]]
+            self.assertEqual(parameter["logical_shard"], row["logical_shard"])
+            self.assertEqual(row["logical_shard"]["key"], "qkv")
         wrong = resolve_optimizer_policy([logical], {"qkv": OptimizerChoice(OptimizerConfig())})
         with self.assertRaisesRegex(ValueError, "qkv.*qkv/storage"):
             compile_training_preview(replace(model, optimizer_policy=wrong))
@@ -102,6 +175,9 @@ class TrainingPreviewTests(unittest.TestCase):
             else:
                 report = compile_training_preview(candidate).to_dict()["metadata"]["optimizer_policy"]
                 self.assertEqual(report["logical_names"], {"stage0.weight": "matrix", "stage0.other": "matrix"})
+                other = replace(parameters[1], optimizer=replace(optimizer, lr=.003))
+                with self.assertRaisesRegex(ValueError, "Conflicting optimizers.*matrix.*stage0.other"):
+                    compile_training_preview(replace(model, parameters=(parameters[0], other)))
 
     def test_direct_shards_require_one_complete_nonoverlapping_parameter(self):
         model = description(1, microbatches=1, device_type="cpu")
@@ -117,6 +193,25 @@ class TrainingPreviewTests(unittest.TestCase):
             for declaration in (policy, None):
                 with self.subTest(size=size, policy=bool(declaration)), self.assertRaisesRegex(ValueError, "matrix.*cover"):
                     compile_training_preview(replace(model, parameters=parameters, optimizer_policy=declaration))
+
+    def test_direct_shards_require_one_compute_dtype_even_without_field_inspection(self):
+        from tierweave.training import ParameterLayoutSpec
+        from tierweave.training.planning import plan_bucket_layout
+
+        mesh = ParallelMesh(1, 1)
+        specs = tuple(ParameterLayoutSpec(key, (4, 4), 0, "dense_dp/0", dtype=dtype,
+                                           state_names=("first_moment", "second_moment"))
+                      for key, dtype in (("a", "float32"), ("b", "bfloat16")))
+        layout = plan_bucket_layout(specs, mesh.groups(), rank_stages={0: 0})
+        parameters = tuple(ParameterDescription(p, optimizer=OptimizerConfig(kind="adamw"),
+            logical_shard=ParameterShard("matrix", (8, 4), 0, ((i * 4, i * 4 + 4),)))
+            for i, p in enumerate(layout.placements))
+        ranks = (RankDescription(0, (InvocationDescription("block", ("a", "b")),)),)
+        for plan, inspect in ((None, False), (layout, False), (layout, True)):
+            model = TrainingDescription(mesh, parameters, ranks, (), device_type="cpu",
+                                        layout_plan=plan, include_field_map=inspect)
+            with self.subTest(layout=plan is not None, inspect=inspect), self.assertRaisesRegex(ValueError, "dtype.*matrix"):
+                compile_training_preview(model)
 
     def test_cpu_and_cuda_previews_resolve_transport_without_torch_or_process_groups(self):
         original_compile, original_import = TrainingEngine.compile_step, builtins.__import__

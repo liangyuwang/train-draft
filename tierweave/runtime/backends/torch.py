@@ -543,6 +543,7 @@ class TorchBackend:
             fused=task.fused,
             communication_queue=task.communication_queue,
             coalesced=task.coalesced,
+            resources=task.resources,
             bindings=getattr(self, "_execution_bindings", None),
         )
         if task.lane in {Lane.CPU, Lane.CPU_COMM} or self.device.type == "cpu":

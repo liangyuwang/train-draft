@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import heapq
 from typing import Mapping, Sequence
 
-from ..core.communication import CommunicationCall, ParallelLayout, validate_manifests
+from ..core.communication import SHARD_COLLECTIVES, CommunicationCall, ParallelLayout, validate_manifests
 from ..core.graph import TaskGraph
 from ..core.fused import FusedOpContract, ordered_completion_predecessors
 
@@ -61,6 +61,7 @@ class RankGraphDescription:
     communication_queues: Mapping[str, str] = field(default_factory=dict)
     communication_concurrency: bool = True
     coalesced_tasks: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
+    communication_temporary_bytes: Mapping[str, int] = field(default_factory=dict)
 
 
 def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
@@ -80,6 +81,8 @@ def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
          if task.communication_queue is not None},
         graph.communication_concurrency,
         {key: task.coalesced for key, task in graph.tasks.items() if task.coalesced},
+        {key: task.resources["communication_temporary_bytes"] for key, task in graph.tasks.items()
+         if "communication_temporary_bytes" in task.resources},
     )
 
 
@@ -91,7 +94,7 @@ def validate_joint_graphs(
     """Validate complete rank graphs, including their local compute and lifetime gates.
 
     Joint communication ordinals identify one atomic operation, or matching
-    reductions/publications over disjoint optimizer sharding groups. Matching
+    reductions, publications or shard collectives over disjoint groups. Matching
     completions are merged per group; launch/readiness nodes stay
     rank-local. A launch-order edge never becomes a prior-completion edge.
     Fused graphs include deterministic lane and resource admission dependencies
@@ -168,6 +171,15 @@ def validate_joint_graphs(
         calls = {call.order: call for call in manifests[rank]}
         if set(communication.values()) != set(calls):
             raise ValueError("Graph communication tasks differ from its declared manifest")
+        temporary = description.communication_temporary_bytes
+        if any(key not in local or type(size) is not int or size <= 0 for key, size in temporary.items()):
+            raise ValueError("Invalid rank-graph communication_temporary_bytes")
+        if description.scheduling is None and len({domains.get(key) for key in temporary}) > 1:
+            raise ValueError("Sharing communication_temporary_bytes across task domains requires a SchedulingPolicy")
+        if temporary and description.scheduling is not None:
+            capacity = dict(description.scheduling[0]).get("communication_temporary_bytes", 0)
+            if type(capacity) is not int or max(temporary.values()) > capacity:
+                raise ValueError("Task exceeds scheduling capacity for communication_temporary_bytes")
         for key, ordinal in communication.items():
             if fused.get(key) != calls[ordinal].fused:
                 raise ValueError("Graph fused contract differs from its declared manifest")
@@ -177,6 +189,9 @@ def validate_joint_graphs(
                 raise ValueError("Graph communication queue differs from its declared manifest")
             if coalesced.get(key, ()) != tuple(member.order for member in calls[ordinal].coalesced):
                 raise ValueError("Graph coalesced members differ from its declared manifest")
+            if temporary.get(key, 0) < calls[ordinal].temporary_bytes:
+                raise ValueError(f"Task {key!r} must reserve at least {calls[ordinal].temporary_bytes} "
+                                 "communication_temporary_bytes")
         for call in calls.values():
             member_orders = tuple(member.order for member in call.coalesced) or (call.order,)
             for member_order in member_orders:
@@ -213,6 +228,9 @@ def validate_joint_graphs(
                 # sizes; the manifest validator already verifies every split.
                 shape = call.shape[1:] if call.operation == "all_to_all" else call.shape
                 identity = (call.group, call.operation, call.root, shape, call.dtype, call.domain)
+                if call.operation in SHARD_COLLECTIVES:
+                    # Group-local rank order is already checked against each process group.
+                    identity += (call.output_shape, call.reduction, call.temporary_bytes)
                 expected_participants[operation_key] = set(groups[call.group].ranks)
             simultaneous = identities.setdefault(call.order, {})
             if call.group in simultaneous:
@@ -220,14 +238,14 @@ def validate_joint_graphs(
                     raise ValueError("Joint ordinals must identify one global communication operation")
             else:
                 for other_group, other in simultaneous.items():
-                    rooted = call.operation in {"reduce", "broadcast"} or (
+                    shardable = call.operation in {"reduce", "broadcast", *SHARD_COLLECTIVES} or (
                         call.operation == "coalesced" and all(
                             member.operation in {"reduce", "broadcast"} for member in call.coalesced))
-                    if (not rooted or other[1] != call.operation
+                    if (not shardable or other[1] != call.operation
                             or other[3:] != identity[3:]
                             or set(groups[other_group].ranks).intersection(groups[call.group].ranks)):
                         raise ValueError("Joint ordinals must identify one global communication operation "
-                                         "or matching reductions/publications on disjoint groups")
+                                         "or matching reductions, publications or shard collectives on disjoint groups")
                 simultaneous[call.group] = identity
             participants.setdefault(operation_key, set()).add(rank)
 

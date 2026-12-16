@@ -123,6 +123,9 @@ def _manifest(call: CommunicationCall) -> dict[str, Any]:
         "input_splits": call.input_splits,
         "output_splits": call.output_splits,
     }
+    if call.output_shape is not None:
+        result.update(output_shape=call.output_shape, rank_order=call.rank_order,
+                      reduction=call.reduction, temporary_bytes=call.temporary_bytes)
     if call.transfers:
         result["transfers"] = [
             {"direction": message.direction, "peer": message.peer,
@@ -284,6 +287,9 @@ def describe_execution_plan(
                 raise ValueError("Graph communication domain differs from its declared manifest")
             if any(task.communication_queue != call.communication_queue for task, call in zip(ordered_tasks, calls)):
                 raise ValueError("Graph communication queue differs from its declared manifest")
+            if any(task.resources.get("communication_temporary_bytes", 0) < call.temporary_bytes
+                   for task, call in zip(ordered_tasks, calls)):
+                raise ValueError("Graph communication_temporary_bytes fall short of the declared manifest")
             ordered_manifests[rank] = calls
         if mesh is not None:
             validate_joint_graphs(mesh, {rank: describe_rank_graph(graph) for rank, graph in snapshots.items()},

@@ -8,11 +8,12 @@ from __future__ import annotations
 from datetime import timedelta
 import hashlib
 import json
+import math
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ..core.communication import (
-    CommunicationCall, GroupSpec, P2PTransfer, ParallelLayout, as_parallel_topology,
+    SHARD_COLLECTIVES, CommunicationCall, GroupSpec, P2PTransfer, ParallelLayout, as_parallel_topology,
     validate_manifests, validate_splits,
 )
 from ..core.graph import Lane, TaskContext
@@ -23,13 +24,15 @@ from ..communication.collectives.coalesced import NCCL_BATCH, NCCL_PRIMITIVES
 from ..communication.registry import default_implementations, get_communication_implementation
 from ..communication.backends.coalescing import coalescing_manager
 from ..communication.backends.torch_distributed import (
-    GROUP_BACKENDS, create_group, destroy_group, validate_group_backend,
+    GROUP_BACKENDS, create_group, destroy_group, transport_device, validate_group_backend,
 )
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
 from .backends.coalescing import CoalescingCapability, probe_coalescing_capability
 from .coalescing import submit_collective_batch, validate_collective_batch
 
 _RUNTIME_OPERATIONS = ("reduce", "broadcast", "all_reduce", "all_to_all", "p2p", "barrier")
+# Only these explicitly selected CPU references complete on the calling thread.
+_GLOO_REFERENCES = frozenset({"torch_all_gather_concat", "torch_all_reduce_slice"})
 
 
 def _agree_group_creation(dist: Any, world_size: int, manifest: Any, error: str | None, group: Any) -> None:
@@ -379,6 +382,10 @@ class ProcessGroups:
         This is a host setup/graph-compilation operation, never a hot-path call.
         The caller owns and creates ``control_group`` on every rank.
         """
+        self._preflight(tuple(calls), control_group)
+
+    def _preflight(self, calls: tuple[CommunicationCall, ...], control_group: Any, *,
+                   selection_digest: bytes | None = None, error: Exception | None = None) -> None:
         import torch.distributed as dist
 
         if str(dist.get_backend(control_group)).lower() != "gloo":
@@ -386,9 +393,22 @@ class ProcessGroups:
         if dist.get_world_size(control_group) != self.parallel.world_size:
             raise ValueError("Control group must contain all world ranks")
         gathered: list[Any] = [None] * self.parallel.world_size
-        dist.all_gather_object(gathered, (self.rank, tuple(calls)), group=control_group)
-        manifests = {rank: manifest for rank, manifest in gathered}
-        validate_manifests(tuple(self.specs.values()), manifests)
+        failure = None if error is None else f"{type(error).__name__}: {error}"
+        packet = (self.rank, calls if error is None else (), selection_digest, failure)
+        dist.all_gather_object(gathered, packet, group=control_group)
+        errors = [f"rank {rank}: {message}" for rank, _, _, message in gathered if message]
+        if errors:
+            raise ValueError("Communication preflight failed: " + "; ".join(errors)) from error
+        if any(digest != selection_digest for _, _, digest, _ in gathered):
+            raise ValueError("Communication implementation selections differ across ranks")
+        manifests = {rank: manifest for rank, manifest, _, _ in gathered}
+        specs = dict(self.specs)
+        for name in {call.group for manifest in manifests.values() for call in manifest if call.domain == "cpu"}:
+            if name in self.cpu_specs:
+                cpu = self.cpu_specs[name]
+                if specs.setdefault(name, cpu).ranks != cpu.ranks:
+                    raise ValueError("CPU and device groups with the same name must have matching ranks")
+        validate_manifests(tuple(specs.values()), manifests)
 
     def close(self) -> None:
         """Call on all ranks after backend work is drained; does not destroy WORLD."""
@@ -414,7 +434,7 @@ def _implementation_choices(value: Mapping[str, Mapping[str, str]] | None) -> Ma
             raise TypeError("Communication selections map group names to operation selections")
         prepared = {}
         for operation, name in operations.items():
-            if operation not in _RUNTIME_OPERATIONS:
+            if operation not in _RUNTIME_OPERATIONS and operation not in SHARD_COLLECTIVES:
                 raise ValueError(f"Runtime communication does not expose operation {operation!r}")
             info = get_communication_implementation(name)
             if info.operation != operation:
@@ -422,6 +442,26 @@ def _implementation_choices(value: Mapping[str, Mapping[str, str]] | None) -> Ma
             prepared[operation] = name
         choices[group] = MappingProxyType(dict(sorted(prepared.items())))
     return MappingProxyType(dict(sorted(choices.items())))
+
+
+def _shard_implementation(binding: Any, operation: str) -> str:
+    name = binding.implementations.get(operation)
+    if name is None:
+        raise ValueError(f"Explicitly select {operation!r} for group {binding.group_spec.name!r}")
+    return name
+
+
+def _check_clone_budget(temporary_bytes: int, required: int) -> None:
+    if temporary_bytes < required:
+        raise ValueError(f"torch_all_reduce_slice requires {required} temporary bytes for its input clone")
+
+
+def _check_shard_device(binding: Any, device: Any) -> None:
+    # A device-stream wait cannot make a host read safe. CPU payloads on an
+    # accelerator executor must use the host communication lane.
+    if device.type not in GROUP_BACKENDS[binding.backend].devices:
+        raise ValueError(f"Shard collective on {binding.backend} cannot run on execution device {device}")
+    transport_device(binding.group, binding.backend, device)
 
 
 class Communicator:
@@ -508,10 +548,11 @@ class Communicator:
         key = (cpu, group)
         previous = self._bindings.get(key)
         if previous is None or previous[0] is not spec or previous[1] is not handle:
-            selections = self.cpu_implementations if cpu else self.implementations
+            selections = (self.cpu_implementations if cpu else self.implementations).get(group, {})
+            extra = tuple(operation for operation in selections if operation in SHARD_COLLECTIVES)
             binding = bind_communication(
-                handle, group_spec=spec, implementations=selections.get(group),
-                operations=_RUNTIME_OPERATIONS,
+                handle, group_spec=spec, implementations=selections,
+                operations=(*_RUNTIME_OPERATIONS, *extra),
                 topology=self.topologies.get(group, "unknown"), dist_module=dist, global_rank=self.groups.rank,
             )
             expected = getattr(self.groups, "requested_backends", {}).get(group) if not cpu else "gloo"
@@ -519,6 +560,8 @@ class Communicator:
                 raise ValueError("Bound communication backend differs from its explicit selection")
             for name in binding.implementations.values():
                 info = get_communication_implementation(name)
+                if binding.backend == "gloo" and name in _GLOO_REFERENCES:
+                    continue
                 if not any(condition.matches_group(binding.backend, binding.topology, spec.size)
                            and True in condition.async_modes for condition in info.conditions):
                     raise ValueError(f"Runtime communication requires async submission support from {name!r}")
@@ -559,6 +602,48 @@ class Communicator:
         self._prepared_routes = tuple(prepared)
         self._prepared_routes_token = token
         return self._prepared_routes
+
+    def validate_shard_collectives(
+        self, calls: Sequence[CommunicationCall], *, execution_device: Any = None,
+    ) -> None:
+        """Check local AG/RS declarations against live routes without posting payloads."""
+        self.prepare_communication()
+        for call in calls:
+            if call.operation not in SHARD_COLLECTIVES:
+                continue
+            cpu = call.domain == "cpu"
+            if cpu and not self.groups._cpu_configured:
+                raise ValueError("Shard collective requires a configured CPU data group")
+            route = self._bindings.get((cpu, call.group))
+            if route is None:
+                raise ValueError(f"No local communication route for {call.group!r} in {call.domain}")
+            spec, _, binding = route
+            if call.rank_order != spec.ranks:
+                raise ValueError(f"Shard collective rank order differs from group {call.group!r}")
+            if not cpu and execution_device is not None:
+                _check_shard_device(binding, execution_device)
+            # CommunicationCall checks the tensor geometry and reduction. The
+            # selected implementation can further constrain dtype and transport.
+            name = _shard_implementation(binding, call.operation)
+            info = get_communication_implementation(name)
+            info.require(backend=binding.backend, device=GROUP_BACKENDS[binding.backend].devices[0],
+                         dtype=call.dtype, topology=binding.topology, group_size=spec.size,
+                         reduction=call.reduction or "none", async_op=name not in _GLOO_REFERENCES)
+            if name == "torch_all_reduce_slice":
+                import torch
+                _check_clone_budget(call.temporary_bytes, math.prod(call.shape) * getattr(torch, call.dtype).itemsize)
+
+    def preflight(
+        self, calls: Sequence[CommunicationCall], *, control_group: Any, execution_device: Any = None,
+    ) -> None:
+        """Agree on live route admission, implementation choices and manifests in one exchange."""
+        error = None
+        try:
+            calls = tuple(calls)
+            self.validate_shard_collectives(calls, execution_device=execution_device)
+        except Exception as failure:
+            error = failure
+        self.groups._preflight(calls, control_group, selection_digest=self.selection_digest, error=error)
 
     def describe_communication(self) -> dict[str, Any]:
         """Requested choices and routes actually bound so far; no implicit probes."""
@@ -755,6 +840,84 @@ class Communicator:
             context.track_work(self._binding(context, group, spec, handle, dist).all_reduce(
                 tensor, op=operation, async_op=True))
         return tensor
+
+    def shard_collective(
+        self, context: TaskContext, call: CommunicationCall, output: Any, input: Any,
+    ) -> Any:
+        """Submit a declared AG or RS using its admitted order, route and scratch budget."""
+        if not isinstance(call, CommunicationCall) or call.operation not in SHARD_COLLECTIVES:
+            raise ValueError("Expected an all_gather_into_tensor or reduce_scatter declaration")
+        lane = Lane.CPU_COMM if call.domain == "cpu" else Lane.COMM
+        if (context.lane is not lane or context.communication_order != call.order
+                or context.communication_queue != call.communication_queue):
+            raise ValueError(f"Task order, domain or queue differs from the declaration for {call.group!r}")
+        if (tuple(input.shape) != call.shape or tuple(output.shape) != call.output_shape
+                or str(input.dtype).removeprefix("torch.") != call.dtype or output.dtype != input.dtype):
+            raise ValueError(f"Tensor shape or dtype differs from the declaration for {call.group!r}")
+        return self._shard_collective(context, output, input, call.group, call.operation,
+                                      call.temporary_bytes, call.rank_order)
+
+    def all_gather_into_tensor(
+        self, context: TaskContext, output: Any, input: Any, *, group: str,
+    ) -> Any:
+        """Concatenate equal input shards on dimension zero in group rank order."""
+        return self._shard_collective(context, output, input, group, "all_gather_into_tensor", 0)
+
+    def reduce_scatter(
+        self, context: TaskContext, output: Any, input: Any, *, group: str,
+        operation: str = "sum", temporary_bytes: int = 0,
+    ) -> Any:
+        """Sum across ranks and deliver a contiguous, equal-sized leading slice.
+
+        The explicit Gloo reference requires an input-sized temporary allocation.
+        The caller reserves that budget for the duration of the task.
+        """
+        if operation != "sum":
+            raise ValueError("Runtime reduce_scatter requires a sum reduction")
+        if type(temporary_bytes) is not int or temporary_bytes < 0:
+            raise ValueError("temporary_bytes must be a nonnegative integer")
+        return self._shard_collective(context, output, input, group, "reduce_scatter", temporary_bytes)
+
+    def _shard_collective(
+        self, context: TaskContext, output: Any, input: Any, group: str, operation: str, temporary_bytes: int,
+        rank_order: tuple[int, ...] | None = None,
+    ) -> Any:
+        spec, handle, dist = self._prepare(context, group, output, input)
+        if rank_order is not None and rank_order != spec.ranks:
+            raise ValueError(f"Shard collective rank order differs from group {group!r}")
+        if handle is None:
+            raise RuntimeError("Create process groups before executing a shard collective")
+        binding = self._binding(context, group, spec, handle, dist)
+        name = _shard_implementation(binding, operation)
+        if context.lane is Lane.COMM:
+            device = getattr(context.backend, "device", None)
+            _check_shard_device(binding, input.device)
+            if device is not None and (device.type != input.device.type
+                                       or (device.type != "cpu" and device != input.device)):
+                raise ValueError("Shard collective tensors must match the execution device")
+        if not input.numel() or not output.numel():
+            raise ValueError("Shard collective input and output must be nonempty")
+        source, destination = input.data_ptr(), output.data_ptr()
+        if source < destination + output.nbytes and destination < source + input.nbytes:
+            raise ValueError("Shard collective input and output must not overlap")
+        if name == "torch_all_reduce_slice":
+            _check_clone_budget(temporary_bytes, input.nbytes)
+        if temporary_bytes > context.resources.get("communication_temporary_bytes", 0):
+            raise ValueError("Task did not reserve the declared communication_temporary_bytes")
+        async_op = name not in _GLOO_REFERENCES
+        on_post_error = context.record_completion_failure if async_op else None
+        if operation == "reduce_scatter":
+            work = binding.reduce_scatter_tensor(output, input, op="sum", async_op=async_op,
+                                                 on_post_error=on_post_error)
+        else:
+            work = binding.all_gather_into_tensor(output, input, async_op=async_op, on_post_error=on_post_error)
+        if async_op:
+            if not callable(getattr(work, "wait", None)):
+                error = RuntimeError(f"Asynchronous {operation} returned no completion")
+                context.record_completion_failure(error)
+                raise error
+            context.track_work(work)
+        return output
 
     def all_to_all(
         self, context: TaskContext, output: Any, input: Any, *, group: str,

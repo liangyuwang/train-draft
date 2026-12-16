@@ -12,6 +12,9 @@ from .fused import FusedOpContract, ordered_completion_predecessors
 from .topology import ResourceTopology
 
 
+SHARD_COLLECTIVES = frozenset({"all_gather_into_tensor", "reduce_scatter"})
+
+
 def _rank_value(value: Any, name: str = "rank") -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer")
@@ -482,6 +485,11 @@ class CommunicationCall:
     device collectives. Members retain their original global ordinals, roots
     and tensor signatures; all participants agree the same batch boundaries.
     The first member supplies the outer ordinal. This does not pack tensors.
+
+    For equal-size shard collectives, ``shape`` describes the input and
+    ``output_shape`` the result. Dimension zero is concatenated or split in
+    ``rank_order``. Reduce-scatter declares a sum and may reserve scratch
+    bytes for an implementation that needs a temporary input copy.
     """
 
     order: int
@@ -500,6 +508,10 @@ class CommunicationCall:
     # An atomic completion for ordered collectives, without packing their data.
     # Child ordinals remain visible for certification and plan inspection.
     coalesced: tuple[CommunicationCall, ...] = ()
+    output_shape: tuple[int, ...] | None = None
+    rank_order: tuple[int, ...] | None = None
+    reduction: str | None = None
+    temporary_bytes: int = 0
 
     def __post_init__(self) -> None:
         _rank_value(self.order, "communication order")
@@ -512,7 +524,7 @@ class CommunicationCall:
         ):
             raise ValueError("Communication queue must name the ordinary device call's process group")
         if self.domain == "cpu" and self.operation not in {
-            "reduce", "broadcast", "all_reduce_sum", "all_reduce_max",
+            "reduce", "broadcast", "all_reduce_sum", "all_reduce_max", *SHARD_COLLECTIVES,
         }:
             raise ValueError("CPU communication supports declared reduction/publication collectives")
         for name in ("group", "operation", "dtype"):
@@ -531,6 +543,12 @@ class CommunicationCall:
                 for value in values:
                     _rank_value(value, name)
                 object.__setattr__(self, name, tuple(values))
+        _rank_value(self.temporary_bytes, "temporary_bytes")
+        if self.operation in SHARD_COLLECTIVES:
+            self._validate_shard_collective()
+        elif (self.output_shape is not None or self.rank_order is not None
+              or self.reduction is not None or self.temporary_bytes):
+            raise ValueError("Only shard collectives can declare shard metadata")
         transfers = tuple(self.transfers)
         if any(not isinstance(message, P2PMessage) for message in transfers):
             raise TypeError("P2P batch transfers must be P2PMessage values")
@@ -577,6 +595,32 @@ class CommunicationCall:
         elif coalesced:
             raise ValueError("Only coalesced declarations can contain collective members")
         object.__setattr__(self, "coalesced", coalesced)
+
+    def _validate_shard_collective(self) -> None:
+        if (self.root is not None or self.peer is not None
+                or self.input_splits is not None or self.output_splits is not None):
+            raise ValueError("Equal-size shard collectives cannot declare roots, peers or split sizes")
+        for name in ("output_shape", "rank_order"):
+            values = getattr(self, name)
+            if not isinstance(values, (tuple, list)) or not values:
+                raise ValueError(f"{self.operation} requires a nonempty {name}")
+            for value in values:
+                _rank_value(value, name)
+            object.__setattr__(self, name, tuple(values))
+        if len(set(self.rank_order)) != len(self.rank_order):
+            raise ValueError("Shard rank_order must contain unique ranks")
+        if not self.shape or 0 in self.shape or 0 in self.output_shape:
+            raise ValueError("Shard collective shapes require positive dimensions")
+        if self.operation == "reduce_scatter":
+            if self.reduction != "sum":
+                raise ValueError("reduce_scatter requires reduction='sum'")
+            shard, full = self.output_shape, self.shape
+        else:
+            if self.reduction is not None or self.temporary_bytes:
+                raise ValueError("all_gather_into_tensor cannot declare a reduction or temporary_bytes")
+            shard, full = self.shape, self.output_shape
+        if full != (shard[0] * len(self.rank_order), *shard[1:]):
+            raise ValueError(f"{self.operation} input/output shapes must match equal shards along dimension zero")
 
 
 @dataclass(frozen=True)
@@ -634,7 +678,8 @@ def validate_manifests(
     # valid even when peer-local order numbers differ or a pair is reused.
     completion_nodes: dict[tuple[int, int], tuple[Any, ...]] = {}
     p2p_operations = {"send", "recv", "batch_p2p"}
-    supported = {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max", "all_to_all", "fused", "coalesced", *p2p_operations}
+    supported = {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max", "all_to_all",
+                 "fused", "coalesced", *p2p_operations, *SHARD_COLLECTIVES}
     for rank, calls in manifests.items():
         orders = [call.order for call in calls]
         if orders != sorted(set(orders)):
@@ -653,6 +698,8 @@ def validate_manifests(
                 raise ValueError(f"Rank {rank} is not a member of {call.group}")
             if call.operation not in supported or not call.dtype or any(n < 0 for n in call.shape):
                 raise ValueError("Invalid communication signature")
+            if call.operation in SHARD_COLLECTIVES and call.rank_order != spec.ranks:
+                raise ValueError(f"Shard rank_order differs from process group {spec.name}")
             if call.operation in {"reduce", "broadcast"} and call.root not in spec.ranks:
                 raise ValueError("Collective root is not in its group")
             if any(member.operation in {"reduce", "broadcast"} and member.root not in spec.ranks
@@ -689,6 +736,8 @@ def validate_manifests(
                     raise ValueError(f"Coalesced collective members/boundaries mismatch for {spec.name}")
                 if call.operation != "all_to_all" and call.shape != reference.shape:
                     raise ValueError(f"Collective shape mismatch for {spec.name}")
+                if call.operation in SHARD_COLLECTIVES and call != reference:
+                    raise ValueError(f"Shard collective output, reduction or temporary_bytes mismatch for {spec.name}")
                 if call.operation == "all_to_all":
                     validate_splits(call.input_splits, call.shape[0] if call.shape else -1, spec.size)
                     if call.output_splits is None or len(call.output_splits) != spec.size:

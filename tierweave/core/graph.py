@@ -66,6 +66,8 @@ class TaskContext:
     bindings: Any = None
     communication_queue: str | None = None
     coalesced: tuple[int, ...] = ()
+    # The task's admitted requests, independent of total executor capacity.
+    resources: Mapping[str, int] = field(default_factory=dict)
     _attempted_works: int = field(default=0, init=False, repr=False)
     _completion_error: BaseException | None = field(default=None, init=False, repr=False)
 
@@ -468,6 +470,12 @@ class TaskGraph:
                 ))
         policy = self.scheduling
         if policy is None:
+            # A collective holding scratch may block a producer needed for
+            # remote progress. Only a single ordered domain has implicit gates.
+            domains = {task.communication_domain if task.communication_order is not None else None
+                       for task in self._tasks.values() if "communication_temporary_bytes" in task.resources}
+            if len(domains) > 1:
+                raise ValueError("Sharing communication_temporary_bytes across task domains requires a SchedulingPolicy")
             return result
 
         combined = {key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in result.items()}

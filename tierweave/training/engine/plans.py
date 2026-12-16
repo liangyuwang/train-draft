@@ -7,7 +7,9 @@ communication policy resolution is delegated through its existing hooks."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any, Callable, Mapping, Sequence
+from ...core.communication import SHARD_COLLECTIVES, CommunicationCall
 from ...core.step_context import Scalar
 from ..compilation.bindings import StepBindings, bind_step_graph
 from ..compilation.contracts import CompiledStep, Microbatch
@@ -23,6 +25,11 @@ class _CachedStep:
     certified_version: int | None = None
     uncoalesced_template: CompiledStep | None = None
     coalescing_resolved: bool = False
+
+    @cached_property
+    def shard_collectives(self) -> tuple[CommunicationCall, ...]:
+        # Neither queue negotiation nor rooted collective batching rewrites these calls.
+        return tuple(call for call in self.template.manifest if call.operation in SHARD_COLLECTIVES)
 
 
 def _payload_descriptor(value: Any) -> tuple[Any, ...]:

@@ -679,6 +679,7 @@ class ThreadBackend:
             lane=task.lane, communication_order=task.communication_order,
             fused=task.fused,
             communication_queue=task.communication_queue,
+            resources=task.resources,
             bindings=self._execution_bindings,
         )
         prepare_execution_context(task.action, context)

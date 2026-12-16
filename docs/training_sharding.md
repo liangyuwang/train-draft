@@ -4,7 +4,9 @@
 [whole-parameter buckets](bucket_layout.md), [ZeRO-1 ownership](optimizer_sharding.md)
 and [optimizer tasks](optimizers.md#tp-task-execution). The
 [name resolver](optimizers.md#select-optimizers-by-logical-name) is available
-on today's store. Default optimizer assignments and checkpoint formats remain
+on today's store. [Field inspection](bucket_layout.md#inspect-field-coordinates)
+and [per-route shard collectives](communication_operations.md#equal-size-shard-collectives)
+are available independently. Default optimizer assignments and checkpoint formats remain
 unchanged. The [migration plan](#migration-plan)
 defines what to demonstrate before enabling each new path.
 
@@ -252,13 +254,10 @@ plus AG is faster than reduce plus broadcast on every topology.
 For equal-size collectives, map each rank to an ordered segment, record
 padding and account for scratch. A rank with no useful elements must still
 follow the agreed protocol. For uneven partitions choose a supported transfer
-or reject the candidate before allocation. [AG and RS bindings](communication_operations.md#catalogue-and-conditions)
-already exist. The [ordinary runtime](../tierweave/runtime/distributed.py)
-and [communication contracts](../tierweave/core/communication.py) still need
-training-level integration for manifests, queue ordering, resource checks,
-backend admission and retirement. Bind only operations required by a group's
-plan. Distinguish native RS from an explicitly
-selected blocking AR-and-slice implementation with an extra input-sized copy.
+or reject the candidate before allocation. [AG and RS admission](communication_operations.md#equal-size-shard-collectives)
+checks the selected route, rank order, tensor declarations and scratch budget.
+Groups without a shard operation keep the ordinary runtime bindings. The current
+training update builder still emits the whole-bucket protocol.
 
 ## Shard groups, replicas and capacity
 
@@ -643,10 +642,10 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0 and 1 have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline)
-and [name selection checks](validation.md#stage-1-optimizer-selection).
-Stages 2–6 are proposed. Field mapping and collective admission can progress
-independently. The next distributed milestone is a complete AdamW step with
+**Stages 0–2 have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+[name selection checks](validation.md#stage-1-optimizer-selection) and
+[field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives).
+Stages 3–6 are proposed. The next distributed milestone is a complete AdamW step with
 two owners sharing one transfer group. Numbers refer to the migration stages.
 
 ```mermaid
@@ -717,31 +716,27 @@ CPU/Gloo can exercise the logical device path without establishing GPU costs.
 
 ### 2. Prepare two independent changes for distributed execution
 
-**2a. Describe existing fields before splitting them.** Project the current
-[bucket plan](../tierweave/training/planning/buckets.py) and
-[persistent regions](../tierweave/training/state/layout.py) into a read-only
-map used by [inspection](../tierweave/training/inspection/README.md). Trace a
-logical key through its TP ranges, local offsets, field owners and transfer
-order. Preserve the existing direct views and default plan signatures.
-Test the [disjoint QKV example](#coordinates-and-value-semantics) in both
-directions. Reject holes, overlaps and padding exposed as data. Keep the
-current placement checks until each consumer can handle multiple regions.
-Use the five- and seven-element [boundary case](#choose-the-cuts-once-per-field)
-to distinguish a cut across keys from equal splits inside each parameter.
-Check one compatible Block containing two buckets, and two Blocks sharing
-an arena with independent materialization times.
+**2a. Describe existing fields before splitting them.** The
+[read-only field map](bucket_layout.md#inspect-field-coordinates) follows a logical
+key through its TP ranges, local offsets, owners and transfer order. It keeps
+the direct views and placement checks of the current bucket layout.
+[Coordinate tests](../tests/test_field_coordinates.py) invert the
+[disjoint QKV example](#coordinates-and-value-semantics).
+[Field tests](../tests/test_training_field_map.py) distinguish the
+[five- and seven-element cut](#choose-the-cuts-once-per-field) from equal
+splits inside each parameter and reject holes, overlaps and padding.
+[Preview tests](../tests/test_training_preview.py) cover one Block consuming
+two buckets and two Blocks sharing an arena with independent load and release tasks.
 
-**2b. Admit AG and RS per group.** Extend [manifest validation](../tierweave/core/communication.py)
-and [runtime binding](../tierweave/runtime/distributed.py) together. Verify
-input/output sizes, rank order, reduction, queue order and buffer retirement.
-Today the runtime binds a fixed operation set and requires asynchronous
-submission. Request `all_gather_into_tensor` and `reduce_scatter` only on
-routes that use them. For CPU/Gloo, explicitly admit the synchronous
-[`torch_all_reduce_slice`](../tierweave/communication/collectives/reduce_scatter.py)
-and [`torch_all_gather_concat`](../tierweave/communication/collectives/all_gather.py)
-reference path. Budget the RS input clone. Keep async completion checks on
-asynchronous routes. Verify that an unrelated group can still initialize
-without RS and that mismatched manifests fail before submission.
+**2b. Admit AG and RS per group.** The [runtime](../tierweave/runtime/distributed.py)
+binds only explicitly selected shard operations. [Manifests](../tierweave/core/communication.py)
+carry input and output shapes, rank order, reduction and temporary bytes.
+[Joint certification](../tierweave/compiler/validation.py) checks queues,
+completion dependencies and scratch reservations. The [Gloo reference](communication_operations.md#equal-size-shard-collectives)
+reserves the RS input clone. [Route tests](../tests/test_shard_collective_runtime.py)
+cover independently selected groups and uncertain async completion.
+[Two-rank tests](../tests/test_shard_collectives_gloo.py) exercise both
+communication lanes and collective rejection before submission.
 
 ### 3. Prove ownership and storage separately
 
@@ -833,8 +828,8 @@ the bucket planner and the production validator. Run the
 [scale experiment](benchmarking.md#measure-training-plan-scale) under an explicit
 host budget. Keep [structural controls](../tests/test_training_scale.py) and
 [measured results](validation.md#stage-0-training-baseline) separate. Record
-uncompiled cases and their limiting resource. Validator and protocol changes
-remain future work.
+uncompiled cases and their limiting resource. Scaling the validator and
+reducing the size of the agreement protocol remain future work.
 
 | Change | Evidence and acceptance |
 | --- | --- |

@@ -6,6 +6,7 @@ runtime use prepared bindings over existing groups. Metadata listing imports no
 PyTorch, creates no groups and starts no communication.
 
 Navigation: [catalogue](#catalogue-and-conditions), [execution](#prepared-execution),
+[AG and RS](#equal-size-shard-collectives),
 [ownership](#backend-and-resource-ownership), [modeling](#modeling-and-fused-operations),
 [comparison](#profiling-comparison-boundaries).
 
@@ -113,6 +114,74 @@ implementation. Runtime owns its certified batch boundaries, route validation,
 tensor lifetimes and aggregate Work. Even if submission fails partway through,
 the runtime retains the aggregate completion before propagating the failure.
 The catalogue declaration alone does not authorize automatic grouping.
+
+## Equal-size shard collectives
+
+Select `all_gather_into_tensor` (AG) and `reduce_scatter` (RS) independently
+on each route. Neither is bound by default in `Communicator`. Use
+`implementations` for the ordinary communication lane and
+`cpu_implementations` for groups configured by `ProcessGroups.configure_cpu`.
+The latter lane requires `domain="cpu"`. A CPU-only run can also exercise
+the ordinary lane with Gloo.
+
+| Operation | Explicit blocking Gloo reference | Asynchronous NCCL selection |
+| --- | --- | --- |
+| AG | `torch_all_gather_concat` writes rank-ordered chunks into the output | `torch_all_gather_into_tensor` |
+| RS | `torch_all_reduce_slice` clones the input, sums it and copies the local segment | `torch_reduce_scatter` |
+
+The example assumes two ranks in an initialized Gloo world, a world-sized
+Gloo control group, prepared `groups` and a CPU `TorchBackend` named `backend`.
+Every rank enters preflight before payload submission.
+
+```python
+from tierweave.core import CommunicationCall
+from tierweave.runtime import Communicator
+
+comm = Communicator(groups, implementations={"world": {
+    "reduce_scatter": "torch_all_reduce_slice",
+    "all_gather_into_tensor": "torch_all_gather_concat",
+}})
+rs = CommunicationCall(0, "world", "reduce_scatter", (4, 3), "float32",
+                       output_shape=(2, 3), rank_order=(0, 1),
+                       reduction="sum", temporary_bytes=48)
+ag = CommunicationCall(1, "world", "all_gather_into_tensor", (2, 3), "float32",
+                       output_shape=(4, 3), rank_order=(0, 1))
+comm.preflight((rs, ag), control_group=control_group, execution_device=backend.device)
+```
+
+The input is `shape`. Both shapes must have positive dimensions and matching
+trailing dimensions. The full leading dimension is the shard length times
+the group size. Supply the group's ordered global ranks in `rank_order`.
+RS requires `reduction="sum"`. Normalization belongs to the caller.
+The same payload dtype applies to both tensors. Reject aliases, uneven splits,
+roots, unsupported choices and implicit fallbacks.
+
+Pass the executor's concrete `torch.device` as `execution_device` for collective
+admission. The default `None` defers the executor device check to submission.
+On the ordinary lane, tensors must match the execution device, including
+accelerator index and any process group device binding. Use `Lane.CPU_COMM`
+for CPU payloads on an accelerator executor so host reads wait for device
+copies to complete.
+
+Use `comm.shard_collective(context, call, output, input)` in the corresponding
+ordered task. It checks the declaration against the lane, ordinal, queue,
+group and live tensor metadata. The low-level `all_gather_into_tensor` and
+`reduce_scatter` methods take an explicit group. Callers that use them directly
+own the match to the manifest. Keep input and output alive and disjoint through
+completion. Async work joins the task's completion boundary. A missing or failed
+completion prevents safe reuse. Never retry an uncertain submission in place.
+
+`temporary_bytes` defaults to zero. The Gloo RS reference requires at least
+the input byte count. Reserve the declared amount as
+`Task.resources["communication_temporary_bytes"]` and provide the corresponding
+executor capacity. Both joint graph certification and submission check the
+reservation. Backends pass each task's admitted requests through
+`TaskContext.resources`. If two communication lanes share this resource, or
+a communication task shares it with an ordinary task, supply a
+`SchedulingPolicy` so joint validation can check capacity waits across ranks.
+The [two-rank example](../tests/test_shard_collectives_gloo.py)
+exercises the reference paths. The [graph tests](../tests/test_shard_collective_manifests.py)
+cover queue order, shared capacity and rejection of inconsistent declarations.
 
 ## Backend and resource ownership
 

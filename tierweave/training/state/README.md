@@ -7,6 +7,7 @@ This package owns training state over the runtime weight store. Start with
 | --- | --- |
 | [ownership.py](ownership.py) | Parameter identities, replica groups and optimizer subgroup owners |
 | [layout.py](layout.py) | Buckets, optimizer copies, persistent regions and CPU routes |
+| [field_coordinates.py](field_coordinates.py) | Convert flat intervals to logical rectangles, invert them and validate coverage |
 | [buffers.py](buffers.py) | Pure staging-slot sizing shared by execution and previews |
 | [records.py](records.py) | Parameter specifications/entries and transfer/update records |
 | [store.py](store.py) | `ParameterStore` construction, allocation, registration and weight leases |

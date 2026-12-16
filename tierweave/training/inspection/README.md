@@ -6,12 +6,18 @@ without allocating model tensors or running training actions.
 | File | Responsibility |
 | --- | --- |
 | [preview.py](preview.py) | Explicit training descriptions, inert stores and plan previews |
+| [field_map.py](field_map.py) | Trace storage keys to logical coordinates, transfers, arenas and optimizer tasks |
 | [configuration.py](configuration.py) | Candidate validation with optional model context |
 | [capabilities.py](capabilities.py) | Declared implementation conditions and test evidence |
 
 Public entries include `compile_training_preview`, `validate_training_candidate`,
 `preview_training_candidate` and `get_training_capabilities` from
 `tierweave.training`.
+
+For [field inspection](../../../docs/bucket_layout.md#inspect-field-coordinates),
+use `TrainingFieldMap(layout, logical_shards=...)` directly or pass an explicit
+`layout_plan` and `include_field_map=True` to `TrainingDescription`.
+The default preview omits this report.
 
 Pass a [resolved optimizer policy](../policy/README.md#resolve-optimizer-names)
 to `TrainingDescription` to include assignments in a preview. Managed storage

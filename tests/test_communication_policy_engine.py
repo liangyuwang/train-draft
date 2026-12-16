@@ -1,9 +1,10 @@
 """World-consistent auto policy is fixed before certification and execution."""
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tierweave.core import Lane, ParallelMesh, Task
+from tierweave.core import CommunicationCall, Lane, ParallelMesh, Task
 from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.runtime.communication_policy import CommunicationCapability
 from tierweave.training import Microbatch, TrainingEngine
@@ -75,6 +76,21 @@ class CommunicationPolicyEngineTests(unittest.TestCase):
         self.assertEqual(self.engine.communication_policy["selected"], "concurrent")
         self.assertNotIn("reduce.a", self.cached.template.graph.effective_dependencies()["reduce.b"])
         self.assertEqual(self.cached.template.graph.launch_dependencies()["reduce.b"], ("reduce.a",))
+
+    def test_shard_routes_are_checked_on_cache_hits_before_launch(self):
+        gather = CommunicationCall(100, "group.a", "all_gather_into_tensor", (3,), "float32",
+                                   output_shape=(6,), rank_order=(0, 1), communication_queue="group.a")
+        ordinary = CommunicationCall(101, "group.b", "all_reduce_sum", (1,), "float32",
+                                     communication_queue="group.b")
+        self.cached.template = replace(self.cached.template, manifest=(gather, ordinary))
+        validate = self.engine.communicator.validate_shard_collectives = Mock()
+        self.select()
+        validate.assert_called_once_with((gather,), execution_device=self.engine.store.device)
+        self.engine.version += 1
+        validate.side_effect = ValueError("missing shard route")
+        with self.assertRaisesRegex(RuntimeError, "missing shard route"):
+            self.select()
+        self.engine._certify_pipeline.assert_called_once()
 
     def test_one_unsupported_rank_installs_serial_dependencies_before_certification(self):
         previous_signature = self.cached.signature

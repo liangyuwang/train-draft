@@ -22,7 +22,7 @@ device/RNG operations, native compilation and parameter injection.
 | [backends/graphs.py](backends/graphs.py) | Explicit CUDA calculation capture/replay, private buffers and drained cleanup; [contract](../../docs/native_graphs.md) |
 | [backends/module.py](backends/module.py) | Prepared parameter/buffer injection and exception-safe module calls |
 | [fused.py](fused.py) | `FusedImplementation` finalizers and backend submission ownership |
-| [distributed.py](distributed.py) | `ProcessGroups`, prepared communication bindings, task completion and shared-CPU routes |
+| [distributed.py](distributed.py) | `ProcessGroups`, prepared bindings, [per-route AG and RS](../../docs/communication_operations.md#equal-size-shard-collectives), task completion and shared-CPU routes |
 | [communication_policy.py](communication_policy.py) | NCCL initialization evidence and process-local device ownership |
 | [coalescing.py](coalescing.py) | Batch submission validation and aggregate completion using [prepared capabilities](backends/coalescing.py) |
 | [weights.py](weights.py) | `WeightStore`, resident/streamed weights, readers and versioned publication |

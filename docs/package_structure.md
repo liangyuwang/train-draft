@@ -71,7 +71,7 @@ tierweave/
     backends/rng.py        Random-stream capture/replay and device-state validation
     backends/compilation.py Native Torch compilation, artifacts and preparation completion
     backends/module.py     Prepared Torch parameter/buffer injection shared by adapters
-    distributed.py         ProcessGroups and Communicator execution
+    distributed.py         ProcessGroups, per-route collective selection and execution
     coalescing.py          Batch validation, runtime submission and completion ownership
     memory.py              Bounded typed host/device slots and retirement leases
     host_memory.py         Shared-memory backends, POSIX arenas and locked version access
@@ -120,13 +120,13 @@ tierweave/
     __init__.py            Stable public training exports
     contracts.py           Compatibility exports for configuration and step records
     engine/                Lifecycle, phase guards, template cache and distributed agreement
-    state/                 Parameter storage, ownership/layout, gradients and publication
+    state/                 Parameter storage, ownership, field coordinates, gradients and publication
     checkpointing/         Logical/layout state contracts, PyTorch DCP adapter and coordinated resume
     planning/              Placement, bucket/arena planning and profile-based costs
     compilation/           Block/update lowering, joint communication and step graph assembly
     pipeline/              Ordinary/VPP builders, schedule contracts and 1F1B policies
     policy/                Engine configuration, optimizer selection, offload and precision policies
-    inspection/            Metadata preview, candidate validation and capability catalogue
+    inspection/            Metadata preview, field maps, candidate validation and capabilities
     optimizers/            Optimizer contracts, registry, gradient statistics and phase math
     adapters/              Block protocols, model mapping and external-backend completion
   inference/
