@@ -34,6 +34,9 @@ Its certificate includes an optimizer recipe digest. Warm admission checks
 the static settings and allows declared runtime controls to vary.
 [Sliced AdamW](../../../docs/training_sharding.md#sliced-adamw) uses the same
 agreement rules and derives ownership from the store's immutable slice plan.
+For [PP and VPP](../../../docs/training_sharding.md#sliced-pipeline-execution),
+global certification compares each transfer's recipe digest within the
+owning replica group. All ranks examine the outcome of every group.
 
 Each phase owns a `StepBehavior`. Runtime `controls` resolve into fresh
 `StepBindings.step_context`; they do not change template identity. All ranks

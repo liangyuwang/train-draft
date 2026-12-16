@@ -1,34 +1,20 @@
-"""Valid AdamW field intervals in one equal-width, rank-ordered transfer."""
+"""Valid AdamW fields in equal-width transfers by logical stage and replica group."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from ...core.communication import GroupSpec
 from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 
 
 _MOMENTS = ("first_moment", "second_moment")
 
 
-def optimizer_slices(group: str, ranks: tuple[int, ...], lengths: Mapping[str, int], rank: int) -> dict[str, Any]:
-    """Describe one rank's checkpoint intervals from ordered, unpadded key sizes."""
-    numel = sum(lengths.values())
-    width = (numel + len(ranks) - 1) // len(ranks)
-    start = ranks.index(rank) * width
-    regions = {}
-    offset = 0
-    for key, length in lengths.items():
-        lo, hi = max(0, start - offset), min(length, start + width - offset)
-        regions[key] = [lo, hi] if lo < hi else None
-        offset += length
-    return {"group": group, "ranks": list(ranks), "numel": numel, "width": width,
-            "order": list(lengths), "regions": regions}
-
-
 @dataclass(frozen=True)
 class SlicedRegion:
-    """[start, stop) is key-local. offset is relative to this rank's segment."""
+    """[start, stop) is key-local. offset is within the transfer or packed arena."""
 
     key: str
     start: int
@@ -41,15 +27,41 @@ class SlicedRegion:
 
 
 @dataclass(frozen=True)
-class SlicedPlan:
-    """Bucket order packs the wire. Only valid intersections occupy persistent storage."""
+class SlicedTransfer:
+    """One RS/AG pair. The local wire segment starts at zero on every rank."""
 
+    stage: int
     group: str
     ranks: tuple[int, ...]
     buckets: tuple[BucketLayout, ...]
     numel: int
     width: int
     _regions: Mapping[int, tuple[SlicedRegion, ...]] = field(repr=False, compare=False)
+    _offsets: Mapping[int, int] = field(repr=False, compare=False)
+
+    def slices(self, rank: int) -> tuple[SlicedRegion, ...]:
+        return self._regions[rank]
+
+    def valid_numel(self, rank: int) -> int:
+        parts = self.slices(rank)
+        return parts[-1].offset + parts[-1].numel if parts else 0
+
+    def offset(self, rank: int) -> int:
+        """Start of this transfer's valid elements in the rank's packed master."""
+        return self._offsets[rank]
+
+
+@dataclass(frozen=True)
+class SlicedPlan:
+    """Pack all local transfers into one master and two moments, omitting wire padding."""
+
+    transfers: tuple[SlicedTransfer, ...]
+    ranks: tuple[int, ...]
+    _local: Mapping[int, tuple[SlicedTransfer, ...]] = field(repr=False, compare=False)
+    _regions: Mapping[int, tuple[SlicedRegion, ...]] = field(repr=False, compare=False)
+
+    def for_rank(self, rank: int) -> tuple[SlicedTransfer, ...]:
+        return self._local[rank]
 
     def slices(self, rank: int) -> tuple[SlicedRegion, ...]:
         return self._regions[rank]
@@ -59,8 +71,19 @@ class SlicedPlan:
         return parts[-1].offset + parts[-1].numel if parts else 0
 
     def optimizer_slices(self, rank: int) -> dict[str, Any]:
-        lengths = {part.key: part.numel for bucket in self.buckets for part in bucket.regions}
-        return optimizer_slices(self.group, self.ranks, lengths, rank)
+        """Keep the original v4 record for a single transfer, including empty owners."""
+        segments, regions = [], {}
+        for transfer in self.for_rank(rank):
+            order = [key for bucket in transfer.buckets for key in bucket.keys]
+            regions.update(dict.fromkeys(order))
+            segments.append({"stage": transfer.stage, "group": transfer.group, "ranks": list(transfer.ranks),
+                             "numel": transfer.numel, "width": transfer.width, "order": order})
+        regions.update({part.key: [part.start, part.stop] for part in self.slices(rank)})
+        if len(self.transfers) == 1:
+            segment = segments[0]
+            del segment["stage"]
+            return {**segment, "regions": regions}
+        return {"segments": segments, "regions": regions}
 
     def buffers(self, rank: int) -> tuple[PersistentBufferSpec, ...]:
         """Replace the layout's whole-owner master and state buffers on this rank."""
@@ -75,6 +98,57 @@ class SlicedPlan:
         ) for name in (None, *_MOMENTS))
 
 
+def plan_sliced_transfers(buckets: tuple[BucketLayout, ...], groups: tuple[GroupSpec, ...]) -> SlicedPlan:
+    """Cut each stage and group independently in first-bucket order, including on restore."""
+    replicas = {group.name: group.ranks for group in groups}
+    grouped: dict[tuple[int, str], list[BucketLayout]] = {}
+    for bucket in buckets:
+        members = replicas.get(bucket.group, ())
+        if (len(members) < 2 or bucket.owner_rank not in members or bucket.optimizer_owners
+                or bucket.optimizer_unit is not None or not bucket.device_publication
+                or bucket.optimizer_state_residency != "device"
+                or bucket.effective_gradient_reduction_device != "device"
+                or bucket.dtype != "float32" or bucket.grad_storage_dtype != "float32"):
+            raise ValueError(f"Sliced bucket {bucket.id!r} requires replicated resident device FP32 fields")
+        grouped.setdefault((bucket.stage, bucket.group), []).append(bucket)
+
+    ranks = tuple(sorted({rank for group in groups for rank in group.ranks}))
+    local: dict[int, list[SlicedTransfer]] = {rank: [] for rank in ranks}
+    packed: dict[int, list[SlicedRegion]] = {rank: [] for rank in ranks}
+    totals = dict.fromkeys(ranks, 0)
+    transfers = []
+    for (stage, group), items in grouped.items():
+        members = replicas[group]
+        numel = sum(bucket.numel for bucket in items)
+        width = (numel + len(members) - 1) // len(members)
+        parts: dict[int, list[SlicedRegion]] = {rank: [] for rank in members}
+        offsets = {rank: totals[rank] for rank in members}
+        cursor = 0
+        for bucket in items:
+            for region in bucket.regions:
+                start = 0
+                while start < region.numel:
+                    index, offset = divmod(cursor + start, width)
+                    stop = min(region.numel, start + width - offset)
+                    rank = members[index]
+                    part = SlicedRegion(region.key, start, stop, offset)
+                    parts[rank].append(part)
+                    packed[rank].append(replace(part, offset=totals[rank]) if offsets[rank] else part)
+                    totals[rank] += part.numel
+                    start = stop
+                cursor += region.numel
+        transfer = SlicedTransfer(stage, group, members, tuple(items), numel, width,
+            MappingProxyType({rank: tuple(values) for rank, values in parts.items()}), MappingProxyType(offsets))
+        transfers.append(transfer)
+        for rank in members:
+            local[rank].append(transfer)
+    if any(not values for values in local.values()):
+        raise ValueError("Sliced optimizer layout requires at least one transfer per rank")
+    return SlicedPlan(tuple(transfers), ranks,
+                      MappingProxyType({rank: tuple(values) for rank, values in local.items()}),
+                      MappingProxyType({rank: tuple(values) for rank, values in packed.items()}))
+
+
 def plan_optimizer_partition(optimizer_partition: str, plan: BucketLayoutPlan | None) -> SlicedPlan | None:
     """Walk the keys and the rank cuts once, without materializing padded elements."""
     if type(optimizer_partition) is not str or optimizer_partition not in {"bucket", "sliced"}:
@@ -83,37 +157,12 @@ def plan_optimizer_partition(optimizer_partition: str, plan: BucketLayoutPlan | 
         return None
     if plan is None:
         raise ValueError("Sliced transfer requires an explicit layout_plan")
-    group = plan.buckets[0].group
-    replica = next((spec for spec in plan.groups if spec.name == group), None)
-    if (replica is None or replica.size < 2 or plan.optimizer_plan is not None
-            or any(stages != (0,) for stages in plan.rank_stages.values())
-            or set(replica.ranks) != set(plan.state_bytes_by_rank)):
-        raise ValueError(f"Sliced group {group!r} requires one stage and one full replica group")
-    for bucket in plan.buckets:
-        if (bucket.group != group or bucket.stage != 0 or bucket.optimizer_owners
-                or bucket.optimizer_unit is not None or not bucket.device_publication
-                or bucket.optimizer_state_residency != "device"
-                or bucket.effective_gradient_reduction_device != "device"
-                or bucket.dtype != "float32" or bucket.grad_storage_dtype != "float32"):
-            raise ValueError(f"Sliced bucket {bucket.id!r} requires resident device FP32 fields in {group!r}")
+    if plan.optimizer_plan is not None:
+        raise ValueError("Sliced optimizer fields require direct AdamW")
     for parameter in plan.parameters:
         if set(parameter.state_names) != set(_MOMENTS):
             raise ValueError(f"Sliced parameter {parameter.key!r} requires direct AdamW moments")
-    numel = sum(bucket.numel for bucket in plan.buckets)
-    width = (numel + replica.size - 1) // replica.size
-    parts: dict[int, list[SlicedRegion]] = {rank: [] for rank in replica.ranks}
-    cursor = 0
-    for bucket in plan.buckets:
-        for region in bucket.regions:
-            start = 0
-            while start < region.numel:
-                index, offset = divmod(cursor + start, width)
-                stop = min(region.numel, start + width - offset)
-                parts[replica.ranks[index]].append(SlicedRegion(region.key, start, stop, offset))
-                start = stop
-            cursor += region.numel
-    sliced = SlicedPlan(group, replica.ranks, plan.buckets, numel, width,
-                        MappingProxyType({rank: tuple(values) for rank, values in parts.items()}))
+    sliced = plan_sliced_transfers(plan.buckets, plan.groups)
     if plan.state_memory_limits is not None:
         for rank, limit in plan.state_memory_limits.items():
             required = sum(buffer.nbytes for buffer in sliced.buffers(rank))

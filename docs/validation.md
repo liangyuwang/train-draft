@@ -1,5 +1,24 @@
 # Validation boundaries
 
+## Stage 3d sliced pipelines
+
+Four disjoint unittest batches covered all 349 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,190 tests, 3,139 passed and 51 were skipped.
+
+On 2026-12-16, the [four-rank Gloo test](../tests/test_sliced_pipeline_gloo.py)
+used two physical stages with two data replicas each and nonidentity mesh
+order. Both one and two virtual chunks per stage matched single-process
+AdamW over two updates with global clipping. Each chunk issued one RS
+and one AG per update. The comparison included loss, resident weights,
+valid master intervals, both moments, replica checks and reader retirement.
+Changing the last chunk's learning rate on just one rank caused every
+rank to reject the step before executor submission.
+
+[Metadata checks](../tests/test_sliced_pipeline_preview.py) covered
+per-stage readiness, P2P order, a single optimizer window, publication and
+the final fence. Invalid communication queues and manifest members failed
+certification. These CPU checks leave device overlap and throughput unmeasured.
+
 ## Stage 3c sliced recovery
 
 On 2026-12-16, four disjoint unittest batches covered all 347 test

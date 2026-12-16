@@ -165,7 +165,7 @@ class UpdateGraphBuilder:
         communication_orders: Mapping[str, int] | None = None, dynamic_step: bool = False,
         update_parameters: bool = True,
         cpu_optimizer_work: tuple[CpuOptimizerBucket, ...] | None = None,
-        owner_transfer: OwnerTransfer | None = None,
+        owner_transfers: tuple[OwnerTransfer, ...] = (),
     ) -> None:
         self.store = store
         if isinstance(keys, (str, bytes)) or isinstance(parameter_order, (str, bytes)):
@@ -229,13 +229,15 @@ class UpdateGraphBuilder:
             bucket.id: bucket.owner_group for bucket in self.buckets
             if bucket.owner_group is not None and bucket.owner_group.size > 1
         })
-        self.owner_transfer = owner_transfer
-        if getattr(store, "sliced_plan", None) is not getattr(owner_transfer, "sliced", None):
-            raise ValueError("Sliced optimizer storage requires its matching owner transfer")
-        if owner_transfer is not None and (communication_orders is None or communicator is None
-                                           or not update_parameters):
+        self.owner_transfers = tuple(item for item in owner_transfers if store.rank in item.ranks)
+        self.sliced = getattr(store, "sliced_plan", None)
+        planned = () if self.sliced is None else self.sliced.for_rank(store.rank)
+        local = tuple(item.sliced for item in self.owner_transfers if item.sliced is not None)
+        if len(planned) != len(local) or any(a is not b for a, b in zip(planned, local)):
+            raise ValueError("Sliced optimizer storage requires its matching owner transfers")
+        if owner_transfers and (communication_orders is None or communicator is None or not update_parameters):
             raise ValueError("Owner transfers require a joint communication plan and an active optimizer")
-        transfers = (owner_transfer,) if owner_transfer is not None else self.buckets
+        transfers = self.owner_transfers or self.buckets
         required = [token for transfer in transfers
                     for token in (f"reduce/{transfer.id}", f"publish/{transfer.id}")]
         required.extend(f"owner_sync/{bucket.id}" for bucket in self.buckets
@@ -353,19 +355,17 @@ class UpdateGraphBuilder:
                                 key=lambda key: self.orders[f"reduce/{key}"])
         previous_copy = dict(zip(staged_buckets[self.settings.grad_transfer_window:], staged_buckets))
         final_orders = {}
-        transfer = self.owner_transfer
-        sliced = transfer.sliced if transfer is not None else None
-        if transfer is not None:
-            rs, ag = transfer.calls(self.orders)
+        owner_calls = tuple((item, *item.calls(self.orders)) for item in self.owner_transfers)
+        for transfer, rs, _ in owner_calls:
             reduced = add(f"reduce/{transfer.id}", Lane.COMM,
-                lambda ctx: reduce_gradients(ctx, transfer, self.store, self.communicator, rs),
+                lambda ctx, item=transfer, call=rs: reduce_gradients(ctx, item, self.store, self.communicator, call),
                 (*(last_backward[key] for key in transfer.keys), *reduction_dependencies),
                 order=rs.order, priority=10, communication_queue=rs.communication_queue,
                 temporary_bytes=transfer.staging_bytes + rs.temporary_bytes)
             manifest.append(rs)
-            reductions.update(dict.fromkeys(self.bucket_order, reduced))
-            subgroup_reductions.update(reductions)
-        for bucket in self.buckets if transfer is None else ():
+            for bucket in transfer.buckets:
+                reductions[bucket.id] = subgroup_reductions[bucket.id] = reduced
+        for bucket in self.buckets if not owner_calls else ():
             key = bucket.id
             deps = (*(last_backward[member] for member in bucket.keys), *reduction_dependencies)
             staged = None
@@ -437,17 +437,17 @@ class UpdateGraphBuilder:
             calculation = squared_norm_statistics if clipping else finite_statistics
             operation, size = ("sum", 2) if clipping else ("max", 1)
             partials: dict[str, list[str]] = {"cpu": [], "device": []}
-            if sliced is not None:
-                # The RS has one readiness boundary. Its valid intersections
-                # partition the norm exactly once, even across storage buckets.
-                sliced_keys = tuple(region.key for region in sliced.slices(self.store.rank))
-                partial = add("gradient_statistics/part0", Lane.AUX_COMPUTE,
-                    lambda ctx: calculation((self.store.optimizer_gradient(key) for key in sliced_keys),
-                                            device=self.store.device),
-                    (reduced,), priority=10)
+            # Each chunk can scan its valid intersections as soon as its RS
+            # completes, independently of other chunks on this physical rank.
+            for index, part in enumerate(self.sliced.for_rank(self.store.rank) if self.sliced else ()):
+                sliced_keys = tuple(region.key for region in part.slices(self.store.rank))
+                partial = add(f"gradient_statistics/part{index}", Lane.AUX_COMPUTE,
+                    lambda ctx, members=sliced_keys: calculation(
+                        (self.store.optimizer_gradient(key) for key in members), device=self.store.device),
+                    (reductions[part.buckets[0].id],), priority=10)
                 partials["device"].append(partial)
                 local_statistics_ids.update(dict.fromkeys(sliced_keys, partial))
-            for bucket in self.buckets if sliced is None else ():
+            for bucket in self.buckets if self.sliced is None else ():
                 if self.local_owners[bucket.id] != self.store.rank:
                     continue
                 # The lowerer records the FINAL contribution, including all
@@ -590,16 +590,17 @@ class UpdateGraphBuilder:
         previous_device_publication: str | None = None
         transfer_sources: dict[str, str] = {}
         local_update = None
-        if sliced is not None:
-            # One optimizer slot covers the valid local segment. No bucket
-            # can wait for an earlier commit because they share the same AG.
+        if self.sliced is not None:
+            # One optimizer slot covers all local segments. No bucket can
+            # wait for an earlier commit because they share this update.
             def apply_slices(ctx: TaskContext) -> Any:
                 coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
                 return self.store.apply_sliced_update(coefficient, self._version(ctx), ctx)
 
-            local_update = add(f"optimizer/{transfer.id}/apply", Lane.AUX_COMPUTE, apply_slices,
-                (begin_id, reduced, *((acceptance_id,) if acceptance_id is not None else ()),
-                 *(task for key in transfer.keys for task in releases[key]), *commit_dependencies))
+            update = "sliced" if len(self.sliced.transfers) > 1 else self.owner_transfers[0].id
+            local_update = add(f"optimizer/{update}/apply", Lane.AUX_COMPUTE, apply_slices,
+                (begin_id, *reductions.values(), *((acceptance_id,) if acceptance_id is not None else ()),
+                 *(task for readers in releases.values() for task in readers), *commit_dependencies))
         independent_commit = cache(independent_optimizer_commit)
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
@@ -610,7 +611,7 @@ class UpdateGraphBuilder:
             # A shared transfer has just one local update before publication.
             window_deps = (
                 (commits[position - self.settings.optimizer_window],)
-                if transfer is None and position >= self.settings.optimizer_window else (begin_id,)
+                if not owner_calls and position >= self.settings.optimizer_window else (begin_id,)
             )
             slot_deps = window_deps
             if (owner == self.store.rank and bucket.optimizer_state_residency == "cpu"
@@ -799,7 +800,7 @@ class UpdateGraphBuilder:
                 loaded_pub = add(f"publish/{key}/device", Lane.AUX_COMPUTE,
                     lambda ctx, key=key: self.store.prepare_device_bucket_publication(key, self._version(ctx) + 1, ctx),
                     publication_deps)
-                if transfer is not None:
+                if owner_calls:
                     transfer_sources[key] = loaded_pub
                     continue
                 publication_ready = (loaded_pub,)
@@ -871,19 +872,21 @@ class UpdateGraphBuilder:
                                lambda ctx, source=copied_pub: self.store.commit_bucket_publication(ctx.get(source)),
                                (copied_pub,)))
 
-        if transfer is not None:
+        for transfer, _, ag in owner_calls:
             sources = tuple(transfer_sources[bucket.id] for bucket in transfer.buckets)
             published = add(f"publish/{transfer.id}", Lane.COMM,
-                lambda ctx: gather_weights(ctx, transfer, self.store.rank, self.communicator, ag, sources, local_update),
+                lambda ctx, item=transfer, call=ag, prepared=sources:
+                    gather_weights(ctx, item, self.store.rank, self.communicator, call, prepared, local_update),
                 sources if local_update is None else (*sources, local_update),
                 order=ag.order, communication_queue=ag.communication_queue,
                 temporary_bytes=transfer.staging_bytes)
             manifest.append(ag)
-            for key, source in transfer_sources.items():
-                publications[key] = published
-                commits.append(add(f"publish/{key}/commit", Lane.CPU,
-                    lambda ctx, key=key, source=source: self.store.commit_device_bucket_publication(
-                        key, self._version(ctx) + 1, ctx.get(source)), (published, source)))
+            for bucket in transfer.buckets:
+                publications[bucket.id] = published
+        for key, source in transfer_sources.items():
+            commits.append(add(f"publish/{key}/commit", Lane.CPU,
+                lambda ctx, key=key, source=source: self.store.commit_device_bucket_publication(
+                    key, self._version(ctx) + 1, ctx.get(source)), (publications[key], source)))
 
         combined = graph.copy()
         for task in pending.tasks.values():

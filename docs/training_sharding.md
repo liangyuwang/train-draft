@@ -20,8 +20,8 @@ its consumers need it.
 
 **Rollout.** Establish a fully device-resident path with offload
 disabled. Preserve whole-bucket ZeRO-1 with pipeline parallelism (PP) and
-virtual pipelines (VPP). Deliver sliced ZeRO-1 on one stage, then extend it
-to PP and VPP. Keep full and hybrid weight sharding on one logical stage.
+virtual pipelines (VPP). Keep sliced ZeRO-1 cuts local to a logical stage.
+Keep full and hybrid weight sharding on one logical stage.
 Start [scalability checks](#scalability-of-planning-and-certification) with
 the baseline, before introducing new collectives.
 
@@ -331,8 +331,9 @@ Set `optimizer_partition="sliced"` on `ParameterStore.from_plan` and use
 the same choice for `compile_training_preview`. The default `"bucket"`
 keeps whole owners. Both functions reject unknown values. The engine
 takes the cuts from the store. Rebuild storage to change the partition.
-Use one stage, the full replica group, resident FP32 fields on the compute
-device, direct AdamW and explicitly selected sum RS and AG. The whole-owner
+Use a replica group of at least two ranks per transfer, resident FP32 fields
+on the compute device, direct AdamW and explicitly selected sum RS and AG.
+Bind all groups consistently on every rank. The whole-owner
 switch cannot be combined with sliced storage. Explicit state memory
 limits in bytes must admit both the base layout and the resulting local
 fields. Use [resharded restore](checkpointing.md#sliced-optimizer-recovery)
@@ -347,6 +348,24 @@ The Gloo RS reference needs another `B` for the input clone. Inspect
 `metadata.sliced_transfer` for wire order and padding, the optional
 `field_map` for logical coordinates, and per-rank resources for the
 full gradient, valid fields and staging.
+
+#### Sliced pipeline execution
+
+With PP or VPP, pass the existing `PipelineConfig`. The planner makes
+one transfer per logical stage and replica group. Two chunks hosted on
+the same physical rank can use the same communicator and different cuts.
+Each transfer has a local wire offset starting at zero. Its valid payload
+occupies a separate interval in the rank's packed master and moments.
+Inspect `metadata.sliced_transfers` for multi-transfer plans. A single
+transfer keeps the original `metadata.sliced_transfer` report.
+
+Each RS waits for the final contribution of its own keys. A physical rank
+updates all its valid intervals together, after local reductions, any global
+acceptance decision and reader retirement. This uses one candidate window
+for the sum of local valid elements. AG publishes only the relevant segment.
+The final fence waits for all local commits and pipeline work. Each group
+certifies its own optimizer settings in the existing world exchange. A
+disagreement in one group rejects execution on all stages.
 
 ## Shard groups, replicas and capacity
 
@@ -577,7 +596,7 @@ and check its ordered calls in both preview and execution preparation.
 | EP | Expert routing, global expert keys and physical packs | Reduce only matching experts. Account separately for dense/router parameters. Ranks with zero routed tokens must follow the agreed protocol. |
 | Context parallelism (CP) | Component attention and context groups | Distinguish independent token contributions from already reduced values. Declare whether CP participates in weight sharding. |
 | Whole-bucket ZeRO-1 with PP/VPP | Existing scheduling, activation slots and reader tracking | Preserve the existing subgroup, publication and commit behavior as a regression baseline. |
-| Sliced ZeRO-1 with PP/VPP | Full compute weights throughout a step | After single-stage recovery works, admit PP and then VPP separately. Keep each transfer within one logical stage and replica group. |
+| Sliced ZeRO-1 with PP/VPP | Full compute weights throughout a step | Keep each [transfer](#sliced-pipeline-execution) within one logical stage and replica group. |
 | FSDP or HSDP with PP/VPP | Keep stage identities and physical-rank budgets in the layout | Initially reject multiple logical stages. Multi-stage support is deferred until a workload justifies it. |
 | Single-stage HSDP | Subgroup ownership, canonical statistics and replica checks | Bind each replica reduction to the same logical shard. Require identical cuts and compatible computation and precision across copies. |
 | CPU offload | Per-component placement, CPU domains and bounded slots | Intersect accumulation domains, replica groups, shard subgroups and logical regions. Distinguish memory location, communication representative and update owner. |
@@ -731,13 +750,14 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–3c have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+**Stages 0–3d have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
 [name selection](validation.md#stage-1-optimizer-selection),
 [field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives),
 [shared transfers](validation.md#stage-3a-whole-owner-transfer),
-[sliced AdamW](validation.md#stage-3b-sliced-adamw) and
-[checkpoint recovery](validation.md#stage-3c-sliced-recovery).
-The next milestone is Stage 3d, integrating sliced updates with PP and VPP.
+[sliced AdamW](validation.md#stage-3b-sliced-adamw),
+[checkpoint recovery](validation.md#stage-3c-sliced-recovery) and
+[pipeline execution](validation.md#stage-3d-sliced-pipelines).
+The next milestone is Stage 3e, optional mixed placement.
 
 ```mermaid
 flowchart TD

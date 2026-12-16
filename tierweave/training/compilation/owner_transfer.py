@@ -11,7 +11,7 @@ from ...core.graph import TaskContext
 from ...runtime.distributed import Communicator
 from ..optimizers.runtime import plain_optimizer_settings
 from ..state.layout import BucketLayout, BucketLayoutPlan
-from ..state.sliced import SlicedPlan
+from ..state.sliced import SlicedTransfer
 from ..state.store import ParameterStore
 
 
@@ -24,14 +24,21 @@ class OwnerTransfer:
     buckets: tuple[BucketLayout, ...]
     clone_bytes: int
     recipe_digest: bytes
-    sliced: SlicedPlan | None
+    sliced: SlicedTransfer | None
+    stage_qualified: bool = False
 
     @property
     def mode(self) -> str:
         return "sliced" if self.sliced is not None else "whole_owner"
 
     @property
+    def stage(self) -> int:
+        return self.buckets[0].stage
+
+    @property
     def id(self) -> str:
+        if self.stage_qualified:
+            return f"{self.mode}/stage{self.stage}/{self.group}"
         return f"{self.mode}/{self.group}"
 
     @property
@@ -84,6 +91,8 @@ class OwnerTransfer:
                 valid_elements_per_owner=tuple(self.sliced.valid_numel(rank) for rank in self.ranks),
                 padding_elements=self.numel - self.sliced.numel,
             )
+        if self.stage_qualified:
+            description["stage"] = self.stage
         return description
 
 
@@ -104,33 +113,43 @@ def _whole_buckets(group: str, plan: BucketLayoutPlan, ranks: tuple[int, ...]) -
     return tuple(owners[rank] for rank in ranks)
 
 
-def plan_owner_transfer(
-    group: str, plan: BucketLayoutPlan, store: ParameterStore, communicator: Communicator,
-) -> OwnerTransfer:
-    replica = next((spec for spec in plan.groups if spec.name == group), None)
-    if replica is None or replica.size < 2 or plan.optimizer_plan is not None:
-        raise ValueError(f"Owner transfer group {group!r} requires replicated direct AdamW parameters")
-    sliced = getattr(store, "sliced_plan", None)
-    if sliced is None:
-        buckets = _whole_buckets(group, plan, replica.ranks)
-        width = buckets[0].numel
-    else:
-        if sliced.group != group or sliced.ranks != replica.ranks or sliced.buckets != plan.buckets:
-            raise ValueError("Sliced transfer differs from the storage layout")
-        buckets, width = sliced.buckets, sliced.width
-    # Only the digest travels in the certificate. The layout already fixes
-    # the canonical key order, and runtime scalars use the step agreement.
+def _recipe_digest(group: str, keys: tuple[str, ...], store: ParameterStore) -> bytes:
+    # Only participants have the corresponding optimizer configurations.
     recipes = hashlib.sha256()
-    for key in plan.parameter_order:
+    for key in keys:
         config = store.entries[key].spec.optimizer
         if not plain_optimizer_settings(config) or config.kind != "adamw":
             raise ValueError(f"Owner transfer group {group!r} requires direct AdamW for {key!r}")
         recipes.update(json.dumps(asdict(config), sort_keys=True, allow_nan=False).encode())
-    selections = communicator.implementations.get(group, {})
-    if not SHARD_COLLECTIVES.issubset(selections):
-        raise ValueError(f"Explicitly select reduce_scatter and all_gather_into_tensor for {group!r}")
-    clone = replica.size * width * 4 if selections["reduce_scatter"] == "torch_all_reduce_slice" else 0
-    return OwnerTransfer(group, replica.ranks, buckets, clone, recipes.digest(), sliced)
+    return recipes.digest()
+
+
+def plan_owner_transfers(
+    whole_owner_group: str | None, plan: BucketLayoutPlan, store: ParameterStore, communicator: Communicator,
+) -> tuple[OwnerTransfer, ...]:
+    """All ranks declare the same transfers. Recipes are local to each replica group."""
+    sliced = getattr(store, "sliced_plan", None)
+    groups = {spec.name: spec for spec in plan.groups}
+    result = []
+    for part in sliced.transfers if sliced is not None else (None,):
+        group = part.group if part is not None else whole_owner_group
+        replica = groups.get(group)
+        if replica is None or replica.size < 2 or plan.optimizer_plan is not None:
+            raise ValueError(f"Owner transfer group {group!r} requires replicated direct AdamW parameters")
+        if part is None:
+            buckets = _whole_buckets(group, plan, replica.ranks)
+            width, keys = buckets[0].numel, plan.parameter_order
+        else:
+            buckets, width = part.buckets, part.width
+            keys = tuple(key for bucket in buckets for key in bucket.keys)
+        selections = communicator.implementations.get(group, {})
+        if not SHARD_COLLECTIVES.issubset(selections):
+            raise ValueError(f"Explicitly select reduce_scatter and all_gather_into_tensor for {group!r}")
+        clone = replica.size * width * 4 if selections["reduce_scatter"] == "torch_all_reduce_slice" else 0
+        digest = _recipe_digest(group, keys, store) if store.rank in replica.ranks else b""
+        result.append(OwnerTransfer(group, replica.ranks, buckets, clone, digest, part,
+                                    sliced is not None and len(sliced.transfers) > 1))
+    return tuple(result)
 
 
 def reduce_gradients(
@@ -166,7 +185,8 @@ def gather_weights(
         local = transfer.ranks.index(rank)
         source = ctx.get(prepared[local])
     else:
-        master = ctx.get(local_update)
+        part = transfer.sliced
+        master = ctx.get(local_update).narrow(0, part.offset(rank), part.valid_numel(rank))
         source = master.new_empty(call.shape)
         source[:master.numel()].copy_(master)
         source[master.numel():].zero_()

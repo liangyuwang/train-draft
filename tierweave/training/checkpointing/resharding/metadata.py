@@ -15,7 +15,7 @@ replica selection and live-store restoration belong to other modules.
 """
 from __future__ import annotations
 
-from math import prod
+from dataclasses import asdict
 from typing import Any, Mapping, Sequence
 
 from ....core.parameter_sharding import ParameterShard
@@ -28,7 +28,8 @@ from ...optimizers.distributed import (
 from ...optimizers.units import OptimizerUnitLayout
 from ...optimizers.registry import get_optimizer
 from ...optimizers.runtime import RuntimeOptimizerConfig
-from ...state.sliced import optimizer_slices
+from ...state.layout import BucketLayout, ParameterRegion
+from ...state.sliced import plan_sliced_transfers
 from ..contracts import metadata_digest
 from ..tensor_references import TensorReference
 from .contracts import ReplicaCheck, TensorRegion
@@ -145,34 +146,46 @@ def sliced_layouts(ranks):
     plan = first["plan"]
     if layouts.keys() != ranks.keys() or not plan or not plan["buckets"]:
         raise ValueError("Checkpoint sliced layout is missing participants or buckets")
-    group = plan["buckets"][0]["group"]
-    members = next((tuple(g["ranks"]) for g in plan["groups"] if g["name"] == group), ())
-    order = [key for bucket in plan["buckets"] for key in bucket["keys"]]
-    if (len(members) < 2 or len(members) != len(ranks) or set(members) != ranks.keys()
-            or any(type(rank) is not int for rank in members)
-            or any(bucket["group"] != group or bucket.get("optimizer_owners") for bucket in plan["buckets"])
-            or plan.get("optimizer_plan") is not None or order != plan["parameter_order"]
-            or len(set(order)) != len(order)):
-        raise ValueError("Checkpoint sliced layout requires one complete replica group and ordered keys")
-    result = {}
-    markers = {key: item[0] for key, item in ranks[members[0]][0].items()}
-    if markers.keys() != set(order) or len(set(markers.values())) != len(order):
-        raise ValueError("Checkpoint sliced layout must identify each parameter region once")
-    lengths = {key: prod(markers[key][1].local_shape) for key in order}
+    # Rebuild the cuts from bucket geometry rather than trusting the saved
+    # per-rank bounds. A VPP rank can host several transfers on the same DP group.
+    groups = tuple(GroupSpec(**group) for group in plan["groups"])
+    buckets = tuple(BucketLayout(**{**bucket, "regions": tuple(
+        ParameterRegion(**part) for part in bucket["regions"])}) for bucket in plan["buckets"])
+    order = [key for bucket in buckets for key in bucket.keys]
+    if (plan.get("optimizer_plan") is not None or plan.get("shards") or order != plan["parameter_order"]
+            or len(set(order)) != len(order) or len({group.name for group in groups}) != len(groups)):
+        raise ValueError("Checkpoint sliced layout requires direct updates and unique ordered keys")
+    sliced = plan_sliced_transfers(buckets, groups)
+    if set(sliced.ranks) != ranks.keys():
+        raise ValueError("Checkpoint sliced layout differs from its participants")
+    fields = [buffer for buffer in plan["buffers"] if buffer["kind"] in {"master", "state"}]
+    expected_fields = [asdict(buffer) for rank in sliced.ranks for buffer in sliced.buffers(rank)]
+    if metadata_digest(fields) != metadata_digest(expected_fields):
+        raise ValueError("Checkpoint sliced optimizer buffers differ from the planned fields")
+    declared = {region.key: (region.shape, bucket.owner_rank) for bucket in buckets for region in bucket.regions}
+    markers, result = {}, {}
     for rank, layout in layouts.items():
         entries = ranks[rank][0]
-        if layout["plan"] != plan or {key: item[0] for key, item in entries.items()} != markers:
-            raise ValueError("Checkpoint sliced replicas disagree on layout or parameter identities")
-        expected = optimizer_slices(group, members, lengths, rank)
+        expected = sliced.optimizer_slices(rank)
+        if layout["plan"] != plan or entries.keys() != expected["regions"].keys():
+            raise ValueError("Checkpoint sliced replicas disagree on layout or stage-local keys")
+        if plan.get("rank_stages") and any(
+                part.stage not in plan["rank_stages"].get(str(rank), ()) for part in sliced.for_rank(rank)):
+            raise ValueError("Checkpoint sliced transfer is not hosted on its declared stage")
         if metadata_digest(layout["optimizer_slices"]) != metadata_digest(expected):
             raise ValueError("Checkpoint sliced regions differ from the complete, unpadded rank partition")
-        for key, (_, definition, mapping) in entries.items():
+        for key, (marker, definition, mapping) in entries.items():
+            if (markers.setdefault(key, marker) != marker
+                    or (marker[1].local_shape, mapping["owner_rank"]) != declared[key]):
+                raise ValueError("Checkpoint sliced replicas disagree on parameter identities or placement")
             present = expected["regions"][key] is not None
             names = {"first_moment", "second_moment"} if present else set()
             if (mapping["master_present"] is not present or set(mapping["local_state_names"]) != names
                     or definition.get("optimizer", {}).get("config", {}).get("kind") != "adamw"):
                 raise ValueError(f"Checkpoint sliced AdamW field ownership differs for {key!r}")
         result[rank] = expected
+    if len(set(markers.values())) != len(order):
+        raise ValueError("Checkpoint sliced layout must identify each parameter region once")
     return result
 
 

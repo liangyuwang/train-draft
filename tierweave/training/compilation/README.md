@@ -51,6 +51,9 @@ The internal [whole-owner transfer](../../../docs/training_sharding.md#whole-own
 combines the gradient and publication calls for equal-size device buckets.
 The joint compiler owns their shared ordinals. The per-bucket preparation,
 optimizer settings, resident targets and version commits stay independent.
+[Sliced pipelines](../../../docs/training_sharding.md#sliced-pipeline-execution)
+assign ordinals separately per logical stage and replica group. Rank-local
+lowering takes its own valid intervals from each segment.
 
 With CPU gradients, master and optimizer state, ordinary eager AdamW and Muon
 use independent work buckets. Each work bucket waits for the final reductions

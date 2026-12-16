@@ -698,9 +698,14 @@ def _resource_metadata(
     }
     if store.sliced_plan is not None:
         plan = store.sliced_plan
-        valid = plan.valid_numel(store.rank)
+        local = plan.for_rank(store.rank)
         report["optimizer_slices"] = [asdict(part) for part in plan.slices(store.rank)]
-        report["wire_padding_bytes"] = (plan.width - valid) * 4
+        report["wire_padding_bytes"] = sum(t.width - t.valid_numel(store.rank) for t in local) * 4
+        if len(plan.transfers) > 1:
+            report["optimizer_segments"] = [
+                {"stage": t.stage, "group": t.group, "offset": t.offset(store.rank),
+                 "numel": t.valid_numel(store.rank), "wire_width": t.width} for t in local
+            ]
         report["copy_policy"] = {
             "gradient_bucket_pack": "pack full local gradients and pad the wire payload",
             "optimizer_units": "valid flat intervals with per-key AdamW settings",
@@ -734,9 +739,11 @@ def compile_training_preview(
     sliced_plan = plan_optimizer_partition(optimizer_partition, description.layout_plan)
     if sliced_plan is not None and _whole_owner_group is not None:
         raise ValueError("Select only one of whole-owner and sliced transfers")
-    group_name = _whole_owner_group if sliced_plan is None else sliced_plan.group
+    group_names = (() if _whole_owner_group is None else (_whole_owner_group,))
+    if sliced_plan is not None:
+        group_names = tuple(dict.fromkeys(t.group for t in sliced_plan.transfers))
     selections = {}
-    if group_name is not None:
+    for group_name in group_names:
         # Preview the explicit reference or native pair without probing a device.
         selections[group_name] = {
             "reduce_scatter": "torch_all_reduce_slice" if backend == "gloo" else "torch_reduce_scatter",
@@ -775,7 +782,7 @@ def compile_training_preview(
                        for rank, calls in resolved_invocations.items()}
     graphs, manifests, resources, coalescing_candidates = {}, {}, [], {}
     update_orders = None
-    transfer = None
+    transfers = ()
     local_cpu = (mesh.world_size == 1 and description.virtual_chunks == 1
                  and description.layout_plan is None and block_plans is None
                  and any(parameter.effective_gradient_reduction_device == "cpu" for parameter in description.parameters))
@@ -803,7 +810,7 @@ def compile_training_preview(
                                        capture_external_stream=False)
         if (fields is not None or selections) and update_orders is None and compiled.joint_plan is not None:
             update_orders = dict(compiled.joint_plan.update_orders)
-            transfer = compiled.joint_plan.owner_transfer
+            transfers = compiled.joint_plan.owner_transfers
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
         coalescing_candidates[str(rank.rank)] = compiled.coalescing_candidates
         resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts(),
@@ -892,21 +899,25 @@ def compile_training_preview(
             "Duration annotations are supplied estimates; physical communication overlap is unmeasured.",
         ),
     }
-    if transfer is not None:
-        section = "sliced_transfer" if sliced_plan is not None else "whole_owner_transfer"
-        metadata[section] = {
-            **transfer.describe(update_orders), "implementations": selections[transfer.group],
-        }
+    if transfers:
+        reports = [{**t.describe(update_orders), "implementations": selections[t.group]} for t in transfers]
+        if len(reports) == 1:
+            metadata["sliced_transfer" if sliced_plan is not None else "whole_owner_transfer"] = reports[0]
+        else:
+            metadata["sliced_transfers"] = reports
+            metadata["optimizer_window_unit"] = "rank_local_update"
         # Keep per-bucket lookup available to inspection without assigning
         # multiple graph tasks to one communication ordinal.
-        for phase in ("reduce", "publish"):
-            for bucket in transfer.buckets:
-                update_orders[f"{phase}/{bucket.id}"] = update_orders[f"{phase}/{transfer.id}"]
+        for transfer in transfers:
+            for phase in ("reduce", "publish"):
+                for bucket in transfer.buckets:
+                    update_orders[f"{phase}/{bucket.id}"] = update_orders[f"{phase}/{transfer.id}"]
     if sliced_plan is not None:
         metadata["bucket_layout_scope"] = "base replica layout before slicing optimizer fields"
         metadata["gradient_statistics"].update(
             parameter_counting="valid_owner_slices", norm_parameter_counting="valid_owner_slices",
-            finite_parameter_counting="valid_owner_slices", local_granularity="valid_rank_interval",
+            finite_parameter_counting="valid_owner_slices",
+            local_granularity="valid_transfer_interval" if len(transfers) > 1 else "valid_rank_interval",
         )
         owners = {key: [] for key in description.parameter_order}
         for rank in sliced_plan.ranks:

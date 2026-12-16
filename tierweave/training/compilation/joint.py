@@ -72,7 +72,7 @@ class JointCommunicationPlan:
     global_order: tuple[str, ...]
     communication_nodes: tuple[str, ...]
     block_orders: Mapping[tuple[int, int, str, str], int] = field(default_factory=dict)
-    owner_transfer: OwnerTransfer | None = None
+    owner_transfers: tuple[OwnerTransfer, ...] = ()
 
     @property
     def commit_order(self) -> int:
@@ -139,7 +139,7 @@ def plan_joint_communication(
     block_stages: Mapping[int, Mapping[str, int]] | None = None,
     optimizer_plan: DistributedOptimizerPlan | None = None,
     optimizer_window: int = 2,
-    owner_transfer: OwnerTransfer | None = None,
+    owner_transfers: tuple[OwnerTransfer, ...] = (),
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -247,7 +247,7 @@ def plan_joint_communication(
             raise ValueError(f"Parameter {placement.key} spans pipeline stages")
 
     if buckets is None:
-        if owner_transfer is not None:
+        if owner_transfers:
             raise ValueError("Owner transfers require explicit storage buckets")
         if any(placement.optimizer_owners for placement in placements):
             raise ValueError("Explicit optimizer ownership requires planned buckets from a BucketLayoutPlan")
@@ -271,25 +271,34 @@ def plan_joint_communication(
             ) or placement.optimizer_owners != bucket.optimizer_owners:
                 raise ValueError(f"Bucket {bucket.id} differs from member placement {region.key}")
 
-    if owner_transfer is not None:
-        if not isinstance(owner_transfer, OwnerTransfer):
-            raise TypeError("owner_transfer must be an OwnerTransfer")
-        if logical_stages != 1 or optimizer_plan is not None:
-            raise ValueError("Owner transfers require one stage and no distributed optimizer plan")
-        group = groups.get(owner_transfer.group)
-        if group is None or group.size < 2 or group.size != mesh.world_size or group.ranks != owner_transfer.ranks:
-            raise ValueError("Owner transfer rank order must match a replica group covering the world")
-        if any(bucket.group != group.name or bucket.optimizer_owners for bucket in buckets):
-            raise ValueError("Owner transfers require direct updates in a single replica group")
-        if owner_transfer.sliced is not None:
-            if owner_transfer.buckets != buckets:
-                raise ValueError("Sliced transfer order must match packed storage order")
+    if owner_transfers:
+        if not all(isinstance(item, OwnerTransfer) for item in owner_transfers):
+            raise TypeError("owner_transfers must contain OwnerTransfer entries")
+        if optimizer_plan is not None or any(bucket.optimizer_owners for bucket in buckets):
+            raise ValueError("Owner transfers require direct updates without optimizer subgroups")
+        for item in owner_transfers:
+            group = groups.get(item.group)
+            if group is None or group.size < 2 or item.ranks != group.ranks:
+                raise ValueError("Owner transfer rank order must match its replica group")
+        if owner_transfers[0].sliced is not None:
+            segments = {}
+            for bucket in buckets:
+                segments.setdefault((bucket.stage, bucket.group), []).append(bucket)
+            if (tuple((item.stage, item.group) for item in owner_transfers) != tuple(segments)
+                    or any(item.sliced is None or item.sliced.ranks != item.ranks
+                           or item.buckets != tuple(segments[item.stage, item.group])
+                           for item in owner_transfers)):
+                raise ValueError("Sliced transfers must cover each stage and group in packed storage order")
         else:
+            item = owner_transfers[0]
+            if (len(owner_transfers) != 1 or logical_stages != 1 or len(item.ranks) != mesh.world_size
+                    or any(bucket.group != item.group for bucket in buckets)):
+                raise ValueError("Whole-owner transfers require one stage and one full replica group")
             by_owner = {bucket.owner_rank: bucket for bucket in buckets}
             if (len(by_owner) != len(buckets) or len({bucket.numel for bucket in buckets}) != 1
-                    or tuple(by_owner.get(rank) for rank in group.ranks) != owner_transfer.buckets):
+                    or tuple(by_owner.get(rank) for rank in item.ranks) != item.buckets):
                 raise ValueError("Whole-owner transfers must cover one equal-size bucket per rank in the same group")
-    transfers = (owner_transfer,) if owner_transfer is not None else buckets
+    transfers = owner_transfers or buckets
 
     logical = dict(pipeline_plan.global_dependencies)
     operations = {node for node in logical
@@ -386,6 +395,7 @@ def plan_joint_communication(
 
     update_nodes: dict[str, str] = {}
     ready_nodes: dict[str, str] = {}
+    sliced_reductions: dict[int, list[str]] = {}
     previous_publication: str | None = None
     for index, transfer in enumerate(transfers):
         key = transfer.id
@@ -397,6 +407,9 @@ def plan_joint_communication(
         priority[reduction] = (1, 2 * index)
         update_nodes[reduction] = reduction
         ready_nodes[key] = reduction
+        if isinstance(transfer, OwnerTransfer) and transfer.sliced is not None:
+            for rank in transfer.ranks:
+                sliced_reductions.setdefault(rank, []).append(reduction)
         owners = transfer.owner_group if isinstance(transfer, BucketLayout) else None
         if owners is not None and owners.size > 1:
             synchronization = f"owner_sync/{key}"
@@ -429,6 +442,10 @@ def plan_joint_communication(
         deps = [ready_nodes[key]]
         if statistics:
             deps.append("statistics")
+        elif sliced_reductions:
+            # Each rank applies its local segments together, even with clipping
+            # disabled. An AG must follow all RS calls feeding its participants.
+            deps.extend(node for rank in transfer.ranks for node in sliced_reductions[rank])
         if previous_task is not None:
             deps.append(previous_task)
         if virtual_chunks > 1:
@@ -436,7 +453,7 @@ def plan_joint_communication(
                         for stage in layout.stages_for_rank(rank))
         if previous_publication is not None:
             deps.append(previous_publication)
-        dependencies[publication] = tuple(deps)
+        dependencies[publication] = tuple(dict.fromkeys(deps))
         priority[publication] = (3, len(task_schedule) + index + 1)
         update_nodes[publication] = publication
         previous_publication = publication
@@ -499,5 +516,5 @@ def plan_joint_communication(
     validate_manifests(mesh.groups(), frozen_manifests)
     return JointCommunicationPlan(
         MappingProxyType(pp_orders), MappingProxyType(update_orders), MappingProxyType(frozen_manifests),
-        MappingProxyType(dependencies), order, communication, MappingProxyType(block_orders), owner_transfer,
+        MappingProxyType(dependencies), order, communication, MappingProxyType(block_orders), owner_transfers,
     )

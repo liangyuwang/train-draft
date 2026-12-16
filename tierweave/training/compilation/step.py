@@ -27,7 +27,7 @@ from ..state.store import ParameterStore
 from .bindings import require_step_bindings
 from .resources import bind_topology_resources
 from .updates import UpdateGraphBuilder
-from .owner_transfer import plan_owner_transfer
+from .owner_transfer import plan_owner_transfers
 from ..state.optimizer_buckets import CpuOptimizerBucket
 from .validation import chunk_invocations
 
@@ -92,16 +92,15 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
     pipeline_plan = None
     joint_plan = None
     distributed_mesh = request.topology
-    owner_transfer = None
+    owner_transfers = ()
     sliced = getattr(store, "sliced_plan", None)
     if sliced is not None and request.whole_owner_group is not None:
         raise ValueError("Sliced and whole-owner transfers cannot be combined")
-    group = sliced.group if sliced is not None else request.whole_owner_group
-    if group is not None:
+    if sliced is not None or request.whole_owner_group is not None:
         if (request.pipeline is None or request.layout_plan is None or communicator is None
                 or not update_parameters):
             raise ValueError("Owner transfer requires a joint layout and an active optimizer step")
-        owner_transfer = plan_owner_transfer(group, request.layout_plan, store, communicator)
+        owner_transfers = plan_owner_transfers(request.whole_owner_group, request.layout_plan, store, communicator)
     certificate: tuple[Any, ...] = (() if request.layout_plan is None and distributed_mesh is None else (
         distributed_mesh, None if request.layout_plan is None else request.layout_plan.signature,
         request.parameter_order, len(batches),
@@ -144,7 +143,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             optimizer_plan=(getattr(request.layout_plan, "optimizer_plan", None)
                             if request.update_parameters else None),
             optimizer_window=request.config.optimizer_window,
-            owner_transfer=owner_transfer,
+            owner_transfers=owner_transfers,
         )
         graph = TaskGraph(scheduling=request.scheduling,
                           communication_concurrency=request.communication_concurrency)
@@ -159,10 +158,13 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             None if request.layout_plan is None else request.layout_plan.signature,
             request.block_signature,
         )
-        if owner_transfer is not None:
-            # The layout certifies geometry. Agree on the wire order and each key's
-            # static settings (including control names) before any update executes.
-            certificate += ((owner_transfer.mode, owner_transfer.group, owner_transfer.recipe_digest),)
+        if sliced is not None:
+            # Every rank certifies the global wire geometry. Only participants
+            # possess a given stage's recipes and agree on their digest.
+            certificate += (("sliced", tuple(item.id for item in owner_transfers)),)
+        elif owner_transfers:
+            whole = owner_transfers[0]
+            certificate += ((whole.mode, whole.group, whole.recipe_digest),)
     block_calls = (lowerer.bind_communication(graph, joint_plan.block_orders)
                    if request.block_plans is not None and joint_plan is not None else ())
     publication_readers = tuple(lowerer.retained_reader_releases)
@@ -175,7 +177,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
         request.store, request.keys, request.parameter_order, request.config, request.communicator,
         request.parameter_groups, version, prefix=prefix, communication_orders=communication_orders, dynamic_step=dynamic_step,
         update_parameters=request.update_parameters, cpu_optimizer_work=request.cpu_optimizer_work,
-        owner_transfer=owner_transfer,
+        owner_transfers=owner_transfers,
     ).build(graph, begin_id=lowerer.begin_id, last_backward=lowerer.last_backward,
             reader_releases=lowerer.reader_releases,
             # Retire all local backward records, including parameterless

@@ -122,13 +122,16 @@ _CAPABILITIES = CapabilityCatalog((
     CapabilitySpec(
         "training.sliced_transfer", "implemented",
         "Split FP32 AdamW masters and both moments across ranks while retaining full weights and gradients.",
-        conditions=("One stage and one replica group covering all ranks, with every field on the compute device.",
+        conditions=("Each logical pipeline stage has one transfer per replica group of at least two ranks.",
+                    "All fields stay on the compute device. Each physical rank participates in at least one transfer.",
+                    "Virtual chunks can reuse a replica group with separate wire intervals and one local update.",
                     "Use explicit collective bindings and budget the padded transfers.",
                     "Only valid slices participate in statistics and updates. Empty owners still communicate."),
         limitations=("Sliced redistribution keeps model-parallel parameter regions fixed.",
                      "GPU execution and performance require separate validation."),
         evidence=(_tests("tests/test_sliced_preview.py") + _tests("tests/test_sliced_adamw_gloo.py")
-                  + _tests("tests/test_parallel_training_observer.py")
+                  + _tests("tests/test_parallel_training_observer.py") + _tests("tests/test_sliced_pipeline_preview.py")
+                  + _tests("tests/test_sliced_pipeline_gloo.py")
                   + _tests("tests/test_sliced_checkpoint_gloo.py") + _tests("tests/test_sliced_checkpoint_validation.py")),
     ),
     CapabilitySpec(

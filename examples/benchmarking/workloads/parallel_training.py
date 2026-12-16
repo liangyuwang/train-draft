@@ -145,24 +145,35 @@ def _owner_intervals(store, shards, offsets, rank):
     if sliced is None:
         return {p.key: (0, prod(p.shape)) for p in local if p.owner_for(rank) == rank}
 
-    # Each sliced rank sees the complete model. Recompute its wire interval
-    # from the base bucket order, including the case of an empty last rank.
-    ranks = groups[sliced.group]
+    # Reconstruct each stage's independent rank cuts from the base buckets.
+    # Only valid elements advance this rank's shared master/state offsets.
     total = sum(stop - start for start, stop in offsets.values())
-    if (set(offsets) != {shard.key for shard in shards.values()} or ranks != sliced.ranks
-            or sum(prod(p.shape) for p in local) != total):
+    if (sum(prod(p.shape) for p in plan.placements) != total
+            or any(shards[p.key].local_shape != p.shape for p in local)
+            or any(s.key not in offsets or prod(s.global_shape) != offsets[s.key][1] - offsets[s.key][0]
+                   for s in shards.values())
+            or (len(local) == len(plan.placements) and set(offsets) != {s.key for s in shards.values()})):
         raise ValueError("Incomplete sliced model coverage")
-    width = (total + len(ranks) - 1) // len(ranks)
-    left = ranks.index(rank) * width
-    expected, cursor = [], 0
+    segments = {}
     for bucket in plan.buckets:
-        for region in bucket.regions:
+        if rank in groups[bucket.group]:
+            segments.setdefault((bucket.stage, bucket.group), []).extend(bucket.regions)
+    expected, transfers, base = [], [], 0
+    for (stage, group), regions in segments.items():
+        ranks = groups[group]
+        size = sum(r.numel for r in regions)
+        width = (size + len(ranks) - 1) // len(ranks)
+        transfers.append((stage, group, ranks, width))
+        left = ranks.index(rank) * width
+        cursor = 0
+        for region in regions:
             start, stop = max(left, cursor), min(left + width, cursor + region.numel)
             if start < stop:
-                expected.append((region.key, start - cursor, stop - cursor, start - left))
+                expected.append((region.key, start - cursor, stop - cursor, base + start - left))
             cursor += region.numel
+        base += max(0, min(size - left, width))
     observed = [(part.key, part.start, part.stop, part.offset) for part in sliced.slices(rank)]
-    if observed != expected or sliced.width != width:
+    if observed != expected or transfers != [(t.stage, t.group, t.ranks, t.width) for t in sliced.for_rank(rank)]:
         raise ValueError("Incorrect optimizer slice coverage")
     return {key: (start, stop) for key, start, stop, _ in expected}
 

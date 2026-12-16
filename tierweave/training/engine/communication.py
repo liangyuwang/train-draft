@@ -60,6 +60,7 @@ class _CommunicationOperations:
         if str(dist.get_backend(control_group)).lower() != "gloo" or dist.get_world_size(control_group) != mesh.world_size:
             raise ValueError("Distributed graph certification requires a world-sized Gloo control group")
         description = None
+        recipes = {}
         try:
             if error is not None:
                 raise error
@@ -67,6 +68,9 @@ class _CommunicationOperations:
                 raise ValueError("Missing compiled training plan")
             description = describe_rank_graph(plan.graph)
             self._validate_backend(plan.graph)
+            if getattr(self.store, "sliced_plan", None) is not None:
+                recipes = {transfer.id: transfer.recipe_digest for transfer in plan.joint_plan.owner_transfers
+                           if self.store.rank in transfer.ranks}
         except Exception as failure:
             error = failure
         packet = (self.store.rank, self.version,
@@ -74,6 +78,8 @@ class _CommunicationOperations:
                   None if error is not None else plan.manifest,
                   None if error is not None else description,
                   None if error is None else f"{type(error).__name__}: {error}")
+        if recipes:
+            packet += (recipes,)
         packets: list[Any] = [None] * mesh.world_size
         dist.all_gather_object(packets, packet, group=control_group)
         if {item[0] for item in packets} != set(range(mesh.world_size)):
@@ -83,6 +89,14 @@ class _CommunicationOperations:
             raise RuntimeError("Distributed training setup failed: " + "; ".join(errors)) from error
         if any(item[1] != self.version or item[2] != plan.certificate for item in packets):
             raise ValueError("Ranks disagree on pipeline metadata, versions or gradient policy")
+        if getattr(self.store, "sliced_plan", None) is not None:
+            # Each stage knows just its own keys. Every rank checks all groups
+            # so a disagreement on one stage stops the entire pipeline.
+            by_rank = {item[0]: item[6] for item in packets}
+            for transfer in plan.joint_plan.owner_transfers:
+                digests = {by_rank[rank].get(transfer.id) for rank in transfer.ranks}
+                if len(digests) != 1 or not next(iter(digests)):
+                    raise ValueError(f"Ranks disagree on optimizer settings for {transfer.id!r}")
         validate_joint_graphs(mesh, {item[0]: item[4] for item in packets},
                              {item[0]: item[3] for item in packets})
 

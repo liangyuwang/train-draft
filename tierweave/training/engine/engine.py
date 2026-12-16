@@ -161,14 +161,17 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         sliced = getattr(store, "sliced_plan", None)
         if sliced is not None and _whole_owner_group is not None:
             raise ValueError("Whole-owner transfer cannot use sliced optimizer storage")
-        transfer_group = sliced.group if sliced is not None else _whole_owner_group
-        if transfer_group is not None:
-            if (not isinstance(transfer_group, str) or not transfer_group
-                    or mesh is None or self.layout_plan is None):
-                raise ValueError("Shard transfer requires a named group, communicator and bucket layout")
-            if mesh.pp_degree != 1 or (pipeline is not None and pipeline.virtual_chunks != 1):
-                raise ValueError("Shard transfer requires a single stage without PP or VPP")
+        if sliced is not None or _whole_owner_group is not None:
+            if mesh is None or self.layout_plan is None:
+                raise ValueError("Shard transfer requires a communicator and bucket layout")
+            if _whole_owner_group is not None:
+                if not isinstance(_whole_owner_group, str) or not _whole_owner_group:
+                    raise ValueError("Whole-owner transfer requires a named group")
+                if mesh.pp_degree != 1 or (pipeline is not None and pipeline.virtual_chunks != 1):
+                    raise ValueError("Whole-owner transfer requires a single stage without PP or VPP")
             if pipeline is None:
+                if mesh.pp_degree != 1:
+                    raise ValueError("Sliced pipeline training requires an explicit PipelineConfig")
                 # Always certify the transfer, statistics and commit fence in one joint plan.
                 pipeline = PipelineConfig((), self.layout_plan.placements)
                 self.pipeline = pipeline

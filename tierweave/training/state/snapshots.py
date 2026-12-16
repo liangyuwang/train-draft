@@ -203,7 +203,7 @@ class _StateSnapshots:
         replica_validation: str = "exact",
     ) -> Mapping[str, Any]:
         """Validate snapshot schema and replica agreement without restoring it."""
-        parameters, failure, fingerprints, task_records, policy = {}, None, {}, {}, None
+        parameters, failure, fingerprints, optimizer_records, policy = {}, None, {}, {}, None
         replicas = self._checkpoint_replicas
         sliced = self.sliced_plan
         plan_signature = None
@@ -215,14 +215,16 @@ class _StateSnapshots:
             parameters = self._validate_checkpoint(snapshot)
             plan_signature = snapshot.get("optimizer_task_plan")
             if collective and sliced is not None:
-                # The common ordered keys, shapes and group determine all
-                # intersections, even on a rank with no optimizer payload.
-                fields = [(key, parameters[key]["optimizer_plan_signature"], parameters[key]["optimizer"])
-                          for key in snapshot["optimizer_slices"]["order"]]
-                encoded = json.dumps((sliced.group, sliced.ranks, fields), sort_keys=True).encode()
-                plan_signature = ("sliced", hashlib.sha256(encoded).digest())
+                # The physical plan is global. Optimizer settings are local
+                # to a transfer and can differ across PP stages.
+                plan_signature = ("sliced", self.layout_plan.signature)
+                for transfer in sliced.for_rank(self.rank):
+                    fields = [(key, parameters[key]["optimizer_plan_signature"], parameters[key]["optimizer"])
+                              for bucket in transfer.buckets for key in bucket.keys]
+                    encoded = json.dumps(fields, sort_keys=True).encode()
+                    optimizer_records[transfer.stage, transfer.group] = hashlib.sha256(encoded).digest()
             for task_id, saved in (snapshot.get("optimizer_tasks", {}).items() if collective else ()):
-                task_records[task_id] = (saved["version"], saved["optimizer_step"], tuple(
+                optimizer_records[task_id] = (saved["version"], saved["optimizer_step"], tuple(
                     (name, _tensor_fingerprint(value)) for name, value in sorted(saved["states"].items()))
                     if replica_validation == "exact" else None)
             if collective and replicas and replica_validation == "exact":
@@ -242,7 +244,7 @@ class _StateSnapshots:
         if collective:
             packet = (None if failure is None else f"{type(failure).__name__}: {failure}",
                       {key: saved["version"] for key, saved in parameters.items()}, fingerprints,
-                      task_records, {key: saved["optimizer_step"] for key, saved in parameters.items()},
+                      optimizer_records, {key: saved["optimizer_step"] for key, saved in parameters.items()},
                       plan_signature, policy)
             # Coordinated snapshot validation: propagate local failures before
             # comparing replicas or allowing a caller to restore shared bytes.
@@ -262,6 +264,13 @@ class _StateSnapshots:
                     if versions.setdefault(key, version) != version:
                         raise ValueError("Snapshot replicas disagree on parameter versions")
             if sliced is not None:
+                if len(set(versions.values())) != 1:
+                    raise ValueError("Snapshot sliced optimizer versions disagree across pipeline stages")
+                for transfer in sliced.transfers:
+                    marker = transfer.stage, transfer.group
+                    recipes = [packets[rank][3].get(marker) for rank in transfer.ranks]
+                    if recipes[0] is None or any(recipe != recipes[0] for recipe in recipes[1:]):
+                        raise ValueError(f"Snapshot sliced optimizer recipes disagree for {marker}")
                 steps_by_key = {}
                 for rank in sliced.ranks:
                     for part in sliced.slices(rank):

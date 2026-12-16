@@ -256,7 +256,7 @@ class _OptimizerUpdates:
                                  entry.optimizer_step + 1))
             # Finish candidate calculation for every intersected key before
             # touching committed values. Each request keeps its own settings.
-            results = tuple(self._optimizer_math(("sliced", plan.group), tuple(requests), coefficient=coefficient))
+            results = tuple(self._optimizer_math(("sliced", self.rank), tuple(requests), coefficient=coefficient))
             ctx.retain(results)
             for part, request, (direction, states) in zip(parts, requests, results, strict=True):
                 entry = self.entries[part.key]

@@ -269,6 +269,9 @@ the default bucket partition. The planner checks interval coverage, replica
 values and update counts before writing training state. Independent slices
 of the same parameter can hold different values and must agree on their
 optimizer step. That count can lag the published weight version.
+When multiple [pipeline transfers](training_sharding.md#sliced-pipeline-execution)
+share a rank, each saved segment records its logical stage, group, order
+and width. The single-transfer format remains unchanged.
 
 ## Resharded restore
 
