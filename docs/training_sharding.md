@@ -6,7 +6,7 @@ and [optimizer tasks](optimizers.md#tp-task-execution). The
 [name resolver](optimizers.md#select-optimizers-by-logical-name) is available
 on today's store. [Field inspection](bucket_layout.md#inspect-field-coordinates)
 and [per-route shard collectives](communication_operations.md#equal-size-shard-collectives)
-are available independently. Internal AdamW paths combine transfers across
+are available independently. AdamW can combine transfers across
 [whole owners](#whole-owner-transfer) or [field slices](#sliced-adamw).
 Default optimizer assignments and checkpoint
 formats remain unchanged. The [migration plan](#migration-plan)
@@ -327,12 +327,16 @@ key and one element of the second. If a rank owns no valid elements, it
 still contributes its gradients, participates in RS and AG and receives
 the new weight version. It allocates no master or moments for that key.
 
-Pass the same internal `_sliced_group` name to `ParameterStore.from_plan`
-or `compile_training_preview`. The engine takes the cuts from the store.
+Set `optimizer_partition="sliced"` on `ParameterStore.from_plan` and use
+the same choice for `compile_training_preview`. The default `"bucket"`
+keeps whole owners. Both functions reject unknown values. The engine
+takes the cuts from the store. Rebuild storage to change the partition.
 Use one stage, the full replica group, resident FP32 fields on the compute
 device, direct AdamW and explicitly selected sum RS and AG. The whole-owner
-switch cannot be combined with sliced storage. Checkpointing this storage
-is blocked until the field-aware recovery milestone.
+switch cannot be combined with sliced storage. Explicit state memory
+limits in bytes must admit both the base layout and the resulting local
+fields. Use [resharded restore](checkpointing.md#sliced-optimizer-recovery)
+to redistribute a saved run.
 
 RS writes valid sums back into the corresponding gradient intervals.
 Statistics, clipping and optimizer math read only these intervals. AG
@@ -727,12 +731,13 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–3b have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+**Stages 0–3c have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
 [name selection](validation.md#stage-1-optimizer-selection),
 [field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives),
-[shared transfers](validation.md#stage-3a-whole-owner-transfer) and
-[sliced AdamW](validation.md#stage-3b-sliced-adamw).
-The next milestone is Stage 3c, restoring sliced optimizer state.
+[shared transfers](validation.md#stage-3a-whole-owner-transfer),
+[sliced AdamW](validation.md#stage-3b-sliced-adamw) and
+[checkpoint recovery](validation.md#stage-3c-sliced-recovery).
+The next milestone is Stage 3d, integrating sliced updates with PP and VPP.
 
 ```mermaid
 flowchart TD

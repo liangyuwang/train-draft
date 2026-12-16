@@ -248,7 +248,8 @@ class _OptimizerUpdates:
             requests = []
             for part in parts:
                 entry = self.entries[part.key]
-                if entry.master_version != version or entry.optimizer_step != version:
+                # Restored weights can have advanced through no-update phases.
+                if entry.master_version != version or not 0 <= entry.optimizer_step <= version:
                     raise RuntimeError(f"Stale sliced optimizer state for {part.key!r}")
                 config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                 requests.append((self.optimizer_gradient(part.key), entry.optimizer_state, config,

@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from math import prod
 
 from ....resharding.layout import Layout, Slot, TensorLayout
 from ....resharding.planner import plan_reshard
 from ...optimizers.adamw import AdamWOptimizer
+from ...state.field_coordinates import field_pieces
 from ..contracts import metadata_digest
 from ..tensor_references import TensorRead
-from .contracts import TensorAssembly
+from .contracts import TensorAssembly, TensorRegion
 
 
 def _by_identity(parameters):
@@ -66,12 +68,29 @@ def changed_partitions(source, target, source_ranks, target_ranks):
     return changed
 
 
-def _tensor_id(identity, field):
+def field_coordinates(marker, field, bounds=None):
+    """Flat optimizer fields stay inside their original TP-local region."""
+    identity, region = marker
     if field == "backing":
-        return ("weight", identity)
-    if field == "master":
-        return ("master_weight", identity)
-    return ("optimizer_state", identity, AdamWOptimizer.recipe, field)
+        return ("weight", identity), region
+    identifier = (("master_weight", identity) if field == "master" else
+                  ("optimizer_state", identity, AdamWOptimizer.recipe, field))
+    if bounds is None:
+        return identifier, region
+    return (*identifier, repr(region)), TensorRegion((prod(region.local_shape),), 0, (tuple(bounds),))
+
+
+def _flat_reads(reference, item):
+    """Translate a flat planner copy into DCP rectangles in the actual saved shape."""
+    start, length, offset = item.source_offset[0], item.extent[0], item.target_offset[0]
+    if len(reference.shape) == 1:
+        yield TensorRead(reference, (start,), (length,)), offset
+        return
+    # A whole tensor can be cut mid-row. Each box is contiguous in this
+    # unsharded local shape, so the target advances by its element count.
+    for piece in field_pieces(TensorRegion(reference.shape), start, start + length):
+        yield TensorRead(reference, piece.local_offset, piece.extent), offset
+        offset += prod(piece.extent)
 
 
 def source_layout(bindings):
@@ -84,7 +103,7 @@ def source_layout(bindings):
     return Layout(tuple(TensorLayout(key, *metadata[key], tuple(parts)) for key, parts in shards.items())), references
 
 
-def parameter_transfers(selected, entries, changed, rank):
+def parameter_transfers(selected, entries, changed, rank, *, sliced=False, target_slice=None):
     """Bind requested target fields to DCP rectangles and check their step counters."""
     destinations, targets = {}, defaultdict(list)
     groups = defaultdict(list)
@@ -93,20 +112,23 @@ def parameter_transfers(selected, entries, changed, rank):
         fields = ["backing"]
         if mapping["master_present"]:
             fields.append("master")
-            if identity in changed and "optimizer" in definition:
+            if (sliced or identity in changed) and "optimizer" in definition:
                 fields.extend(item["name"] for item in definition["optimizer"]["states"])
         for field in fields:
             slot = Slot(rank, f"{field}/{key}")
-            groups[_tensor_id(identity, field), region].append(slot)
-            destinations[slot] = (key, field, region.local_shape)
+            bounds, shape = None, region.local_shape
+            if sliced and field != "backing":
+                bounds = (0, prod(shape))
+                if target_slice is not None:
+                    bounds = target_slice["regions"][key]
+                    shape = (bounds[1] - bounds[0],)
+            groups[field_coordinates(marker, field, bounds)].append(slot)
+            destinations[slot] = (key, field, shape)
     for (tensor_id, region), slots in groups.items():
         targets[tensor_id].append(region.as_shard(slots))
     inputs, source_epochs = [], {}
-    for (identity, _), saved in selected.items():
-        fields = (saved["backing"], saved["master"])
-        if identity in changed:
-            fields += tuple(saved["optimizer_state"].values())
-        for field in fields:
+    for saved in selected.values():
+        for field in (saved["backing"], *saved["fields"]):
             if field.identity in targets:
                 ref = field.references[0]
                 inputs.append((field, {Slot(ref.rank, ref.slot): ref}))
@@ -118,9 +140,12 @@ def parameter_transfers(selected, entries, changed, rank):
     fragments, epochs = defaultdict(list), {}
     for item in plan.copies:
         reference = by_slot[item.source_slots[0]]
+        key, field, _ = destinations[item.target_slot]
+        if sliced and field != "backing":
+            fragments[item.target_slot].extend(_flat_reads(reference, item))
+            continue
         read = TensorRead(reference, item.source_offset, item.extent)
         fragments[item.target_slot].append((read, item.target_offset))
-        key, field, _ = destinations[item.target_slot]
         if field == "backing":
             # A target entry has exactly one epoch even if it joins several sources.
             epoch = source_epochs[reference]
@@ -140,7 +165,9 @@ def parameter_transfers(selected, entries, changed, rank):
     for key, (marker, _, mapping) in entries.items():
         fields = values[key]
         version, step = epochs[key]
-        if marker[0] in changed:
+        if target_slice is not None and not mapping["master_present"]:
+            step = 0
+        if sliced or marker[0] in changed:
             states = {name: fields[name] for name in ("first_moment", "second_moment") if name in fields}
         else:
             states = selected[marker]["optimizer_state"] if mapping["master_present"] else {}

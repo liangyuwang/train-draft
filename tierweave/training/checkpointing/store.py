@@ -50,8 +50,6 @@ class ParameterStoreState:
 
     def __init__(self, store: Any, *, parameter_shards: Mapping[str, ParameterShard] | None = None,
                  replica_validation: str = "exact") -> None:
-        if getattr(store, "sliced_plan", None) is not None:
-            raise ValueError("Sliced optimizer storage requires field-aware checkpoints")
         if type(replica_validation) is not str or replica_validation not in {"exact", "off"}:
             raise ValueError("replica_validation must be 'exact' or 'off'")
         self.store = store
@@ -137,6 +135,7 @@ class ParameterStoreState:
                                  "gradient_reduction": item.shard.gradient_reduction,
                                  **_coordinates(item.shard)} for item in task.shards]})
         parameters.sort(key=lambda value: value["id"])
+        sliced = getattr(store, "sliced_plan", None)
         layout_plan = None
         if store.layout_plan is not None:
             raw = store.layout_plan.to_dict()
@@ -145,9 +144,18 @@ class ParameterStoreState:
             layout_plan = {key: raw.get(key) for key in (
                 "groups", "buckets", "shards", "buffers", "rank_stages", "rank_hosts",
                 "hierarchies", "parameter_order", "parameter_layouts", "optimizer_plan")}
+            if sliced is not None:
+                # Compute buckets still name their original placement. Only
+                # the allocated optimizer fields change their physical owner.
+                layout_plan["shards"] = []
+                layout_plan["buffers"] = [
+                    buffer for buffer in raw["buffers"] if buffer["kind"] not in {"master", "state"}]
+                layout_plan["buffers"].extend(
+                    asdict(buffer) for rank in sliced.ranks for buffer in sliced.buffers(rank))
         return StateDescriptor(kind="tierweave.parameter_store", version=1,
             logical={"parameters": parameters, "optimizer_units": [units[key] for key in sorted(units)]},
             layout=_json_values({"rank": store.rank, "device_type": store.device.type,
+                **({"optimizer_slices": sliced.optimizer_slices(store.rank)} if sliced is not None else {}),
                 "parameters": mappings, "optimizer_tasks": task_mappings, "plan": layout_plan,
                 "packs": [pack.to_dict() for pack in store.parameter_layouts]}))
 

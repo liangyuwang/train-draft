@@ -34,6 +34,24 @@ def description(*shapes, size=2, capacity=160, device="cpu"):
 
 
 class SlicedPreviewTests(unittest.TestCase):
+    def test_partition_is_explicit_and_unknown_choices_do_not_fall_back(self):
+        model = description((5, 3))
+        self.assertEqual(compile_training_preview(model).plan_id,
+                         compile_training_preview(model, optimizer_partition="bucket").plan_id)
+        for invalid in ("", None, True, "slice", "auto"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "optimizer_partition"):
+                compile_training_preview(model, optimizer_partition=invalid)
+
+    def test_slicing_respects_limits_on_new_owners(self):
+        model = description((5, 3))
+        limits = {0: 95, 1: 180}
+        base = model.layout_plan
+        layout = plan_bucket_layout(base.parameters, base.groups, rank_stages={0: 0, 1: 0},
+                                    state_memory_limits=limits)
+        limits[0] = 96
+        with self.assertRaisesRegex(ValueError, "96 bytes on rank 0"):
+            compile_training_preview(replace(model, layout_plan=layout), optimizer_partition="sliced")
+
     def test_embedding_keeps_full_gradients_and_counts_only_local_optimizer_fields(self):
         original_import = builtins.__import__
 
@@ -45,7 +63,7 @@ class SlicedPreviewTests(unittest.TestCase):
         with patch("builtins.__import__", no_torch):
             model = description((65536, 4096), size=8, device="cuda", capacity=1152 * MIB)
             base = compile_training_preview(model).to_dict()["metadata"]
-            meta = compile_training_preview(model, _sliced_group=GROUP).to_dict()["metadata"]
+            meta = compile_training_preview(model, optimizer_partition="sliced").to_dict()["metadata"]
         self.assertNotIn("sliced_transfer", base)
         self.assertEqual(base["resources"][-1]["device_owner_master_bytes"], 1024 * MIB)
         transfer = meta["sliced_transfer"]
@@ -65,7 +83,7 @@ class SlicedPreviewTests(unittest.TestCase):
     def test_cross_key_intervals_match_physical_arenas_and_global_pieces(self):
         model = description((2, 3), (3, 3))
         report = compile_training_preview(model, config=EngineConfig(optimizer_window=1),
-                                          _sliced_group=GROUP).to_dict()
+                                          optimizer_partition="sliced").to_dict()
         meta = report["metadata"]
         transfer = meta["sliced_transfer"]
         self.assertEqual(transfer["wire_offsets"], {"w0": 0, "w1": 6})
@@ -86,13 +104,13 @@ class SlicedPreviewTests(unittest.TestCase):
             for phase in ("reduce", "publish"):
                 self.assertEqual(fields["update_orders"][f"{phase}/{bucket.id}"], transfer[f"{phase}_order"])
         with self.assertRaisesRegex(ValueError, "communication_temporary_bytes"):
-            compile_training_preview(description((5, 3), capacity=159), _sliced_group=GROUP)
+            compile_training_preview(description((5, 3), capacity=159), optimizer_partition="sliced")
         with self.assertRaisesRegex(ValueError, "only one"):
-            compile_training_preview(model, _whole_owner_group=GROUP, _sliced_group=GROUP)
+            compile_training_preview(model, _whole_owner_group=GROUP, optimizer_partition="sliced")
 
     def test_empty_rank_keeps_full_weight_and_participates_without_optimizer_storage(self):
         model = replace(description((1, 1)), include_field_map=False)
-        report = compile_training_preview(model, _sliced_group=GROUP).to_dict()
+        report = compile_training_preview(model, optimizer_partition="sliced").to_dict()
         meta = report["metadata"]
         self.assertNotIn("field_map", meta)
         self.assertEqual(meta["sliced_transfer"]["valid_elements_per_owner"], [1, 0])

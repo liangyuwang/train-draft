@@ -595,6 +595,7 @@ def plan_bucket_layout(
         parameter_layouts=parameter_layouts,
         optimizer_plan=optimizer_plan,
         optimizer_group_bytes=optimizer_group_bytes,
+        state_memory_limits=limits,
     )
 
 

@@ -38,7 +38,6 @@ def _compare(rank, groups, group, widths):
         StepBehavior, StepField, TrainingEngine,
     )
     from tierweave.training.adapters import FunctionalBlock
-    from tierweave.training.checkpointing import ParameterStoreState
     from tierweave.training.optimizers import RuntimeOptimizerConfig
     from tierweave.training.planning import plan_bucket_layout
 
@@ -65,15 +64,13 @@ def _compare(rank, groups, group, widths):
         "reduce_scatter": "torch_all_reduce_slice", "all_gather_into_tensor": "torch_all_gather_concat"}})
     initial = {key: value.detach().clone() for key, value in weights.items()}
     store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank, communicator=comm,
-                                     _sliced_group=group.name)
+                                     optimizer_partition="sliced")
     calls = (Invocation("layers", FunctionalBlock(deepcopy(model).to("meta"), {k: k for k in weights})),)
     with closing(store), TorchBackend("cpu", cpu_workers=2) as backend:
         executor = Executor(backend, capacities={"communication_temporary_bytes": 512})
         engine = TrainingEngine(store, calls, executor, communicator=comm,
             config=EngineConfig(check_finite=True, max_grad_norm=.05, optimizer_window=1),
             behavior=StepBehavior(runtime={"first.lr": StepField("float", .01)}))
-        with unittest.TestCase().assertRaisesRegex(ValueError, "field-aware"):
-            ParameterStoreState(store)
 
         def batch(member, step, micro):
             x = torch.arange(2 * widths[0], dtype=torch.float32).view(2, -1) / 7 + member + micro + .2 * step

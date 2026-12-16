@@ -46,7 +46,7 @@ from .optimizer_updates import _OptimizerUpdates
 from .optimizer_compilation import _OptimizerCompilation
 from .optimizer_tasks import _OptimizerTasks
 from .publication import _PublicationLifecycle
-from .sliced import SlicedPlan, plan_sliced
+from .sliced import SlicedPlan, plan_optimizer_partition
 from .snapshots import _StateSnapshots, _tensor_fingerprint
 
 
@@ -207,10 +207,12 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         shared_memory_backends: Mapping[str, SharedMemoryBackend] | None = None,
         optimizer_compile_options: Mapping[str, Any] | None = None,
         optimizer_matrix_batch_bytes: int = 0,
-        _sliced_group: str | None = None,
+        optimizer_partition: str = "bucket",
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
+        optimizer_partition="bucket" uses whole owners. "sliced" distributes
+        contiguous valid ranges of FP32 AdamW fields across the replica group.
         Initial FP32 masters are copied from the original CPU values, never
         reconstructed from rounded compute backing. Nonlocal values are ignored.
         The built-in POSIX provider supports single-host memory domains. Other
@@ -292,7 +294,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
 
         failure = None
         try:
-            store._sliced_plan = None if _sliced_group is None else plan_sliced(_sliced_group, plan)
+            store._sliced_plan = plan_optimizer_partition(optimizer_partition, plan)
             if store.sliced_plan is not None and rank not in store.sliced_plan.ranks:
                 raise ValueError("The store rank is not in the sliced replica group")
             store._set_optimizer_matrix_batch_bytes(optimizer_matrix_batch_bytes)

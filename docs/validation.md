@@ -1,5 +1,28 @@
 # Validation boundaries
 
+## Stage 3c sliced recovery
+
+On 2026-12-16, four disjoint unittest batches covered all 347 test
+modules on macOS arm64 with Python 3.11 and PyTorch 2.5.1 CPU.
+Of 3,185 tests, 3,134 passed and 51 were skipped.
+
+The [Gloo recovery test](../tests/test_sliced_checkpoint_gloo.py) saved a
+15-element weight and its sliced AdamW fields after the second update.
+With two ranks the next step matched uninterrupted training bit for bit.
+Explicit redistribution into one whole owner and three sliced owners
+matched the global reference on the same six examples, including both
+moments, loss, weights and the scheduled learning rate.
+
+[Negative checks](../tests/test_sliced_checkpoint_validation.py) rejected
+changed cuts, padding in persisted tensors, gaps, overlaps, conflicting
+update counts and unequal saved replicas before provider application.
+The planner also moved whole tensors into four slices, then into two,
+preserving an optimizer step below the weight version. An [asymmetric
+DCP read](../tests/test_checkpoint_reshard_io.py) checked that idle ranks
+can share the same top-level request schema. [Preview checks](../tests/test_sliced_preview.py)
+rejected insufficient state capacity on a newly selected owner.
+These checks cover CPU recovery with unchanged model-parallel regions.
+
 ## Stage 3b sliced AdamW
 
 On 2026-12-16, the [sliced path](training_sharding.md#sliced-adamw) ran

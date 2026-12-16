@@ -252,6 +252,24 @@ world size, task/ownership/pack layout and device placement as described by each
 provider. Layout changes require the explicit mode below; neither mode changes
 optimizer semantics automatically.
 
+## Sliced optimizer recovery
+
+The [sliced AdamW partition](training_sharding.md#sliced-adamw) uses store
+snapshot format 4. Each rank saves full compute weights and only its
+valid master and moment intervals. The descriptor and snapshot both record
+key order, group ranks, segment width and key-local bounds. Empty intervals
+carry no optimizer tensors. Wire padding never enters the snapshot.
+
+Load into newly allocated storage before constructing the engine. Default
+restore requires the original cuts. To change DP size or move between
+whole and sliced storage, supply explicit global `ParameterShard` identities
+on both sides and use `CheckpointManager.load(..., reshard=True)`. Keep the
+model-parallel regions fixed for this conversion. A one-rank target uses
+the default bucket partition. The planner checks interval coverage, replica
+values and update counts before writing training state. Independent slices
+of the same parameter can hold different values and must agree on their
+optimizer step. That count can lag the published weight version.
+
 ## Resharded restore
 
 Create the target groups, allocation plan and store first, using the desired DP

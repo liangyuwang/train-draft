@@ -470,6 +470,9 @@ class BucketLayoutPlan:
     parameter_layouts: tuple[ParameterPack, ...] = ()
     optimizer_plan: DistributedOptimizerPlan | None = None
     optimizer_group_bytes: int = DEFAULT_OPTIMIZER_GROUP_BYTES
+    # A later field partition can place state on a different rank. Retain
+    # explicit capacity limits without making them part of tensor identity.
+    state_memory_limits: Mapping[int, int] | None = None
     _region_index: Mapping[tuple[str, str, str | None], tuple[PersistentBufferSpec, ParameterRegion]] = field(
         init=False, repr=False, compare=False)
     _bucket_index: Mapping[str, BucketLayout] = field(init=False, repr=False, compare=False)
@@ -675,6 +678,15 @@ class BucketLayoutPlan:
                 raise ValueError("Distributed optimizer declarations must cover actual shard replicas")
         if state_bytes != expected_bytes:
             raise ValueError("Owner state accounting differs from the actual buffer capacities")
+        if self.state_memory_limits is not None:
+            limits = dict(self.state_memory_limits)
+            if set(limits) != ranks:
+                raise ValueError("State memory limits must cover exactly the participating global ranks")
+            for rank, limit in limits.items():
+                _integer(limit, "state memory limit")
+                if state_bytes[rank] > limit:
+                    raise ValueError(f"Owner state exceeds the memory limit on rank {rank}")
+            object.__setattr__(self, "state_memory_limits", MappingProxyType(limits))
         seconds = {rank: _seconds(value) for rank, value in self.seconds_by_rank.items()}
         object.__setattr__(self, "state_bytes_by_rank", MappingProxyType(state_bytes))
         object.__setattr__(self, "seconds_by_rank", MappingProxyType(seconds))

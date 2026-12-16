@@ -11,15 +11,15 @@ coordinates reads and distributed validation before the manager applies state.
 from __future__ import annotations
 
 from dataclasses import asdict
+from math import prod
 from typing import Any, Mapping, Sequence
 
-from ...optimizers.adamw import AdamWOptimizer
 from ..contracts import metadata_digest
 from .contracts import ReplicaCheck, StoreReshardPlan, TensorRegion
-from .transfers import changed_partitions, parameter_transfers
+from .transfers import changed_partitions, field_coordinates, parameter_transfers
 from .metadata import (
     catalogue_stores, catalogue_tasks, checked_tensor, checkpoint_backings, optimizer_unit_region, saved_optimizer_plan,
-    validate_source_snapshot,
+    sliced_layouts, validate_source_snapshot,
 )
 
 
@@ -49,6 +49,10 @@ def plan_store_reshard(
         [record["descriptor"] for record in source_records])
     target_parameters, target_units, target_ranks = catalogue_stores(target_descriptors)
     changed = changed_partitions(source_parameters, target_parameters, source_ranks, target_ranks)
+    source_slices, target_slices = sliced_layouts(source_ranks), sliced_layouts(target_ranks)
+    sliced = bool(source_slices or target_slices)
+    if sliced and changed:
+        raise ValueError("Restoring sliced optimizer fields requires unchanged TP parameter partitions")
     if metadata_digest(source_units) != metadata_digest(target_units):
         raise ValueError("Resharding cannot change optimizer mathematics or whole/head unit definitions")
     source_tasks, source_partition = catalogue_tasks(source_ranks, source_units)
@@ -62,6 +66,7 @@ def plan_store_reshard(
     ranked_records = ((r["descriptor"]["layout"]["rank"], r) for r in source_records)
     backings = {marker: field for marker, field, _ in checkpoint_backings(ranked_records, source_ranks)}
     saved_parameters, saved_tasks, source_plans = {}, {}, {}
+    intervals = {}
     for record in source_records:
         descriptor, state = record["descriptor"], record["state"]
         source_rank = descriptor["layout"]["rank"]
@@ -88,16 +93,24 @@ def plan_store_reshard(
                 raise ValueError("Checkpoint source master ownership differs from its descriptor")
             if set(saved["optimizer_state"]) != set(mapping["local_state_names"]):
                 raise ValueError("Checkpoint source optimizer state names differ from its descriptor")
+            bounds = source_slices[source_rank]["regions"][key] if source_slices else None
+            if sliced and (saved["optimizer_step"] > saved["version"] or
+                           (source_slices and bounds is None and saved["optimizer_step"] != 0)):
+                raise ValueError(f"Checkpoint sliced optimizer step is invalid for {key!r}")
             if saved["master"] is not None:
-                checked_tensor(saved["master"], rank=source_rank, shape=marker[1].local_shape,
+                shape = (bounds[1] - bounds[0],) if bounds else marker[1].local_shape
+                checked_tensor(saved["master"], rank=source_rank, shape=shape,
                         dtype="float32", label="master weight")
+                if bounds:
+                    intervals[saved["master"]] = tuple(bounds)
                 expected = {} if "optimizer_unit" in definition else {
                     item["name"]: item for item in optimizer["states"]}
                 if set(saved["optimizer_state"]) != set(expected):
                     raise ValueError("Checkpoint source authoritative optimizer state is incomplete")
                 for name, spec in expected.items():
                     checked_tensor(saved["optimizer_state"][name], rank=source_rank,
-                            shape=tuple(spec["shape"]), dtype=spec["dtype"], label=f"optimizer {name}")
+                            shape=shape if bounds else tuple(spec["shape"]),
+                            dtype=spec["dtype"], label=f"optimizer {name}")
             elif saved["optimizer_state"]:
                 raise ValueError("Checkpoint source nonowner contains optimizer state")
             saved_parameters.setdefault(marker, []).append(saved)
@@ -131,21 +144,27 @@ def plan_store_reshard(
             raise ValueError(f"Checkpoint is missing an authoritative master for {identity!r}")
         version = _equal([item["version"] for item in copies], f"parameter version {identity}")
         step = _equal([item["optimizer_step"] for item in owners], f"optimizer step {identity}")
-        values = {"version": version, "optimizer_step": step,
-                  "backing": backings[marker],
-                  "master": candidates(("master_weight", identity), region, [item["master"] for item in owners]),
-                  "optimizer_state": {}}
+        values = {"version": version, "optimizer_step": step, "backing": backings[marker],
+                  "fields": [], "optimizer_state": {}}
         names = _equal([tuple(sorted(item["optimizer_state"])) for item in owners], f"optimizer state names {identity}")
-        for name in names:
-            refs = [item["optimizer_state"][name] for item in owners]
-            if identity in changed:
-                tensor_id = ("optimizer_state", identity, AdamWOptimizer.recipe, name)
-                field = candidates(tensor_id, region, refs)
-            else:
-                # Factored or scalar fields occupy their own mathematical tensor.
-                tensor_id = ("parameter_optimizer", identity, repr(region), name)
-                field = candidates(tensor_id, TensorRegion(refs[0].shape), refs).references[0]
-            values["optimizer_state"][name] = field
+        # Only owners of the same interval are replicas. Whole source fields
+        # use a single flat interval when the target splits them.
+        if source_slices:
+            parts = [(intervals[item["master"]], (item,)) for item in owners]
+        else:
+            parts = [((0, prod(region.local_shape)) if sliced else None, owners)]
+        for bounds, replicas in parts:
+            values["fields"].append(candidates(*field_coordinates(marker, "master", bounds),
+                                               [item["master"] for item in replicas]))
+            for name in names:
+                refs = [item["optimizer_state"][name] for item in replicas]
+                if sliced or identity in changed:
+                    values["fields"].append(candidates(*field_coordinates(marker, name, bounds), refs))
+                else:
+                    # Factored or scalar fields occupy their own mathematical tensor.
+                    tensor_id = ("parameter_optimizer", identity, repr(region), name)
+                    check = candidates(tensor_id, TensorRegion(refs[0].shape), refs)
+                    values["optimizer_state"][name] = check.references[0]
         selected_parameters[marker] = values
     task_markers = {tid: (task["logical_unit"], optimizer_unit_region(target_units[task["logical_unit"]], task))
                     for tid, task in target_ranks[rank][1].items() if task["host_rank"] == rank}
@@ -174,14 +193,17 @@ def plan_store_reshard(
             if (parameter["version"], parameter["optimizer_step"]) != (saved["version"], saved["optimizer_step"]):
                 raise ValueError("Checkpoint optimizer unit and master versions/steps disagree")
 
-    local_parameters = parameter_transfers(selected_parameters, target_ranks[rank][0], changed, rank)
+    target_slice = target_slices.get(rank)
+    local_parameters = parameter_transfers(selected_parameters, target_ranks[rank][0], changed, rank,
+                                          sliced=sliced, target_slice=target_slice)
     store = target.store
     with store.lock:
         store.weights.require_drained()
         store._require_optimizer_tasks_drained()
         ownership = store._checkpoint_optimizer_ownership()
-        template = {"format_version": 3 if store.optimizer_plan is not None else (2 if ownership else 1),
-                    "rank": rank, "parameters": {}}
+        template = {"format_version": store._snapshot_format(ownership), "rank": rank, "parameters": {}}
+        if target_slice is not None:
+            template["optimizer_slices"] = target_slice
         if ownership:
             template["optimizer_ownership"] = ownership
         for key, entry in store.entries.items():

@@ -393,7 +393,7 @@ def _read_planner(requests: Mapping[str, TensorRead]) -> Any:
             return LoadPlan(items)
 
         def resolve_tensor(self, read_item):
-            return self.state_dict[read_item.dest_index.fqn]
+            return self.state_dict["reads"][read_item.dest_index.fqn]
 
     return SelectivePlanner()
 
@@ -403,7 +403,9 @@ def load_reads(staging: _ReadStaging, *, process_group: Any = None) -> dict[str,
     import torch.distributed.checkpoint as dcp
 
     try:
-        dcp.load(staging.state, storage_reader=staging.reader, process_group=process_group,
+        # DCP requires matching top-level keys. The selective planner owns the
+        # rank-local fragments, including an empty mapping on idle readers.
+        dcp.load({"reads": staging.state}, storage_reader=staging.reader, process_group=process_group,
                  planner=_read_planner(staging.requests))
         return staging.state
     except (Exception, dcp.CheckpointException) as error:

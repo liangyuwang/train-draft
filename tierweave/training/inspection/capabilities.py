@@ -125,10 +125,11 @@ _CAPABILITIES = CapabilityCatalog((
         conditions=("One stage and one replica group covering all ranks, with every field on the compute device.",
                     "Use explicit collective bindings and budget the padded transfers.",
                     "Only valid slices participate in statistics and updates. Empty owners still communicate."),
-        limitations=("Internal update path only. Sliced checkpoint recovery is a separate milestone.",
+        limitations=("Sliced redistribution keeps model-parallel parameter regions fixed.",
                      "GPU execution and performance require separate validation."),
         evidence=(_tests("tests/test_sliced_preview.py") + _tests("tests/test_sliced_adamw_gloo.py")
-                  + _tests("tests/test_parallel_training_observer.py")),
+                  + _tests("tests/test_parallel_training_observer.py")
+                  + _tests("tests/test_sliced_checkpoint_gloo.py") + _tests("tests/test_sliced_checkpoint_validation.py")),
     ),
     CapabilitySpec(
         "training.optimizer_policy", "implemented",

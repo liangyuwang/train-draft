@@ -35,7 +35,7 @@ class ParallelTrainingObserverTests(unittest.TestCase):
         layout = plan_bucket_layout(params, (group,), rank_stages={0: 0, 1: 0})
         specs = {key: ParameterSpec(key, residency=Residency.RESIDENT, optimizer=OptimizerConfig(kind="adamw"),
                                     **fields) for key in shards}
-        store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank, _sliced_group=group.name)
+        store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank, optimizer_partition="sliced")
         self.addCleanup(store.close)
         # Seed a drained second publication with distinct fields. Arithmetic
         # and actual publication are tested separately in the Gloo run.

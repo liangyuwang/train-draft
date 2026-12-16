@@ -15,6 +15,7 @@ replica selection and live-store restoration belong to other modules.
 """
 from __future__ import annotations
 
+from math import prod
 from typing import Any, Mapping, Sequence
 
 from ....core.parameter_sharding import ParameterShard
@@ -27,6 +28,7 @@ from ...optimizers.distributed import (
 from ...optimizers.units import OptimizerUnitLayout
 from ...optimizers.registry import get_optimizer
 from ...optimizers.runtime import RuntimeOptimizerConfig
+from ...state.sliced import optimizer_slices
 from ..contracts import metadata_digest
 from ..tensor_references import TensorReference
 from .contracts import ReplicaCheck, TensorRegion
@@ -133,6 +135,47 @@ def validate_partitions(parameters: Mapping[tuple[str, TensorRegion], Any]) -> N
             raise ValueError(f"Checkpoint parameter {identity!r} has missing TP/EP shard regions")
 
 
+def sliced_layouts(ranks):
+    """Reconstruct the rank cuts from the ordered, unpadded parameters on each side."""
+    layouts = {rank: descriptor["layout"] for rank, (_, _, descriptor) in ranks.items()
+               if "optimizer_slices" in descriptor["layout"]}
+    if not layouts:
+        return {}
+    first = next(iter(layouts.values()))
+    plan = first["plan"]
+    if layouts.keys() != ranks.keys() or not plan or not plan["buckets"]:
+        raise ValueError("Checkpoint sliced layout is missing participants or buckets")
+    group = plan["buckets"][0]["group"]
+    members = next((tuple(g["ranks"]) for g in plan["groups"] if g["name"] == group), ())
+    order = [key for bucket in plan["buckets"] for key in bucket["keys"]]
+    if (len(members) < 2 or len(members) != len(ranks) or set(members) != ranks.keys()
+            or any(type(rank) is not int for rank in members)
+            or any(bucket["group"] != group or bucket.get("optimizer_owners") for bucket in plan["buckets"])
+            or plan.get("optimizer_plan") is not None or order != plan["parameter_order"]
+            or len(set(order)) != len(order)):
+        raise ValueError("Checkpoint sliced layout requires one complete replica group and ordered keys")
+    result = {}
+    markers = {key: item[0] for key, item in ranks[members[0]][0].items()}
+    if markers.keys() != set(order) or len(set(markers.values())) != len(order):
+        raise ValueError("Checkpoint sliced layout must identify each parameter region once")
+    lengths = {key: prod(markers[key][1].local_shape) for key in order}
+    for rank, layout in layouts.items():
+        entries = ranks[rank][0]
+        if layout["plan"] != plan or {key: item[0] for key, item in entries.items()} != markers:
+            raise ValueError("Checkpoint sliced replicas disagree on layout or parameter identities")
+        expected = optimizer_slices(group, members, lengths, rank)
+        if metadata_digest(layout["optimizer_slices"]) != metadata_digest(expected):
+            raise ValueError("Checkpoint sliced regions differ from the complete, unpadded rank partition")
+        for key, (_, definition, mapping) in entries.items():
+            present = expected["regions"][key] is not None
+            names = {"first_moment", "second_moment"} if present else set()
+            if (mapping["master_present"] is not present or set(mapping["local_state_names"]) != names
+                    or definition.get("optimizer", {}).get("config", {}).get("kind") != "adamw"):
+                raise ValueError(f"Checkpoint sliced AdamW field ownership differs for {key!r}")
+        result[rank] = expected
+    return result
+
+
 def checked_tensor(value, *, rank, shape, dtype, label):
     if (not isinstance(value, TensorReference) or value.rank != rank
             or value.shape != shape or value.dtype != dtype):
@@ -147,7 +190,7 @@ def checkpoint_backings(rank_records, ranks, *, step=None):
         state = record["state"]
         entries = ranks[rank][0]
         if (record["descriptor"]["layout"]["rank"] != rank or type(state["rank"]) is not int or state["rank"] != rank
-                or type(state["format_version"]) is not int or state["format_version"] not in (1, 2, 3)
+                or type(state["format_version"]) is not int or state["format_version"] not in (1, 2, 3, 4)
                 or set(state["parameters"]) != set(entries)):
             raise ValueError("Checkpoint weight keys, format or rank differ from the saved descriptor")
         for key, (marker, definition, _) in entries.items():
@@ -247,7 +290,10 @@ def validate_source_snapshot(state: Mapping[str, Any], descriptor: Mapping[str, 
                 (item["group"]["name"], item["group"]["kind"],
                  tuple(item["group"]["ranks"]), item["owner_rank"]) for item in owners))
             ownership.update({key: declaration for key in bucket["keys"] if key in entries})
-    expected_version = 3 if optimizer_plan is not None else (2 if ownership else 1)
+    slices = descriptor["layout"].get("optimizer_slices")
+    if metadata_digest(state.get("optimizer_slices")) != metadata_digest(slices):
+        raise ValueError("Checkpoint sliced optimizer geometry differs from its descriptor")
+    expected_version = 4 if slices is not None else 3 if optimizer_plan is not None else (2 if ownership else 1)
     if state.get("format_version") != expected_version:
         raise ValueError("Checkpoint source snapshot format differs from its layout")
     if metadata_digest(state.get("optimizer_ownership", {})) != metadata_digest(ownership):
@@ -295,4 +341,4 @@ def validate_source_snapshot(state: Mapping[str, Any], descriptor: Mapping[str, 
 
 
 __all__ = ("parameter_region", "optimizer_unit_region", "catalogue_stores", "catalogue_tasks",
-           "validate_partitions", "saved_optimizer_plan", "validate_source_snapshot")
+           "validate_partitions", "saved_optimizer_plan", "validate_source_snapshot", "sliced_layouts")

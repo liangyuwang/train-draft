@@ -408,6 +408,12 @@ preview, multiple bucket IDs resolve to the same reduction and publication
 ordinals. Read `metadata.whole_owner_transfer.wire_offsets` for key offsets
 within that combined payload.
 
+`ParameterStore.from_plan` and `compile_training_preview` accept the keyword
+`optimizer_partition`. The default string `"bucket"` keeps whole owners.
+`"sliced"` selects [sliced AdamW](training_sharding.md#sliced-adamw) at
+allocation or preview time. See [recovery](checkpointing.md#sliced-optimizer-recovery)
+for changing that choice at a checkpoint boundary.
+
 `plan_id` is a canonical SHA256 of the versioned declared plan. Identical metadata
 produces the same identifier; it does not identify executable kernels or prove
 numerical equivalence. `to_dict()` returns an independent copy; `to_json()`

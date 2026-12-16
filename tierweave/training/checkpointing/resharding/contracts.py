@@ -46,7 +46,9 @@ class TensorAssembly:
 
     shape: tuple[int, ...]
     dtype: str
-    fragments: tuple[tuple[TensorRead, tuple[int, ...]], ...]
+    # A tuple locates a rectangle. An integer locates a contiguous range
+    # in the flattened target when source and target tensor ranks differ.
+    fragments: tuple[tuple[TensorRead, tuple[int, ...] | int], ...]
 
     @property
     def nbytes(self) -> int:

@@ -37,6 +37,11 @@ and rectangular reads; [dcp_backend.py](../dcp_backend.py) executes I/O. The las
 two stay in the parent package because storage references and DCP requests are
 shared I/O concepts. The planner does not own DCP storage layout or group lifetime.
 
+For [sliced AdamW](../../../../docs/checkpointing.md#sliced-optimizer-recovery),
+`metadata.py` reconstructs legal intervals from the ordered keys, the
+planner matches counts at parameter granularity, and `transfers.py` binds
+each optimizer field independently of the full compute-weight rectangles.
+
 The restore supports DP/world-size changes, optimizer owner/copy changes,
 task relocation and store-key/packing changes. Direct AdamW parameters have an
 explicit rule covering their backing, FP32 master, first moment and second

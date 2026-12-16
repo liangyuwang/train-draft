@@ -1,8 +1,8 @@
 # Configurable ZeRO-1 sharding scope
 
-This page describes the implemented whole-parameter policy. The
-[training sharding proposal](training_sharding.md) covers finer update
-partitions, sharded model weights and the optimizer refactor.
+This page describes the default whole-parameter policy. The explicit
+[`optimizer_partition="sliced"`](training_sharding.md#sliced-adamw)
+option divides AdamW fields within a registered key.
 
 `plan_bucket_layout(..., optimizer_shard_groups=...)` chooses how far optimizer
 state is sharded within each parameter replica group. The default assigns one

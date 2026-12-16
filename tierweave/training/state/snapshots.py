@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict
 import ctypes
 import hashlib
+import json
 from typing import Any, Mapping
 
 from ...runtime.weights import Residency
@@ -30,14 +31,17 @@ class _StateSnapshots:
 
     def _checkpoint_optimizer_ownership(self) -> dict[str, Any]:
         """Global state-copy identities for local parameters, without native handles."""
-        if self.sliced_plan is not None:
-            raise ValueError("Sliced optimizer storage requires field-aware checkpoints")
         return {
             key: (bucket.owner_rank, tuple(
                 (item.group.name, item.group.kind, item.group.ranks, item.owner_rank)
                 for item in bucket.optimizer_owners))
             for bucket in self.buckets.values() if bucket.optimizer_owners for key in bucket.keys
         }
+
+    def _snapshot_format(self, ownership: Mapping[str, Any]) -> int:
+        if self.sliced_plan is not None:
+            return 4
+        return 3 if self.optimizer_plan is not None else (2 if ownership else 1)
 
     def _parameter_optimizer_signature(self, key: str) -> Any:
         entry = self.entries[key]
@@ -105,6 +109,13 @@ class _StateSnapshots:
             ):
                 raise RuntimeError("Checkpoint cannot contain an uncommitted weight publication")
             ownership = self._checkpoint_optimizer_ownership()
+            sliced = self.sliced_plan
+            if sliced is not None and any(
+                entry.version != self._sliced_version or type(entry.optimizer_step) is not int
+                or not 0 <= entry.optimizer_step <= (entry.version if entry.master is not None else 0)
+                for entry in self.entries.values()
+            ):
+                raise RuntimeError("Cannot checkpoint inconsistent sliced optimizer epochs")
             if self.optimizer_plan is not None:
                 for state in self.optimizer_unit_states.values():
                     for shard in state.task.shards:
@@ -118,7 +129,8 @@ class _StateSnapshots:
             # snapshot boundary, never as a side effect of a weight read.
             self.weights.materialize_backing()
             return {
-                "format_version": 3 if self.optimizer_plan is not None else (2 if ownership else 1),
+                "format_version": self._snapshot_format(ownership),
+                **({"optimizer_slices": sliced.optimizer_slices(self.rank)} if sliced is not None else {}),
                 **({"optimizer_ownership": ownership} if ownership else {}),
                 **({"optimizer_task_plan": self.optimizer_plan.signature,
                     "optimizer_tasks": self._checkpoint_task_states()} if self.optimizer_plan is not None else {}),
@@ -193,12 +205,22 @@ class _StateSnapshots:
         """Validate snapshot schema and replica agreement without restoring it."""
         parameters, failure, fingerprints, task_records, policy = {}, None, {}, {}, None
         replicas = self._checkpoint_replicas
+        sliced = self.sliced_plan
+        plan_signature = None
         collective = collective and self._checkpoint_uses_collectives()
         try:
             if type(replica_validation) is not str or replica_validation not in {"exact", "off"}:
                 raise ValueError("replica_validation must be 'exact' or 'off'")
             policy = replica_validation
             parameters = self._validate_checkpoint(snapshot)
+            plan_signature = snapshot.get("optimizer_task_plan")
+            if collective and sliced is not None:
+                # The common ordered keys, shapes and group determine all
+                # intersections, even on a rank with no optimizer payload.
+                fields = [(key, parameters[key]["optimizer_plan_signature"], parameters[key]["optimizer"])
+                          for key in snapshot["optimizer_slices"]["order"]]
+                encoded = json.dumps((sliced.group, sliced.ranks, fields), sort_keys=True).encode()
+                plan_signature = ("sliced", hashlib.sha256(encoded).digest())
             for task_id, saved in (snapshot.get("optimizer_tasks", {}).items() if collective else ()):
                 task_records[task_id] = (saved["version"], saved["optimizer_step"], tuple(
                     (name, _tensor_fingerprint(value)) for name, value in sorted(saved["states"].items()))
@@ -221,8 +243,7 @@ class _StateSnapshots:
             packet = (None if failure is None else f"{type(failure).__name__}: {failure}",
                       {key: saved["version"] for key, saved in parameters.items()}, fingerprints,
                       task_records, {key: saved["optimizer_step"] for key, saved in parameters.items()},
-                      snapshot.get("optimizer_task_plan") if isinstance(snapshot, Mapping) else None,
-                      policy)
+                      plan_signature, policy)
             # Coordinated snapshot validation: propagate local failures before
             # comparing replicas or allowing a caller to restore shared bytes.
             packets = self._communicator.groups.exchange_cpu_metadata(packet)
@@ -232,25 +253,37 @@ class _StateSnapshots:
             if any(packet[6] != packets[0][6] for packet in packets[1:]):
                 raise ValueError("Snapshot replica validation policies disagree across ranks")
             if any(packet[5] != packets[0][5] for packet in packets[1:]):
+                if sliced is not None:
+                    raise ValueError("Snapshot sliced optimizer plans disagree across ranks")
                 raise ValueError("Snapshot optimizer task plans disagree across ranks")
             versions = {}
             for _, saved_versions, _, _, _, _, _ in packets:
                 for key, version in saved_versions.items():
                     if versions.setdefault(key, version) != version:
                         raise ValueError("Snapshot replicas disagree on parameter versions")
+            if sliced is not None:
+                steps_by_key = {}
+                for rank in sliced.ranks:
+                    for part in sliced.slices(rank):
+                        step = packets[rank][4][part.key]
+                        if steps_by_key.setdefault(part.key, step) != step:
+                            raise ValueError(f"Snapshot sliced optimizer steps disagree for {part.key}")
             if replicas:
                 for bucket in self.layout_plan.buckets:
                     if bucket.group not in replicas:
                         continue
                     for key in bucket.keys:
-                        steps = [packets[rank][4][key] for rank in bucket.owner_ranks]
-                        if any(value != steps[0] for value in steps[1:]):
-                            raise ValueError(f"Snapshot optimizer steps disagree for {key}")
+                        if sliced is None:
+                            steps = [packets[rank][4][key] for rank in bucket.owner_ranks]
+                            if any(value != steps[0] for value in steps[1:]):
+                                raise ValueError(f"Snapshot optimizer steps disagree for {key}")
                         if replica_validation == "off":
                             continue
                         backings = [packets[rank][2][key][0] for rank in replicas[bucket.group]]
                         if any(value != backings[0] for value in backings[1:]):
                             raise ValueError(f"Snapshot replicas disagree on parameter backing for {key}")
+                        if sliced is not None:
+                            continue
                         states = [packets[rank][2][key][1] for rank in bucket.owner_ranks]
                         if any(value != states[0] for value in states[1:]):
                             raise ValueError(f"Snapshot optimizer state replicas disagree for {key}")
@@ -282,7 +315,8 @@ class _StateSnapshots:
         Replicated optimizer layouts use schema v2 with explicit shard
         memberships and owner identities.
         Distributed optimizer tasks use v3, including full host states and the
-        exact task/transport plan. Legacy layouts retain the v1 schema.
+        exact task/transport plan. Sliced AdamW uses v4 with valid key-local
+        intervals and no padding. Legacy layouts retain the v1 schema.
         ``replica_validation="off"`` permits different replica tensor values
         while retaining all structure, version and optimizer-step checks.
         """
@@ -304,12 +338,15 @@ class _StateSnapshots:
                     entry.master.copy_(saved["master"])
                 for name, tensor in entry.optimizer_state.items():
                     tensor.copy_(saved["optimizer_state"][name])
-                entry.master_version = saved["version"]
+                entry.master_version = (0 if self.sliced_plan is not None and entry.master is None
+                                        else saved["version"])
                 entry.optimizer_step = saved["optimizer_step"]
                 if key not in self._gradient_arenas:
                     entry.gradient.zero_()
-                if key in self._owner_reduced_gradients:
+                if self.sliced_plan is None and key in self._owner_reduced_gradients:
                     self._owner_reduced_gradients[key].zero_()
+            if self.sliced_plan is not None:
+                self._sliced_version = next(iter(parameters.values()))["version"]
             for task_id, state in self.optimizer_unit_states.items():
                 saved = checkpoint["optimizer_tasks"][task_id]
                 for name, target in state.states.items():
@@ -346,9 +383,18 @@ class _StateSnapshots:
         if not isinstance(checkpoint, Mapping):
             raise ValueError("Checkpoint parameter store state must be a mapping")
         ownership = self._checkpoint_optimizer_ownership()
-        if (checkpoint.get("format_version") != (3 if self.optimizer_plan is not None else (2 if ownership else 1))
+        if (checkpoint.get("format_version") != self._snapshot_format(ownership)
                 or checkpoint.get("rank") != self.rank):
             raise ValueError("Checkpoint format or rank does not match")
+        sliced = self.sliced_plan
+        if sliced is not None or "optimizer_slices" in checkpoint:
+            # JSON distinguishes booleans and floating point values from
+            # integer coordinates, unlike ordinary Python sequence equality.
+            if (sliced is None or type(checkpoint.get("rank")) is not int
+                    or type(checkpoint.get("format_version")) is not int
+                    or json.dumps(checkpoint.get("optimizer_slices"), sort_keys=True)
+                    != json.dumps(sliced.optimizer_slices(self.rank), sort_keys=True)):
+                raise ValueError("Checkpoint sliced optimizer geometry changed")
         if checkpoint.get("optimizer_ownership", {}) != ownership:
             raise ValueError("Checkpoint optimizer shard groups or owners changed")
         parameters = checkpoint.get("parameters", {})
@@ -357,13 +403,17 @@ class _StateSnapshots:
         # Validate everything before changing any authoritative state.
         for key, entry in self.entries.items():
             saved = parameters[key]
+            if sliced is not None and (not isinstance(saved, Mapping)
+                                       or type(saved.get("owner_rank")) is not int
+                                       or not isinstance(saved.get("optimizer_state"), Mapping)):
+                raise ValueError(f"Invalid sliced optimizer record for {key}")
             if saved["owner_rank"] != entry.spec.owner_rank:
                 raise ValueError(f"Optimizer ownership changed for {key}")
             if saved["optimizer"] != asdict(entry.spec.optimizer):
                 raise ValueError(f"Optimizer configuration changed for {key}")
             # Older v1 checkpoints have no phase metadata. New checkpoints
             # also reject changed algorithm recipes or state/phase layouts.
-            if ("optimizer_plan_signature" in saved and saved["optimizer_plan_signature"]
+            if ((sliced is not None or "optimizer_plan_signature" in saved) and saved.get("optimizer_plan_signature")
                     != self._parameter_optimizer_signature(key)):
                 raise ValueError(f"Optimizer implementation plan changed for {key}")
             if (isinstance(saved["version"], bool) or not isinstance(saved["version"], int)
@@ -372,6 +422,8 @@ class _StateSnapshots:
             if (isinstance(saved["optimizer_step"], bool) or not isinstance(saved["optimizer_step"], int)
                     or saved["optimizer_step"] < 0):
                 raise ValueError("Optimizer steps must be nonnegative integers")
+            if sliced is not None and saved["optimizer_step"] > (saved["version"] if entry.master is not None else 0):
+                raise ValueError(f"Invalid sliced optimizer step for {key}")
             tensors = [(saved["backing"], entry.backing)]
             if (saved["master"] is None) != (entry.master is None):
                 raise ValueError(f"Master state ownership mismatch for {key}")
@@ -385,10 +437,14 @@ class _StateSnapshots:
                         or source.shape != target.shape or source.dtype != target.dtype
                         or source.layout != target.layout):
                     raise ValueError(f"Checkpoint tensor shape, dtype, device, or layout mismatch for {key}")
-        for bucket in self.buckets.values():
-            versions = {parameters[key]["version"] for key in bucket.keys}
-            steps = {parameters[key]["optimizer_step"] for key in bucket.keys}
-            if len(versions) != 1 or len(steps) != 1:
-                raise ValueError("Checkpoint bucket members must have matching versions and optimizer steps")
+        if sliced is not None:
+            if len({saved["version"] for saved in parameters.values()}) != 1:
+                raise ValueError("Checkpoint sliced optimizer versions disagree")
+        else:
+            for bucket in self.buckets.values():
+                versions = {parameters[key]["version"] for key in bucket.keys}
+                steps = {parameters[key]["optimizer_step"] for key in bucket.keys}
+                if len(versions) != 1 or len(steps) != 1:
+                    raise ValueError("Checkpoint bucket members must have matching versions and optimizer steps")
         self._validate_task_checkpoint(checkpoint)
         return parameters

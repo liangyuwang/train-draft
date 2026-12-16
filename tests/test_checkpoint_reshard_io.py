@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import warnings
 
 from tierweave.training.checkpointing import dcp_backend
 from tierweave.training.checkpointing.contracts import CheckpointError
@@ -31,8 +32,10 @@ def _read_worker(rank, rendezvous, directory):
         assert set(sources) == {0, 1, 2}
         request = ({"from_old_rank_two": TensorRead(sources[2]["weight"], (1, 2), (2, 3))}
                    if rank == 0 else {})
-        loaded = dcp_backend.load_reads(dcp_backend.prepare_reads(catalogue, request),
-                                       process_group=dist.group.WORLD)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="Detected mismatched keys in state dict")
+            loaded = dcp_backend.load_reads(dcp_backend.prepare_reads(catalogue, request),
+                                            process_group=dist.group.WORLD)
         if rank == 0:
             expected = (torch.arange(20).reshape(4, 5) + 200)[1:3, 2:5]
             torch.testing.assert_close(loaded["from_old_rank_two"], expected, rtol=0, atol=0)

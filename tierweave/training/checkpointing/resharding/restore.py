@@ -7,6 +7,7 @@ state. No provider is applied until all ranks validate every staged state.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import prod
 from typing import Any
 
 from .. import dcp_backend
@@ -65,8 +66,12 @@ def _read(manager: Any, catalogue: Any, references: tuple[TensorReference | Tens
                 for part, (read, origin) in enumerate(reference.fragments):
                     part_key = f"{key}_{part}"
                     requests[part_key] = read
-                    slices = tuple(slice(start, start + size) for start, size in zip(origin, read.lengths))
-                    destinations[part_key] = output[slices]
+                    if isinstance(origin, int):
+                        flat = output.view(-1).narrow(0, origin, prod(read.lengths))
+                        destinations[part_key] = flat.view(read.lengths)
+                    else:
+                        slices = tuple(slice(start, start + size) for start, size in zip(origin, read.lengths))
+                        destinations[part_key] = output[slices]
             else:
                 requests[key] = TensorRead(reference)
         staging = dcp_backend.prepare_reads(catalogue, requests, destinations=destinations)

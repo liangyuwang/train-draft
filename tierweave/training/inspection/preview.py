@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from collections.abc import Sequence
 import math
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import Any, Mapping
 
 from ...compiler.preview import ExecutionPlanPreview, describe_execution_plan
 from ..adapters.contracts import BlockCommunication, BlockPlan, Invocation
@@ -37,14 +37,13 @@ from ..compilation.contracts import Microbatch
 from ..pipeline.config import PipelineConfig
 from ..engine.engine import TrainingEngine
 from ..optimizers import OptimizerConfig, get_optimizer
+from ..state.sliced import SlicedPlan, plan_optimizer_partition
 from ..state.store import ParameterSpec
 from ..state.buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
 from ..policy.precision import resolve_invocation_precision
 from ..pipeline.schedules import make_interleaved_1f1b_schedule
 from ..compilation.validation import validate_optimizer_ownership
 
-if TYPE_CHECKING:
-    from ..state.sliced import SlicedPlan
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -715,7 +714,7 @@ def compile_training_preview(
     description: TrainingDescription, *, config: EngineConfig = EngineConfig(),
     max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
     _whole_owner_group: str | None = None,
-    _sliced_group: str | None = None,
+    optimizer_partition: str = "bucket",
 ) -> ExecutionPlanPreview:
     """Compile all ranks through TrainingEngine and return inert inspection data.
 
@@ -732,15 +731,9 @@ def compile_training_preview(
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
     policy, fields = _field_metadata(description)
     backend = default_group_backend(description.device_type)
-    sliced_plan = None
-    if _sliced_group is not None:
-        from ..state.sliced import plan_sliced
-
-        if _whole_owner_group is not None:
-            raise ValueError("Select only one of whole-owner and sliced transfers")
-        if description.layout_plan is None:
-            raise ValueError("Sliced transfer requires an explicit layout_plan")
-        sliced_plan = plan_sliced(_sliced_group, description.layout_plan)
+    sliced_plan = plan_optimizer_partition(optimizer_partition, description.layout_plan)
+    if sliced_plan is not None and _whole_owner_group is not None:
+        raise ValueError("Select only one of whole-owner and sliced transfers")
     group_name = _whole_owner_group if sliced_plan is None else sliced_plan.group
     selections = {}
     if group_name is not None:
