@@ -1,11 +1,10 @@
 """Prepared local inference comparisons for complete FP8 and NVFP4 components."""
 from __future__ import annotations
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from functools import partial
 
 from ...backends.flashinfer_linear import FlashInferLinearBackend, _check_device, _require_flashinfer
-from ...backends.flashinfer_moe import FlashInferMoEBackend
 from .registry import ComponentTrial, resolve_components, use_components
 from .utils import bind_component_kernels, comparison_operands
 
@@ -26,69 +25,32 @@ def _build(logical, setup, name, quantized, dtype):
     return construct(builder)
 
 
-def _expert_slots(torch, module, weights):
-    """Build canonical checkpoint tensors before the backend prepares its native layout."""
-    slots = {"router.weight": weights["router.weight"]}
-    count = module.num_experts
-    for prefix, names in (("w13", ("up", "gate")), ("w2", ("down",))):
-        matrices = [weights[f"experts.{index}.{name}.weight"] for index in range(count) for name in names]
-        rows, cols = matrices[0].shape
-        if module.moe_backend == "flashinfer_fp8_moe":
-            # Each 128x128 block has an independent FP32 dequantization multiplier.
-            blocks = torch.stack(matrices).float().reshape(count, -1, 128, cols // 128, 128)
-            scales = blocks.abs().amax((2, 4)).clamp_min_(1e-12).div_(448.)
-            blocks.div_(scales[:, :, None, :, None]).clamp_(-448., 448.)
-            slots[f"{prefix}_weight"] = blocks.to(torch.float8_e4m3fn).reshape(count, -1, cols)
-            slots[f"{prefix}_scale"] = scales
-        else:
-            # Keep the two first-layer global scales distinct and in [up, gate] order.
-            matrix = matrices[0]
-            with closing(FlashInferLinearBackend("flashinfer_nvfp4", cols, rows, matrix.dtype,
-                                                 matrix.device, quantized=True)) as encoder:
-                packed = [encoder.prepare_weight(value) for value in matrices]
-            for key, field in (("weight", "weight"), ("weight_scale", "scale"),
-                               ("weight_global_scale", "global_scale")):
-                name = f"{prefix}_{field}"
-                slots[name] = torch.stack([part[key] for part in packed]).reshape_as(getattr(module, name))
-    return slots
-
-
-def _bind(torch, module, weights, stack, dtype, target, quantized):
+def _bind_projections(module, weights, stack, dtype, target, quantized):
     backends = {}
     for path, part in module.named_modules():
-        if hasattr(part, "moe_backend"):
-            backend = FlashInferMoEBackend(part.moe_backend, part.hidden_size, part.intermediate_size,
-                                           part.num_experts, part.top_k, dtype, target, quantized=quantized)
-            stack.callback(backend.close)
-            if quantized:
-                weights = _expert_slots(torch, part, weights)
-        elif hasattr(part, "projection_backend"):
-            backend = FlashInferLinearBackend(part.projection_backend, part.in_features, part.out_features,
-                                              dtype, target, quantized=quantized)
-            stack.callback(backend.close)
-            if quantized:
-                prefix = f"{path}." if path else ""
-                slots = backend.prepare_weight(weights.pop(prefix + "weight"))
-                weights.update({prefix + key: value for key, value in slots.items()})
-        else:
+        if not hasattr(part, "projection_backend"):
             continue
+        backend = FlashInferLinearBackend(part.projection_backend, part.in_features, part.out_features,
+                                          dtype, target, quantized=quantized)
+        stack.callback(backend.close)
+        if quantized:
+            prefix = f"{path}." if path else ""
+            slots = backend.prepare_weight(weights.pop(prefix + "weight"))
+            weights.update({prefix + key: value for key, value in slots.items()})
         backends[id(part)] = backend
     if not backends:
-        raise ValueError("Expected a prepared projection or routed MoE backend")
+        raise ValueError("Expected a prepared projection backend")
     return backends, weights
 
 
-def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dtype, mode, **options):
+def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dtype, mode,
+            bind=_bind_projections, require_alignment=False, **options):
+    """Bind the family's physical representation to one logical inference comparison."""
     shape = (batch_size, sequence_length, hidden_size)
     if resources is not None or min(shape) < 1 or dtype not in ("float16", "bfloat16"):
         raise ValueError("Expected local FP16 or BF16 inference with positive dimensions")
     if mode not in ("prefill", "decode") or (mode == "decode" and sequence_length != 1):
         raise ValueError("Expected prefill or single-token decode")
-    if logical.kind == "attention" and mode != "prefill":
-        raise ValueError("Uncached SDPA compares full-sequence prefill")
-    moe = "num_experts" in options
-    if moe and (dtype != "bfloat16" or options["bias"]):
-        raise ValueError("Prepared local MoE requires BF16 and bias=False")
     setup = logical.declaration.inputs(shape, **options)
 
     def prepare(name, group, target, rank, size, precision, seed):
@@ -115,8 +77,8 @@ def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dty
         if target.type == "cuda" and boundary == "bfloat16" and not torch.cuda.is_bf16_supported():
             return "The selected device does not support BF16"
         if not reference:
-            if (moe or quantized) and (hidden_size % 128 or options.get("intermediate_size", 0) % 128):
-                return "Prequantized projections and routed MoE require widths divisible by 128"
+            if (quantized or require_alignment) and (hidden_size % 128 or options.get("intermediate_size", 0) % 128):
+                return "Prepared weights require widths divisible by 128"
             try:
                 _check_device(torch, target)
             except ValueError as error:
@@ -137,7 +99,7 @@ def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dty
                 logical.source.bind_component_contract(module, contract.name, mode=mode)
                 module.to(device=target, dtype=None if quantized else compute)
                 if not reference:
-                    backends, weights = _bind(torch, module, weights, stack, compute, target, quantized)
+                    backends, weights = bind(module, weights, stack, compute, target, quantized)
                     if target.type == "cuda":
                         stack.callback(torch.cuda.synchronize, target)
                 if any(param.dtype != weights[key].dtype for key, param in module.named_parameters()):
@@ -173,10 +135,7 @@ def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dty
             return ComponentTrial(run, start=start, observe=observe, metadata=metadata, close=stack.pop_all().close,
                                   formula=formula if precision is not None else None, resource_bytes=resource_bytes)
 
-    conditions = dict(setup["conditions"])
-    if logical.kind == "attention":
-        conditions["attention_backend"] = "sdpa"
     return dict(prepare=prepare, metrics=setup["metrics"](mode=mode, dtype=dtype),
-                conditions=conditions, rtol=0.03, atol=0.03,
+                conditions=dict(setup["conditions"]), rtol=0.03, atol=0.03,
                 timing_scope=setup["timing_scope"] + " forward including activation quantization"
                 " where applicable, excluding weight preparation")

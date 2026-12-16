@@ -43,7 +43,7 @@ from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from .....communication.binding import bind_communication
 from ..contracts import ComponentCommunication
-from ..declarations import low_precision_comparison, matmul_metrics, parallel_inputs
+from ..declarations import low_precision_comparison, matmul_metrics
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (
@@ -209,10 +209,27 @@ def swiglu_mlp(config: GPTConfig) -> Any:
     return declare_forward_rng(declare_parameter_layout(SwiGLU(), "ffn.swiglu.direct.v1"), False)
 
 
+def _parallel_dense_inputs(**settings):
+    from ..parallel_inputs import _Partition, parallel_inputs
+
+    def partition(config, hidden, weights, rank, size):
+        if size == 1:
+            return _Partition(..., dict.fromkeys(weights, ...))
+        step, remainder = divmod(config.intermediate_size, size)
+        if remainder:
+            raise ValueError("FFN intermediate width must be divisible by TP size")
+        shard = slice(rank * step, (rank + 1) * step)
+        indices = {key: shard if key.startswith(("gate.", "up.")) else ... for key in weights}
+        indices["down.weight"] = (slice(None), shard)
+        return _Partition(..., indices)
+
+    return parallel_inputs(axis="tp", partition=partition, **settings)
+
+
 def _parallel_dense(activation):
     return ComponentComparison(
         name=f"parallel_dense_{activation}", workload=f"ffn.dense.parallel.{activation}",
-        logical=f"ffn.dense.{activation}", reference="functional", inputs=parallel_inputs,
+        logical=f"ffn.dense.{activation}", reference="functional", inputs=_parallel_dense_inputs,
         backends=("gloo", "nccl"),
         defaults={"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "intermediate_size": 192,
                   "bias": True, "mode": "training", "dtype": "float32"},

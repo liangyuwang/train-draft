@@ -122,6 +122,37 @@ class FlashInferMoEBackend:
     def nbytes(self) -> int:
         return self._nbytes
 
+    def prepare_weight_group(self, matrices: list[Any]) -> dict[str, Any]:
+        """Encode expert-major projections without populating the execution cache."""
+        from contextlib import closing
+        import torch
+
+        from .flashinfer_linear import FlashInferLinearBackend
+
+        if self._closed or not self.quantized:
+            raise RuntimeError("Weight preparation requires an open prequantized MoE backend")
+        if len(matrices) not in (self.num_experts, 2 * self.num_experts):
+            raise ValueError("Expected one or two matrices per expert")
+        rows, cols = self.hidden_size, self.intermediate_size
+        if len(matrices) == 2 * self.num_experts:
+            rows, cols = cols, rows
+        if any(type(value) not in (torch.Tensor, torch.nn.Parameter) or value.device != self.device
+               or value.shape != (rows, cols) or value.layout != torch.strided or value.dtype != self.dtype
+               for value in matrices):
+            raise ValueError("Expected logical expert weights matching the prepared projections")
+        if self.implementation == "flashinfer_fp8_moe":
+            # Each 128x128 block has an independent FP32 dequantization multiplier.
+            blocks = torch.stack(matrices).detach().float().reshape(self.num_experts, -1, 128, cols // 128, 128)
+            scales = blocks.abs().amax((2, 4)).clamp_min_(1e-12).div_(448.)
+            blocks.div_(scales[:, :, None, :, None]).clamp_(-448., 448.)
+            return {"weight": blocks.to(torch.float8_e4m3fn).reshape(self.num_experts, -1, cols), "scale": scales}
+        with closing(FlashInferLinearBackend("flashinfer_nvfp4", cols, rows, self.dtype,
+                                             self.device, quantized=True)) as encoder:
+            packed = [encoder.prepare_weight(value) for value in matrices]
+        return {field: torch.stack([part[key] for part in packed])
+                for key, field in (("weight", "weight"), ("weight_scale", "scale"),
+                                   ("weight_global_scale", "global_scale"))}
+
     def _prepare_weights(self, expert_weights) -> None:
         import torch
 

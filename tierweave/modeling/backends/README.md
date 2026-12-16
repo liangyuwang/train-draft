@@ -34,7 +34,10 @@ JIT/tactic caches are separate library overhead.
 The [MoE component](../gpt/components/ffn/moe.py) defines the router, selected-top-k
 softmax and expert parameter schema. Its backend is separate from the projection
 backend because complete expert groups have different packed weight/scale
-layouts and preparation. Neither backend schedules requests or implements EP.
+layouts and preparation. `FlashInferMoEBackend.prepare_weight_group` encodes
+one group of expert-major logical matrices for an open prequantized backend.
+The component chooses the matrix order and assigns the returned tensors to its
+checkpoint slots. Neither backend schedules requests or implements EP.
 Their existing prefill/decode and precision declarations remain unchanged;
 placing their source in modeling does not add training backward support.
 

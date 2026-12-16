@@ -115,6 +115,26 @@ class LowPrecisionDiscoveryTests(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("torch"), "PyTorch is unavailable")
 class LowPrecisionTrialTests(unittest.TestCase):
+    def test_expert_encoding_checks_geometry_and_never_populates_the_execution_cache(self):
+        import torch
+
+        with _native_doubles(torch):
+            backend = moe.FlashInferMoEBackend("flashinfer_fp8_moe", 128, 256, 2, 1, torch.bfloat16,
+                                               "cpu", quantized=True)
+            weights = [torch.full((128, 256), i + 1, dtype=torch.bfloat16) for i in range(2)]
+            try:
+                with self.assertRaisesRegex(ValueError, "one or two"):
+                    backend.prepare_weight_group(weights[:1])
+                with self.assertRaisesRegex(ValueError, "logical expert"):
+                    backend.prepare_weight_group([value.T for value in weights])
+                slots = backend.prepare_weight_group(weights)
+                self.assertEqual(slots["scale"].shape, (2, 1, 2))
+                self.assertEqual(backend.nbytes, 0)
+            finally:
+                backend.close()
+            with self.assertRaisesRegex(RuntimeError, "open"):
+                backend.prepare_weight_group(weights)
+
     def test_complete_modules_preserve_operands_and_bind_native_backends(self):
         import torch
 

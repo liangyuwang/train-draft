@@ -57,7 +57,7 @@ from typing import Any, Callable, Mapping
 from ...config import ComponentFactory, GPTConfig
 from .dense import dense_formula, dense_functional, dense_macs, dense_state_shapes, gelu_mlp, swiglu_mlp
 from ..contracts import ComponentCommunication, ComponentContract
-from ..declarations import low_precision_comparison, matmul_metrics, parallel_inputs
+from ..declarations import low_precision_comparison, matmul_metrics
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import ComponentBenchmark, ComponentComparison, register_component, resolve_components, use_components
 from .....communication.binding import bind_communication
@@ -225,11 +225,72 @@ def _moe_benchmark(activation, inputs):
     )
 
 
+def _parallel_moe_inputs(*, replicated=False, routing="random", **settings):
+    from ..parallel_inputs import _Partition, parallel_inputs
+
+    if routing not in ("random", "hot", "spread"):
+        raise ValueError("Expected random, hot or spread expert routing")
+    if replicated and settings["mode"] == "training":
+        raise ValueError("Replicated EP requires prefill or decode")
+    experts, top_k = settings["num_experts"], settings["top_k"]
+    rows = settings["batch_size"] * settings["sequence_length"]
+
+    def partition(config, hidden, weights, rank, size):
+        if routing != "random":
+            import torch
+
+            # Exercise the real top-k operator with one active feature per destination.
+            router = weights["router.weight"].zero_()
+            groups = size if routing == "spread" else 1
+            per_group, remainder = divmod(experts, groups)
+            if remainder or top_k > per_group or groups > config.hidden_size:
+                raise ValueError("Spread routing needs equal EP shards, top_k local experts and one feature per rank")
+            hidden[..., :groups].zero_()
+            for index in range(groups):
+                hidden.view(-1, config.hidden_size)[index::groups, index] = 1
+                start = index * per_group
+                router[start:start + top_k, index] = torch.linspace(1.5, 0.5, top_k, device="cpu", dtype=router.dtype)
+
+        count, remainder = divmod(experts, size)
+        if remainder:
+            raise ValueError("num_experts must be divisible by EP size")
+        owned = range(rank * count, (rank + 1) * count)
+        indices = {key: (slice(None) if int(key.split(".")[1]) in owned else None)
+                   for key in weights if key.startswith("experts.")}
+        local, extra = divmod(rows, size)
+        start = local * rank + min(rank, extra)
+        tokens = ... if replicated else slice(start, start + local + (rank < extra))
+        # A dropless route can leave a complete expert idle.
+        return _Partition(tokens, {"router.weight": ..., **indices}, flatten=not replicated,
+                          optional_gradients=frozenset(indices))
+
+    def configure(name, adapter, communication, resources, config):
+        if (name == "replicated_expert_parallel") != replicated:
+            return f"{name} does not use the requested EP token distribution"
+        kwargs = dict(num_experts=experts, top_k=top_k)
+        if adapter in ("deep_ep", "flash_comm"):
+            if config.bias or config.hidden_size % 128 or config.intermediate_size % 128:
+                return f"{name} requires bias-free experts with widths divisible by 128"
+            size = communication.group_spec.size
+            if adapter == "flash_comm" and (rows < size or (
+                    routing == "hot" and top_k <= experts - experts // size)):
+                return "FlashComm requires nonempty source and destination ranks"
+            resource = "buffer" if adapter == "deep_ep" else "kernels"
+            if resources.get(resource) is None:
+                return f"{name} requires caller-owned {resource}"
+            kwargs[resource] = resources[resource]
+            if adapter == "deep_ep":
+                kwargs["max_tokens_per_rank"] = (rows + size - 1) // size
+        return kwargs, ((communication, ("router.weight",)),)
+
+    return parallel_inputs(axis="ep", partition=partition, configure=configure, **settings)
+
+
 def _parallel_moe(activation):
     fused = activation == "swiglu"
     return ComponentComparison(
         name=f"parallel_moe_{activation}", workload=f"ffn.moe.parallel.{activation}",
-        logical=f"ffn.moe.{activation}", reference="functional", inputs=parallel_inputs,
+        logical=f"ffn.moe.{activation}", reference="functional", inputs=_parallel_moe_inputs,
         backends=("nccl",) if fused else ("gloo", "nccl"), requires_buffer=fused,
         devices=("cuda",) if fused else ("cpu", "cuda"),
         defaults={"batch_size": 2, "sequence_length": 12, "hidden_size": 128 if fused else 64,
@@ -312,8 +373,34 @@ def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, to
     return declare_parameter_layout(FlashInferMoE(), layout)
 
 
+def _bind_expert_weights(module, weights, stack, dtype, target, quantized):
+    from ....backends.flashinfer_moe import FlashInferMoEBackend
+
+    backend = FlashInferMoEBackend(module.moe_backend, module.hidden_size, module.intermediate_size,
+                                  module.num_experts, module.top_k, dtype, target, quantized=quantized)
+    stack.callback(backend.close)
+    if quantized:
+        slots = {"router.weight": weights["router.weight"]}
+        # Preserve the [up, gate] order within each expert, including separate NVFP4 scales.
+        for prefix, names in (("w13", ("up", "gate")), ("w2", ("down",))):
+            matrices = [weights[f"experts.{i}.{name}.weight"] for i in range(module.num_experts) for name in names]
+            for field, tensor in backend.prepare_weight_group(matrices).items():
+                name = f"{prefix}_{field}"
+                slots[name] = tensor.reshape_as(getattr(module, name))
+        weights = slots
+    return {id(module): backend}, weights
+
+
+def _low_precision_moe_inputs(*, dtype, bias, **settings):
+    from ..low_precision import _inputs
+
+    if dtype != "bfloat16" or bias:
+        raise ValueError("Prepared local MoE requires BF16 and bias=False")
+    return _inputs(dtype=dtype, bias=bias, bind=_bind_expert_weights, require_alignment=True, **settings)
+
+
 _SWIGLU_BENCHMARK = _moe_benchmark("swiglu", _swiglu_moe_inputs)
-_LOW_PRECISION = low_precision_comparison(_SWIGLU_BENCHMARK, "moe_swiglu", bias=False)
+_LOW_PRECISION = low_precision_comparison(_SWIGLU_BENCHMARK, "moe_swiglu", inputs=_low_precision_moe_inputs, bias=False)
 
 
 @register_component(

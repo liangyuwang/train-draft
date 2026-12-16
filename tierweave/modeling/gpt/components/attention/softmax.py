@@ -80,7 +80,7 @@ from .....core.tensors import TensorSpec
 from .....communication.binding import BoundCommunication, bind_communication
 from .....communication.backends.torch_distributed import group_device
 from ..contracts import ComponentCommunication
-from ..declarations import low_precision_comparison, matmul_metrics, parallel_inputs
+from ..declarations import low_precision_comparison, matmul_metrics
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import BenchmarkExemption, ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (
@@ -232,9 +232,79 @@ CAUSAL_INFERENCE = ComponentComparison(
               "dtype": "float32", "mode": "prefill", "cache": False, "history_length": 0, "page_size": 8},
 )
 
+
+def _parallel_attention_inputs(*, layout="tp", sequence_parallel=False, tp_size=0, cp_comm_type="p2p", **settings):
+    from ..parallel_inputs import _Partition, parallel_inputs
+
+    if settings["mode"] == "decode":
+        raise ValueError("Parallel attention requires training or prefill")
+    if layout is None:
+        layout = "tp"
+    if layout not in ("tp", "cp", "tp_cp", "dual_chunk_swap"):
+        raise ValueError("Unknown attention layout")
+    if sequence_parallel and layout not in ("tp", "tp_cp"):
+        raise ValueError("Sequence parallelism requires a TP axis")
+    if (layout == "tp_cp" and tp_size < 2) or (layout != "tp_cp" and tp_size != 0):
+        raise ValueError("Set tp_size only for a TP × CP rectangle")
+    dual = layout == "dual_chunk_swap"
+    if cp_comm_type not in ("p2p", "a2a", "all_gather") or (cp_comm_type != "p2p" and not dual):
+        raise ValueError("CP communication selection requires DualChunkSwap")
+    axis = "cp" if dual else layout
+
+    def partition(config, hidden, weights, rank, size):
+        tp = tp_size if axis == "tp_cp" else size if axis == "tp" else 1
+        if axis == "tp_cp" and (tp >= size or size % tp):
+            raise ValueError("tp_cp requires nontrivial TP and CP axes forming a rectangle")
+        cp_rank, tp_rank = divmod(rank, tp)
+        tokens = ...
+        if axis != "tp" or sequence_parallel:
+            tokens = (slice(None), attention_reference_tokens(
+                hidden.shape[1], tp_size=tp, tp_rank=tp_rank, cp_size=size // tp, cp_rank=cp_rank,
+                sequence_parallel=sequence_parallel, layout="dual_chunk_swap" if dual else "contiguous"))
+        indices = dict.fromkeys(weights, ...)
+        if tp > 1:
+            if config.num_heads % tp:
+                raise ValueError("Attention heads must be divisible by TP size")
+            width = config.hidden_size
+            step = width // tp
+            shard = slice(tp_rank * step, (tp_rank + 1) * step)
+            rows = [offset + i for offset in (0, width, 2 * width) for i in range(shard.start, shard.stop)]
+            for key in weights:
+                if key.startswith("qkv."):
+                    indices[key] = rows
+            indices["projection.weight"] = (slice(None), shard)
+        return _Partition(tokens, indices, token_source=sequence_parallel or tp_rank == 0, weight_source=cp_rank == 0)
+
+    def configure(name, adapter, communication, resources, config):
+        if (adapter == "transformer_engine") != dual:
+            return f"{name} does not use the requested CP token order"
+        kwargs = {}
+        groups = {"tp": communication, "cp": communication}
+        if axis in ("tp", "tp_cp"):
+            kwargs["sequence_parallel"] = sequence_parallel
+        if axis == "tp_cp":
+            for direction in ("tp", "cp"):
+                handle = resources.get(f"{direction}_group")
+                if handle is None:
+                    return "tp_cp requires caller-owned tp_group and cp_group resources"
+                groups[direction] = bind_communication(handle, operations=("all_reduce",))
+                kwargs[f"{direction}_group"] = groups[direction].group_spec
+                kwargs[f"{direction}_process_group"] = handle
+        if dual:
+            kwargs["cp_comm_type"] = cp_comm_type
+        reductions = []
+        if axis in ("cp", "tp_cp"):
+            reductions.append((groups["cp"], ...))
+        if sequence_parallel and config.bias:
+            reductions.append((groups["tp"], ("projection.bias",)))
+        return kwargs, reductions
+
+    return parallel_inputs(axis=axis, partition=partition, configure=configure, **settings)
+
+
 _PARALLEL_ATTENTION = ComponentComparison(
     name="parallel_attention", workload="attention.parallel", logical="attention.causal.training",
-    reference="functional", inputs=partial(parallel_inputs, attention_tokens=attention_reference_tokens),
+    reference="functional", inputs=_parallel_attention_inputs,
     backends=("gloo", "nccl"),
     defaults={"batch_size": 2, "sequence_length": 12, "hidden_size": 96, "num_heads": 12, "bias": True,
               "mode": "training", "dtype": "float32", "layout": "tp", "sequence_parallel": False,
@@ -463,8 +533,18 @@ def _quantized_attention(config, implementation, attention_backend, output_dtype
     return declare_parameter_layout(module, f"attention.{implementation}.quantized.direct.v1")
 
 
+def _low_precision_attention_inputs(*, mode, **settings):
+    from ..low_precision import _inputs
+
+    if mode != "prefill":
+        raise ValueError("Uncached SDPA compares full-sequence prefill")
+    setup = _inputs(mode=mode, **settings)
+    setup["conditions"]["attention_backend"] = "sdpa"
+    return setup
+
+
 _LOW_PRECISION = low_precision_comparison(
-    _CAUSAL_BENCHMARK, "attention", workload="attention.causal", bias=True,
+    _CAUSAL_BENCHMARK, "attention", workload="attention.causal", inputs=_low_precision_attention_inputs, bias=True,
 )
 
 

@@ -51,6 +51,7 @@ identifies the implementation. Both files in `ffn/` use the `mlp` slot.
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
 | [declarations.py](declarations.py) | Lazy comparison inputs and shared conversion of logical multiply-add counts to rates |
+| [low_precision.py](low_precision.py) | Local low-precision comparison setup, projection binding and resource lifetime |
 | [parallel_inputs.py](parallel_inputs.py) | Complete distributed module comparisons with shared communication bindings and rank-local projections |
 | [parallel_linear.py](parallel_linear.py) | Native replicated-token TP reduction adjoints and official PyTorch TP projection hooks over local parameter storage |
 | [utils.py](utils.py) | Shared tensor/group guards, floating/prequantized linear construction and scoped component-kernel bindings |
@@ -206,6 +207,9 @@ and project the results to the local module's declared shards.
 Declare stateful or parallel module calls through `comparisons` on each
 participating implementation. See the [distributed attention](attention/README.md#distributed-comparison)
 and [distributed FFN](ffn/README.md#distributed-comparisons) examples.
+Define token and parameter shards, adapter requirements and replica gradient
+sums in the family. The shared runner reconstructs logical operands, checks
+the candidate's actual shards and executes the declared reductions in order.
 The caller supplies external resources. Cross-module schedules and training
 recipes belong in example workloads.
 
@@ -214,6 +218,8 @@ recipes belong in example workloads.
 The owners share [low_precision.py](low_precision.py) across five local
 comparisons. Each includes the complete component, its timed logical
 baseline and four FlashInfer variants with floating or prequantized weights.
+Keep input restrictions and logical weight ordering in the family. The backend
+encodes the ordered weights and the shared runner manages resource lifetime.
 
 | Workload | Timed baseline | Boundary |
 |---|---|---|
