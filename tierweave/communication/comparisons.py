@@ -23,6 +23,7 @@ class Plan:
     extra_dtypes: Mapping[str, str] = field(default_factory=dict)
     bind_group: bool = True
     metrics: Callable | None = None
+    has_payload: bool = True
 
 
 def payload_metrics(elements, scope, *, per_peer=False, bus_steps=0):

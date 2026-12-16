@@ -1,11 +1,12 @@
 """Local AdamW comparisons require a real update from the same nonzero moments."""
+from copy import deepcopy
 import importlib.util
 import json
 import unittest
 from unittest.mock import patch
 
 from examples.benchmarking.workloads.optimizer import adamw_case
-from tierweave.benchmarking import run_benchmark
+from tierweave.benchmarking import compare_reports, run_benchmark
 from tierweave.training import ParameterStore
 
 
@@ -47,8 +48,9 @@ class AdamWBenchmarkTests(unittest.TestCase):
         self.assertTrue(torch.equal(rng, torch.get_rng_state()))
         baseline, candidate = report.results
         self.assertEqual((baseline.status, candidate.status), ("reference", "passed"))
-        self.assertFalse(baseline.metadata["foreach"])
-        self.assertFalse(baseline.metadata["fused"])
+        self.assertEqual(baseline.metadata["settings"], {"foreach": False, "fused": False})
+        self.assertNotIn("foreach", baseline.metadata)
+        self.assertNotIn("fused", baseline.metadata)
         self.assertEqual(candidate.metadata["group_elements"], 105)
         self.assertEqual([len(group) for group in starts], [3, 3, 3])
         for matrix in starts[0]:
@@ -64,7 +66,25 @@ class AdamWBenchmarkTests(unittest.TestCase):
         with patch("tierweave.training.optimizers.adamw.has_fused_cpu_adamw", return_value=False):
             report = self.measure()
         self.assertEqual(report.results[-1].status, "passed")
-        self.assertFalse(report.results[-1].metadata["fused_cpu_kernel_available"])
+        self.assertFalse(report.results[-1].metadata["environment"]["fused_cpu_kernel_available"])
+        self.assertNotIn("fused_cpu_kernel_available", report.results[-1].metadata)
+
+    def test_saved_update_reports_match_legacy_settings_and_kernel_availability(self):
+        current = self.measure().to_dict()
+        legacy = deepcopy(current)
+        for row, section in zip(legacy["results"], ("settings", "environment"), strict=True):
+            metadata = row["metadata"]
+            metadata.update(metadata.pop(section))
+        self.assertTrue(compare_reports(legacy, current).passed)
+        self.assertTrue(compare_reports(current, legacy).passed)
+        for index, key in ((0, "foreach"), (0, "fused"), (1, "fused_cpu_kernel_available")):
+            changed = deepcopy(legacy)
+            metadata = changed["results"][index]["metadata"]
+            metadata[key] = not metadata[key]
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Incompatible environment"):
+                compare_reports(legacy, changed)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Incompatible environment"):
+                compare_reports(changed, current)
 
     def test_damaged_checkpoint_restore_cannot_enter_timing(self):
         load = ParameterStore.load_state_dict

@@ -20,8 +20,7 @@ _DEVICE = ("device", "device_name", "platform", "torch_version", "cuda_version",
 _ENVIRONMENT = (*_DEVICE, "dependency_versions", "environment", "hardware", "software", "driver_version",
                 "python_version", "compute_capability", "backend", "provider", "adapter", "contract", "contracts",
                 "implementation", "precision", "completion", "semantics", "output_dtype", "dtype",
-                "parallel_signature", "cache_dtype", "gradient_dtype", "settings", "recipe", "foreach", "fused",
-                "fused_cpu_kernel_available")
+                "parallel_signature", "cache_dtype", "gradient_dtype", "settings", "recipe")
 
 
 @dataclass(frozen=True)
@@ -92,6 +91,28 @@ def _number(value, field):
     if number is None or not math.isfinite(number):
         raise ValueError(f"Expected a finite {field}")
     return number
+
+
+def _same(left, right):
+    # JSON equality distinguishes booleans from integers and ignores object key order.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _upgrade_v1_metadata(metadata):
+    # Early v1 reports stored these fields at the top level. Other flat
+    # observations can vary between runs and must not become settings.
+    for section, keys in (("settings", ("foreach", "fused")), ("environment", ("fused_cpu_kernel_available",))):
+        legacy = {key: metadata[key] for key in keys if key in metadata}
+        if not legacy:
+            continue
+        declared = metadata.get(section, {})
+        if type(declared) is not dict:
+            raise ValueError(f"Expected a metadata.{section} object")
+        for key in legacy.keys() & declared.keys():
+            if not _same(legacy[key], declared[key]):
+                raise ValueError(f"Conflicting legacy metadata for {section}.{key}")
+        metadata = {**metadata, section: {**legacy, **declared}}
+    return metadata
 
 
 def _environment(metadata, conditions):
@@ -198,7 +219,8 @@ def _measurement(result, report, mode, conditions):
     warning = _check_samples(result, report, samples)
     if min(values) <= 0:
         raise ValueError("Timings must be positive")
-    return _Timing(status, _environment(metadata, conditions), _fixed_work(result), median(values), len(values), warning)
+    environment = _environment(_upgrade_v1_metadata(metadata), conditions)
+    return _Timing(status, environment, _fixed_work(result), median(values), len(values), warning)
 
 
 def _candidates(report, key, mode, conditions):
@@ -303,10 +325,8 @@ def _index(source):
 
 
 def _match(left, right, key, part):
-    # JSON equality distinguishes booleans from integers and ignores object key order.
     for field in sorted(left.keys() | right.keys()):
-        if (field not in left or field not in right
-                or json.dumps(left[field], sort_keys=True) != json.dumps(right[field], sort_keys=True)):
+        if field not in left or field not in right or not _same(left[field], right[field]):
             raise ValueError(f"Incompatible {part} field {field!r} for {key!r}")
 
 

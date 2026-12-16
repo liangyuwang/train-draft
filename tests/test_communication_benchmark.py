@@ -201,6 +201,22 @@ def _worker(rank, rendezvous):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
 class CommunicationComparisonTests(unittest.TestCase):
+    def test_fixed_payload_without_a_dtype_option_still_requires_matching_conditions(self):
+        import torch
+        import torch.distributed as dist
+        from tierweave.communication.comparisons import Plan
+        from tierweave.communication.group_inputs import _prepare
+
+        original = communication.resolve_communication_implementation("all_reduce", "gloo")
+        conditions = tuple(replace(item, dtypes=("int32",)) for item in original.info.conditions)
+        info = replace(original.info, name="integer_only", conditions=conditions)
+        plan = Plan(self.fail, self.fail, self.fail, bind_group=False, reduction="sum")
+        with (patch.dict(catalog._implementations), patch.object(dist, "get_backend", return_value="gloo"),
+              patch.object(dist, "get_process_group_ranks", return_value=[0, 1])):
+            communication.register_communication_implementation(info, original.execute)
+            result = _prepare("all_reduce", plan, {}, None, info.name, object(), torch.device("cpu"), 0, 2, None, 42)
+        self.assertIn("does not admit", result)
+
     def test_root_placement_ring_and_rank_slices_against_complete_operands(self):
         import torch
 

@@ -89,8 +89,7 @@ def _prepare(operation, plan, settings, buffer, name, group, target, rank, size,
         except ValueError as error:
             return str(error)
         info = ctx.registration.info
-        if "dtype" not in settings:
-            # A barrier has no tensor, layout or reduction to match.
+        if not plan.has_payload:
             eligible = any(item.matches_group(backend, "unknown", size) and target.type in item.devices
                            and plan.async_op in item.async_modes for item in info.conditions)
         else:

@@ -118,6 +118,13 @@ implementation excluded on both sides appears in the exclusion list.
 When both reports declare a fixed amount of work under the same metric
 name, unit and definition, the amounts must match.
 
+Workloads can declare implementation options in `metadata.settings` and
+runtime capabilities in `metadata.environment`. Both objects must match
+across runs. Keep observations such as cache hits and latency samples outside
+these objects. The comparison accepts older AdamW reports with flat
+`foreach`, `fused` and `fused_cpu_kernel_available` fields and rejects
+conflicting flat and nested values.
+
 For each row, change is `100 × (current median − previous median) / previous median`.
 Medians come from completed raw wall times. Positive values indicate a slowdown.
 The command exits with a failure for an incompatible report or an increase

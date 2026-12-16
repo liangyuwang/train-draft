@@ -16,7 +16,7 @@ the relevant file's opening index and registered conditions.
 | [barrier.py](barrier.py) | Group synchronization without a tensor payload |
 | [coalesced.py](coalesced.py) | `submit_coalesced_collectives`, one prepared NCCL batch and aggregate Work/failure result |
 | [moe_routing.py](moe_routing.py) | `bind_deep_ep`, paired expert dispatch/combine and their autograd adjoints |
-| [common.py](common.py) | Shared registration defaults, dtype declarations and reduction mapping |
+| [common.py](common.py) | Shared registration defaults, dtype declarations, reduction mapping and equivalent stack/fold reductions |
 
 ## Operation file format
 
@@ -27,7 +27,9 @@ the relevant file's opening index and registered conditions.
 3. Use `@comparison` to declare defaults and a factory returning a
    [Plan](../comparisons.py). Define input geometry, reference, independent
    check, reset and completion requirements here. Include the adjoint for
-   differentiable calls. Count logical elements and choose any bus factor
+   differentiable calls. Set `has_payload=False` for synchronization without
+   tensors. Fixed-dtype operations still require payload checks.
+   Count logical elements and choose any bus factor
    here, using shared helpers for unit conversion.
 4. Test result ownership and unsupported configurations. Shared preparation
    binds registered candidates, restores buffers and waits for completion.

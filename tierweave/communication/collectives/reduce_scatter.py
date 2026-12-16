@@ -32,10 +32,17 @@ register("torch_all_reduce_slice", "reduce_scatter", all_reduce_slice, reduction
 
 @comparison("reduce_scatter", rows=8, columns=16, dtype="float32", reduction="sum", async_op=False)
 def _reduce_scatter_inputs(*, rows, columns, dtype, reduction, async_op):
-    reference, formula, functional = reduction_equations(rows, columns, reduction, scatter=True)
+    def input_shape(ctx):
+        return rows * ctx.size, columns
+
+    # Check slicing after the full reduction against reducing only the local rows.
+    reference, formula, functional = reduction_equations(
+        reduction, input_shape, select_output=lambda ctx, value: value.chunk(ctx.size)[ctx.rank],
+        select_input=lambda ctx, value: value.narrow(0, ctx.rank * rows, rows),
+    )
 
     def prepare(ctx):
-        tensor = ctx.tensor(ctx.rank, (rows * ctx.size, columns))
+        tensor = ctx.tensor(ctx.rank, input_shape(ctx))
         output = ctx.output((rows, columns))
 
         def run():

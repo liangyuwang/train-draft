@@ -40,36 +40,33 @@ def reduction(bound, operation):
     return bound.dist.ReduceOp.SUM if operation == "sum" else bound.dist.ReduceOp.MAX
 
 
-def reduction_equations(rows, columns, op, *, root=None, scatter=False):
-    """Logical reduction, independent fold and a timed gather-based implementation."""
+def reduction_equations(op, shape, *, receives=None, select_output=None, select_input=None):
+    """Reduce whole tensors and independently fold the owner's local contributions."""
     if op not in ("sum", "max"):
         raise ValueError("Supported reductions are sum and max")
-
-    def shape(ctx):
-        return (rows * ctx.size if scatter else rows, columns)
 
     def result(ctx, inputs):
         import torch
 
-        if root is not None and root != ctx.rank:
+        if receives is not None and not receives(ctx):
             return {}
         stacked = torch.stack(inputs)
         value = stacked.sum(0, dtype=ctx.dtype) if op == "sum" else stacked.amax(0)
-        if scatter:
-            value = value.chunk(ctx.size)[ctx.rank]
+        if select_output is not None:
+            value = select_output(ctx, value)
         return {"output": value}
 
     def reference(ctx):
         return result(ctx, [ctx.tensor(i, shape(ctx)) for i in range(ctx.size)])
 
     def formula(ctx):
-        if root is not None and root != ctx.rank:
+        if receives is not None and not receives(ctx):
             return {}
         total = None
         for source in range(ctx.size):
             tensor = ctx.tensor(source, shape(ctx))
-            if scatter:
-                tensor = tensor.narrow(0, ctx.rank * rows, rows)
+            if select_input is not None:
+                tensor = select_input(ctx, tensor)
             if total is None:
                 total = tensor
             else:

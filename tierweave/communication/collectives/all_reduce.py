@@ -18,10 +18,11 @@ register("torch_all_reduce", "all_reduce", all_reduce, reductions=("sum", "max")
 
 @comparison("all_reduce", rows=8, columns=16, dtype="float32", reduction="sum", async_op=False)
 def _all_reduce_inputs(*, rows, columns, dtype, reduction, async_op):
-    reference, formula, functional = reduction_equations(rows, columns, reduction)
+    shape = (rows, columns)
+    reference, formula, functional = reduction_equations(reduction, lambda ctx: shape)
 
     def prepare(ctx):
-        tensor = ctx.inplace((rows, columns))
+        tensor = ctx.inplace(shape)
 
         def run():
             ctx.wait(ctx.bound.all_reduce(tensor, op=reduction, async_op=async_op))

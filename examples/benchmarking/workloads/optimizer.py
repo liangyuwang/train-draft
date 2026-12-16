@@ -42,9 +42,10 @@ def _inputs(torch, config, shape, seed, *, accuracy=True):
 
 def _torch_update(torch, config, start, gradient, metadata):
     masters = [torch.empty_like(value) for value in start["master"]]
+    settings = {"foreach": False, "fused": False}
     optimizer = torch.optim.AdamW(masters, lr=config.lr, weight_decay=config.weight_decay, eps=config.eps,
-                                  betas=(config.beta1, config.beta2), foreach=False, fused=False)
-    metadata.update(implementation="torch.optim.AdamW.step", foreach=False, fused=False)
+                                  betas=(config.beta1, config.beta2), **settings)
+    metadata.update(implementation="torch.optim.AdamW.step", settings=settings)
     for master in masters:
         master.grad = torch.empty_like(master)
         optimizer.state[master].update(step=torch.empty((), dtype=torch.float32, device="cpu"),
@@ -82,7 +83,7 @@ def _tierweave_update(store, config, start, gradient, metadata):
         raise RuntimeError("Expected one local AdamW group covering every matrix in order")
     group, = work
     metadata.update(implementation="ParameterStore.apply_cpu_adamw", recipe=get_optimizer(config).recipe,
-                    group_elements=group.numel, fused_cpu_kernel_available=has_fused_cpu_adamw())
+                    group_elements=group.numel, environment={"fused_cpu_kernel_available": has_fused_cpu_adamw()})
     checkpoint = store.state_dict()
     for index, saved in enumerate(checkpoint["parameters"].values()):
         saved["version"] = saved["optimizer_step"] = 1

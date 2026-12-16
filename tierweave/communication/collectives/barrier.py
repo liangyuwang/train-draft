@@ -36,4 +36,4 @@ def _barrier_inputs(*, async_op):
 
         return Trial(run)
 
-    return Plan(lambda ctx: {}, lambda ctx: {}, prepare, functional, async_op=async_op)
+    return Plan(lambda ctx: {}, lambda ctx: {}, prepare, functional, async_op=async_op, has_payload=False)

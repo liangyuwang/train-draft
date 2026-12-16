@@ -148,6 +148,40 @@ class BenchmarkHistoryTests(unittest.TestCase):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 compare_reports(first, other)
 
+    def test_declared_metadata_must_match_but_runtime_observations_can_change(self):
+        first = _report()
+        first["results"][1]["metadata"].update(
+            settings={"tile": 4}, environment={"runtime": "v1"}, cache_hits=1, graph_ready=False)
+        other = deepcopy(first)
+        metadata = other["results"][1]["metadata"]
+        metadata.update(cache_hits=8, graph_ready=True)
+        self.assertTrue(compare_reports(first, other).passed)
+        for section, change in (("settings", {"tile": 8}), ("environment", {"runtime": "v2"})):
+            changed = deepcopy(other)
+            changed["results"][1]["metadata"][section].update(change)
+            with self.subTest(section=section), self.assertRaisesRegex(ValueError, section):
+                compare_reports(first, changed)
+
+    def test_legacy_flat_metadata_cannot_override_declared_fields(self):
+        for section, key in (("settings", "foreach"), ("settings", "fused"),
+                             ("environment", "fused_cpu_kernel_available")):
+            with self.subTest(key=key):
+                legacy = _report()
+                legacy["results"][1]["metadata"].update({key: False, section: {"other": 1}})
+                mixed = deepcopy(legacy)
+                metadata = mixed["results"][1]["metadata"]
+                metadata[section][key] = False
+                snapshot = deepcopy(legacy)
+                self.assertTrue(compare_reports(legacy, mixed).passed)
+                self.assertEqual(legacy, snapshot)
+                for conflicting in (True, 0):
+                    metadata[key] = conflicting
+                    with self.assertRaisesRegex(ValueError, f"Conflicting.*{key}"):
+                        compare_reports(mixed, mixed)
+                metadata[section] = []
+                with self.assertRaisesRegex(ValueError, section):
+                    compare_reports(mixed, mixed)
+
     def test_failed_missing_duplicate_and_excluded_rows_never_pass(self):
         first = _suite()
         for change in (lambda suite: suite.update(passed=False),

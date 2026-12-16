@@ -19,10 +19,12 @@ register("torch_reduce", "reduce", reduce, reductions=("sum", "max"), coalescing
 
 @comparison("reduce", rows=8, columns=16, dtype="float32", root=0, reduction="sum", async_op=False)
 def _reduce_inputs(*, rows, columns, dtype, root, reduction, async_op):
-    reference, formula, functional = reduction_equations(rows, columns, reduction, root=root)
+    shape = (rows, columns)
+    reference, formula, functional = reduction_equations(reduction, lambda ctx: shape,
+                                                         receives=lambda ctx: ctx.rank == root)
 
     def prepare(ctx):
-        tensor = ctx.inplace((rows, columns))
+        tensor = ctx.inplace(shape)
         destination = ctx.spec.ranks[root]
 
         def run():
