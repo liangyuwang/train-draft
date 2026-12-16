@@ -69,6 +69,28 @@ class OptimizerDeclarationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
 class OptimizerDirectionTests(unittest.TestCase):
+    def test_phase_device_restriction_excludes_only_the_registered_calculation(self):
+        class DeviceScoped(optimizers.AdamWOptimizer):
+            kind = "device_scoped"
+            recipe = "test.device_scoped.v1"
+            benchmarks = (replace(optimizers.AdamWOptimizer.benchmarks[0], name="device_scoped",
+                                  workload="optimizer.device_scoped", operation="device_scoped.v1",
+                                  candidates=("eager",)),)
+
+            def phases(self, config):
+                return tuple(replace(phase, supported_devices=("cuda",)) for phase in super().phases(config))
+
+        with patch.dict(catalog._algorithms):
+            optimizers.register_optimizer(DeviceScoped())
+            item = get_benchmark(optimizers, "optimizer.device_scoped")
+            for mode in ("accuracy", "performance", "both"):
+                with self.subTest(mode=mode):
+                    report = run_benchmark(item.case(), ["functional", "eager"], mode=mode, warmup=0, repeats=1)
+                    self.assertTrue(report.passed)
+                    result = report.results[-1]
+                    self.assertEqual((result.status, result.seconds), ("not_applicable", ()))
+                    self.assertIn("does not support 'cpu'", result.reason)
+
     def test_complete_units_and_candidate_states_share_one_anchor(self):
         import torch
 

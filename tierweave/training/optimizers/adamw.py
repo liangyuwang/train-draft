@@ -70,8 +70,8 @@ def has_fused_cpu_adamw() -> bool:
 
 
 def apply_cpu_adamw_(requests: list[tuple], coefficient: float, *,
-                     algorithm: Optimizer, builtin: bool, prepare: bool, require_fused: bool = False) -> None:
-    """Apply FP32 updates, optionally rejecting fallback before any write."""
+                     algorithm: Optimizer, builtin: bool, prepare: bool) -> bool:
+    """Apply FP32 updates and return whether the fused kernel ran."""
     import torch
 
     # The CPU kernel walks contiguous pointers and reads its one-based step as
@@ -105,8 +105,6 @@ def apply_cpu_adamw_(requests: list[tuple], coefficient: float, *,
                     break
                 storage_ends[storage] = offset + value.numel() * value.element_size()
 
-    if require_fused and not fused:
-        raise RuntimeError("Fused CPU AdamW is no longer eligible")
     if fused:
         groups = {}
         counters = {step: torch.tensor(step, dtype=torch.float32, device="cpu")
@@ -121,7 +119,7 @@ def apply_cpu_adamw_(requests: list[tuple], coefficient: float, *,
             torch._fused_adamw_(masters, grads, firsts, seconds, [], state_steps,
                                 lr=lr, beta1=beta1, beta2=beta2, weight_decay=decay, eps=eps,
                                 amsgrad=False, maximize=False)
-        return
+        return True
 
     candidates = []
     for master, gradient, state, config, step in requests:
@@ -134,6 +132,7 @@ def apply_cpu_adamw_(requests: list[tuple], coefficient: float, *,
         algorithm.apply_master_(master, direction, config)
         for name, value in new_state.items():
             state[name].copy_(value)
+    return False
 
 
 def _initial_moments(prior, config, step):
@@ -228,8 +227,10 @@ def _apply_inputs(execution, *, matrices, rows, columns, dtype, step, unit_shape
                 target.copy_(values[key])
 
         def run():
-            apply_cpu_adamw_(requests, coefficient, algorithm=algorithm, builtin=fused, prepare=True,
-                             require_fused=fused)
+            used_fused = apply_cpu_adamw_(requests, coefficient, algorithm=algorithm, builtin=fused, prepare=True)
+            # Only private outputs were touched. Never report a fallback as a fused sample.
+            if fused and not used_fused:
+                raise RuntimeError("Fused CPU AdamW is no longer eligible")
             return outputs
 
         return run, reset

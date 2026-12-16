@@ -78,6 +78,10 @@ class _Execution:
         def prepare(name, values):
             from .eager import eager_optimizer_math
 
+            try:
+                plan.validate_execution(values["gradient"].device.type)
+            except ValueError as error:
+                return str(error)
             gradients = values["gradient"].unbind()
             inputs = tuple({key: values[key][i] for key in states} for i in range(matrices))
             requests = tuple((g, state, config, step) for g, state in zip(gradients, inputs, strict=True))
