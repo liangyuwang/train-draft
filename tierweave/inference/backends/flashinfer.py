@@ -367,7 +367,7 @@ class FlashInferBackend:
         host_indptr, host_last = host["indptr"][:rows_count + 1], host["last"][:rows_count]
         if changed_layout:
             page_ids = tuple(page for row, count in zip(pages, counts) for page in row[:count])
-            host["indices"][:references].copy_(torch.tensor(page_ids, dtype=torch.int32))
+            host["indices"][:references].copy_(torch.tensor(page_ids, dtype=torch.int32, device="cpu"))
         # Fill host scheduling metadata with array operations; per-row tensor
         # indexing costs several microseconds per element on the host.
         import numpy as np

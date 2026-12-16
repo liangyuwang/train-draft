@@ -15,6 +15,7 @@ from ..core.communication import P2PTransfer
 from ..core.graph import wait_for_works
 from ..resharding.layout import Layout
 from ..runtime.backends.device import IncompleteNativeCompletion
+from ..runtime.backends.placement import resolve_device
 from ..runtime.weights import WeightSpec, WeightStore
 from ._transfer_plan import compile_batches
 
@@ -270,13 +271,11 @@ def bind(*, group, endpoint: Source | Target | Callable[[], Source | Target], co
             endpoint = endpoint()
         slots = _local_slots(endpoint)
         source = isinstance(endpoint, Source)
-        device = torch.device(endpoint.store.device if source else endpoint.device)
+        device = resolve_device(torch, endpoint.store.device if source else endpoint.device)
         if device.type not in ("cpu", "cuda"):
             raise ValueError("Weight handoff supports CPU and CUDA endpoints")
         if (data.backend == "nccl" or controls[0][1] == "nccl") and device.type != "cuda":
             raise ValueError("NCCL handoff requires a CUDA device on every endpoint")
-        if device.type == "cuda" and device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
         if device.type == "cuda":
             with torch.cuda.device(device):
                 torch.cuda.current_stream(device)

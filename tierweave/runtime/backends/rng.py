@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any, Callable, Sequence
 
+from .placement import resolve_device
+
 
 @dataclass(frozen=True)
 class TorchRNGOperations:
@@ -40,12 +42,10 @@ def prepare_rng(device: Any, *, torch_module: Any = None) -> TorchRNGOperations:
     if torch_module is None:
         import torch as torch_module
 
-    device = torch_module.device(device)
+    device = resolve_device(torch_module, device)
     if device.type not in {"cpu", "cuda"}:
         raise ValueError("RNG operations support only CPU or CUDA devices")
     if device.type == "cuda":
-        if device.index is None:
-            device = torch_module.device("cuda", torch_module.cuda.current_device())
         get_device_state = partial(torch_module.cuda.get_rng_state, device)
         set_device_state = partial(torch_module.cuda.set_rng_state, device=device)
         devices = (device.index,)
@@ -70,13 +70,9 @@ def normalize_cuda_rng_devices(
         raise TypeError("cuda_devices must be a sequence of CUDA devices")
     normalized = []
     for item in (() if devices is None else devices):
-        if type(item) is bool:
-            raise TypeError("A CUDA device index cannot be bool")
-        device = torch_module.device("cuda", item) if type(item) is int else torch_module.device(item)
+        device = resolve_device(torch_module, item)
         if device.type != "cuda":
             raise ValueError("cuda_devices must contain only CUDA devices")
-        if device.index is None:
-            device = torch_module.device("cuda", torch_module.cuda.current_device())
         if device in normalized:
             raise ValueError("cuda_devices must not repeat a CUDA device")
         normalized.append(device)

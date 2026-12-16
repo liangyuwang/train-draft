@@ -16,6 +16,12 @@ class Storage:
     pass
 
 
+class _Dtype(str):
+    @property
+    def itemsize(self):
+        return {"torch.float32": 4, "torch.bfloat16": 2}[self]
+
+
 class Tensor:
     layout = "torch.strided"
     is_nested = False
@@ -31,7 +37,7 @@ class Tensor:
         return math.prod(self.shape)
 
     def element_size(self):
-        return {"torch.float32": 4, "torch.bfloat16": 2}[self.dtype]
+        return _Dtype(self.dtype).itemsize
 
     def narrow(self, axis, offset, count):
         if axis != 0 or offset + count > self.numel():
@@ -50,8 +56,8 @@ class Tensor:
 
 
 class TrackedTorch:
-    float32 = "torch.float32"
-    bfloat16 = "torch.bfloat16"
+    float32 = _Dtype("torch.float32")
+    bfloat16 = _Dtype("torch.bfloat16")
     strided = "torch.strided"
 
     def __init__(self):
@@ -76,7 +82,8 @@ class TemporaryOptimizerBufferTests(unittest.TestCase):
 
     def test_prepare_reserves_budget_without_allocating_device_storage(self):
         pool = PinnedPool(128, pin=False, device="cuda:0")
-        pool.prepare("temporary", {"float32": 16}, 2, persistent=False)
+        with patch.object(self.torch, "empty", side_effect=AssertionError("Unexpected allocation")):
+            pool.prepare("temporary", {"float32": 12, "bfloat16": 8}, 2, persistent=False)
         self.assertEqual(pool.reserved_bytes, 128)
         self.assertEqual(pool.allocated_bytes, 0)
         self.assertFalse(self.torch.device_allocations)

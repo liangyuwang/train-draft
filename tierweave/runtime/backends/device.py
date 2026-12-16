@@ -14,6 +14,7 @@ import threading
 from types import MappingProxyType
 from typing import Any, Callable
 
+from .placement import resolve_device
 from .rng import prepare_rng
 
 
@@ -127,11 +128,9 @@ def prepare_device_operations(device: Any, *, torch_module: Any = None) -> Torch
         import torch as torch_module
 
     torch = torch_module
-    device = torch.device(device)
+    device = resolve_device(torch, device)
     capabilities = get_device_capabilities(device.type)
     is_cuda = device.type == "cuda"
-    if is_cuda and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
     pin_host_memory = capabilities.pin_host_memory
     tensor_type = torch.Tensor
 

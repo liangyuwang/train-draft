@@ -261,7 +261,7 @@ class DistributedInferenceBackend:
                 packet = self._input[:3]
                 if self.rank == 0:
                     packet.copy_(torch.tensor((max_tokens, *struct.unpack("<2q", uuid4().bytes)),
-                                               dtype=torch.int64))
+                                               dtype=torch.int64, device="cpu"))
                 binding.broadcast(packet, src=self.group.ranks[0])
                 max_tokens, *nonce = packet.cpu().tolist()
         except BaseException as cause:
@@ -378,7 +378,7 @@ class DistributedInferenceBackend:
             # Gloo workers may write outside the caller's InferenceMode context.
             with torch.inference_mode(False), torch.no_grad():
                 if self.rank == 0:
-                    buffers["header"].copy_(torch.tensor(header, dtype=torch.int64))
+                    buffers["header"].copy_(torch.tensor(header, dtype=torch.int64, device="cpu"))
                 self._command_communication.broadcast(buffers["header"], src=self.group.ranks[0])
                 received = tuple(buffers["header"].cpu().tolist())
                 ordinal, opcode, size, rows, columns, close, rejected = received
@@ -391,7 +391,7 @@ class DistributedInferenceBackend:
                     metadata = buffers["metadata"][:size + rows]
                     token_view = buffers["tokens"][:rows * columns]
                     if self.rank == 0:
-                        metadata.copy_(torch.tensor(list(encoded), dtype=torch.uint8))
+                        metadata.copy_(torch.tensor(list(encoded), dtype=torch.uint8, device="cpu"))
                         if source is not None:
                             token_view.copy_(source.reshape(-1))
                     self._command_communication.broadcast(metadata, src=self.group.ranks[0])

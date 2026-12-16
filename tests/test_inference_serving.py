@@ -73,7 +73,7 @@ class _Engine:
                 assert self.gate.wait(10), "Test did not release the engine gate"
             if len(self.calls) == self.fail_call:
                 raise RuntimeError("engine batch failed")
-            output = torch.zeros((*tokens.shape, self.limits.vocab_size))
+            output = torch.zeros((*tokens.shape, self.limits.vocab_size), device=tokens.device)
             for row, identifier in enumerate(identifiers):
                 for col, token in enumerate(tokens[row].tolist()):
                     self.histories[identifier].append(token)
@@ -138,6 +138,18 @@ class InferenceServingTests(unittest.TestCase):
                 handles = [service.submit(prompt, SamplingParams(max_new_tokens=4)) for prompt in prompts]
                 self.assertEqual([handle.result(10).token_ids for handle in handles], expected)
             self.assertEqual(engine.cache.num_free_pages, 16)
+
+    def test_worker_submits_cpu_tokens_under_non_cpu_default_device(self):
+        import torch
+
+        class Serving(InferenceServing):
+            def _run(self):
+                with torch.device("meta"):
+                    super()._run()
+
+        with Serving(_Engine()) as service:
+            result = service.generate([1], SamplingParams(max_new_tokens=2), timeout=5)
+            self.assertEqual(result.token_ids, (2, 3))
 
     def test_greedy_stream_stop_and_borrowed_engine_lifetime(self):
         engine = _Engine()

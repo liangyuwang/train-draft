@@ -142,6 +142,13 @@ class FlashInferBackendTests(unittest.TestCase):
         self.assertEqual(backend.nbytes, size)
         backend.prepare_cache(12, 2, {}, max_batch_size=3, max_seq_len=9)
 
+    def test_page_table_staging_ignores_default_device(self):
+        backend = self.fake_backend()
+        batch = self.state().batch
+        with self.torch.device("meta"):
+            backend.plan_metadata(batch)
+        self.assertEqual(self.plans[-1][2][2], [0, 1, 2, 3, 4])
+
     def test_plan_reuse_requires_unchanged_complete_metadata(self):
         backend = self.fake_backend()
         state = self.state()

@@ -9,6 +9,8 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import Any, Mapping
 
+from .placement import resolve_device
+
 
 def prepare_compile_options(options: Mapping[str, Any], *, fixed_choices: bool = False) -> dict[str, Any]:
     """Copy native options, optionally selecting calculations without timing.
@@ -129,7 +131,7 @@ def compile_environment(device: Any, *, backend: str = "inductor",
     import platform
     import torch
 
-    device = torch.device(device)
+    device = resolve_device(torch, device)
     record = {
         "torch": str(torch.__version__), "device": device.type,
         "cpu": (platform.machine(), torch.backends.cpu.get_cpu_capability()),
@@ -302,7 +304,7 @@ def run_compile_validation(call: Any, args: tuple[Any, ...] = (), *, device: Any
     import torch
     from .device import IncompleteNativeCompletion
 
-    target = torch.device(device)
+    target = resolve_device(torch, device)
     if target.type == "cpu":
         return call(*args, **(kwargs or {}))
     if target.type != "cuda":

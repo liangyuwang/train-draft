@@ -204,7 +204,7 @@ class PinnedPool:
                 ):
                     raise ValueError("Buffer slots are already configured with a different layout")
                 return
-            size = sum(torch.empty((), dtype=getattr(torch, name)).element_size() * n
+            size = sum(getattr(torch, name).itemsize * n
                        for name, n in capacities.items()) * count
             if self.reserved_bytes + size > self.capacity_bytes:
                 raise MemoryError("Configured buffer slots exceed the byte budget")

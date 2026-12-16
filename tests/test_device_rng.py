@@ -54,6 +54,34 @@ class PreparedRNGTests(unittest.TestCase):
         set_device.assert_called_once_with(snapshot, device=self.torch.device("cuda:2"))
         fork.assert_called_once_with(devices=(2,))
 
+    def test_explicit_ordinals_cannot_select_another_device_or_current_stream(self):
+        from tierweave.runtime.backends.device import prepare_device_operations
+        from tierweave.runtime.backends.torch import TorchBackend
+        from tierweave.runtime.weights import WeightStore
+        from tierweave.training.checkpointing.states import RNGState
+
+        cuda = self.torch.cuda
+        with patch.object(cuda, "current_device", side_effect=AssertionError("Unexpected current device")), \
+                patch.object(cuda, "is_available", side_effect=AssertionError("Unexpected CUDA probe")):
+            for index in (128, 255, 256, 257):
+                for bind in (prepare_device_operations, prepare_rng, WeightStore, TorchBackend):
+                    with self.subTest(index=index, bind=bind), self.assertRaises(ValueError):
+                        bind(f"cuda:{index}")
+                for item in (index, f"cuda:{index}"):
+                    with self.subTest(item=item), self.assertRaises(ValueError):
+                        RNGState(cuda_devices=[item])
+            self.assertEqual(prepare_rng("cuda:3").device.index, 3)
+            self.assertEqual(RNGState(cuda_devices=[2]).descriptor().as_dict()["layout"]["cuda_devices"],
+                             ["cuda:2"])
+
+    def test_execution_checks_visible_devices_before_allocating_streams(self):
+        from tierweave.runtime.backends.torch import TorchBackend
+
+        cuda = self.torch.cuda
+        with patch.object(cuda, "is_available", return_value=True), patch.object(cuda, "device_count", return_value=2):
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                TorchBackend("cuda:2")
+
     def test_default_generator_alias_lookup_tracks_later_initialization(self):
         torch = self.torch
         device, generator = torch.device("cuda:0"), object()

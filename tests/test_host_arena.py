@@ -4,6 +4,7 @@ import mmap
 import os
 import threading
 import unittest
+from unittest.mock import patch
 
 from tierweave.runtime.host_memory import HostArena
 
@@ -17,6 +18,13 @@ class HostArenaTests(unittest.TestCase):
         self.torch = torch
         self.arena = HostArena.create(4, torch.float32)
         self.addCleanup(self.arena.close)
+
+    def test_size_uses_dtype_metadata_without_allocating_a_temporary_tensor(self):
+        with patch.object(self.torch, "empty", side_effect=AssertionError("Unexpected allocation")):
+            arena = HostArena.create(7, "bfloat16")
+        self.addCleanup(arena.close)
+        self.assertEqual(arena._mapping.size(), HostArena._HEADER_BYTES + 14)
+        self.assertEqual(arena.tensor.device.type, "cpu")
 
     def test_version_publication_and_rewind_preserve_payload(self):
         arena = self.arena

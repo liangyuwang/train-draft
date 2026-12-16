@@ -20,6 +20,7 @@ from ..completion import _ValueCompletion
 from ..profiling import RuntimeProfiler, profile_task
 from ..communication_policy import CommunicationCapability, claim_device, release_device
 from .device import prepare_device_operations
+from .placement import resolve_device
 
 
 def _validate_communication_order(task: Task) -> None:
@@ -228,14 +229,9 @@ class TorchBackend:
         import torch
 
         self.torch = torch
-        self.device = torch.device(device)
+        self.device = resolve_device(torch, device, execution=True)
         if self.device.type not in {"cpu", "cuda"}:
             raise ValueError("Only CPU and CUDA devices are supported")
-        if self.device.type == "cuda":
-            if not torch.cuda.is_available():
-                raise RuntimeError("CUDA is unavailable; use an existing CUDA-enabled environment")
-            if self.device.index is None:
-                self.device = torch.device("cuda", torch.cuda.current_device())
         self.device_operations = prepare_device_operations(self.device, torch_module=torch)
         self._execution_lease = _ExecutionLease()
         self._pool = self._execution_lease.worker_pool(cpu_workers, "tierweave-cpu")

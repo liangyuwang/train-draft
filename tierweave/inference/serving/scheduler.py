@@ -450,7 +450,7 @@ class InferenceServing:
                 raise RuntimeError("Model version changed during a generation request")
         tokens = [request.inputs[request.prefilled:request.prefilled + length] if prefill else
                   (request.generated[-1],) for request in batch]
-        inputs = torch.tensor(tokens, dtype=torch.int64)
+        inputs = torch.tensor(tokens, dtype=torch.int64, device="cpu")
         greedy, sample = [], []
         for index, request in enumerate(batch):
             if not prefill or request.prefilled + length == len(request.inputs):

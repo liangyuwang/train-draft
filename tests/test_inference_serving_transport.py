@@ -248,6 +248,11 @@ class ServingTransportTests(unittest.TestCase):
         self.assertEqual(len(service.engine.released), 1)
         self.assertFalse(service.engine.histories)
 
+    def test_command_setup_and_metadata_ignore_default_device(self):
+        with self.torch.device("meta"):
+            leader, follower = self.backend(0), self.backend(1)
+            self.exchange(leader, follower, "create", ("会话",))
+
     def test_commands_roundtrip_and_scratch_never_escapes(self):
         leader, follower = self.backend(0), self.backend(1)
         expected_bytes = (self.group.size + 1) * 48 + 7 * 8 + 64 + 2 + 2 * 3 * 8

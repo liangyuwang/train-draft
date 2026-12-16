@@ -153,7 +153,7 @@ class HostArena:
             raise ValueError("Allocation rank must be a nonnegative integer")
         if group is None and (rank != owner or rank != allocation_rank):
             raise ValueError("A singleton host arena must be owned by its local rank")
-        size = cls._HEADER_BYTES + numel * torch.empty((), dtype=dtype).element_size()
+        size = cls._HEADER_BYTES + numel * dtype.itemsize
         dist = None
         if group is not None:
             import torch.distributed as dist
