@@ -289,7 +289,8 @@ def plan_joint_communication(
             raise ValueError("Owner transfers require direct updates without optimizer subgroups")
         for item in owner_transfers:
             group = groups.get(item.group)
-            if group is None or group.size < 2 or item.ranks != group.ranks:
+            if (group is None or item.ranks != group.ranks
+                    or group.size == 1 and (not item.sharded or blocks is None)):
                 raise ValueError("Owner transfer rank order must match its replica group")
         if owner_transfers[0].sharded:
             if logical_stages != 1:
@@ -300,7 +301,8 @@ def plan_joint_communication(
                 raise ValueError("Sharded weight transfers must cover every key")
             hybrid = owner_transfers[0].sliced.hybrid
             if blocks is not None:
-                if weight_phases is None or sliced_optimizer_plan is not None or hybrid is not None:
+                if (weight_phases is None or sliced_optimizer_plan is not None
+                        or any(item.sliced.hybrid is not None for item in owner_transfers)):
                     raise ValueError("Sharded block communication requires phase tasks and non-hybrid direct AdamW")
                 block_weights = block_weight_transfers(blocks, owner_transfers)
             elif len({item.group for item in owner_transfers}) != 1 or len(owner_transfers[0].ranks) != mesh.world_size:
@@ -402,6 +404,8 @@ def plan_joint_communication(
 
     def add_weights(phase_task, plan, previous, *, gather):
         for key in plan.parameter_keys:
+            if len(block_weights[key].ranks) == 1:
+                continue
             node = f"{phase_task}/{'gather' if gather else 'reduce'}/{key}"
             if node not in planned_uses:
                 planned_uses[node] = WeightUse(node, block_weights[key], None if gather else phase_task)

@@ -523,6 +523,19 @@ actual groups against token ownership and compares batch shapes within
 each context, tensor and pipeline group. It reuses the optimizer setup
 exchange for these checks.
 
+For [native expert parallelism](../tierweave/modeling/gpt/components/ffn/moe.py),
+the router receives local token contributions on the full replica group.
+A dispatched expert sees all tokens sent to its EP lane. Sum its gradients
+only across copies of that global expert. With four ranks and EP=2, the
+expert groups are (0, 2) and (1, 3). With EP=4, each expert has one owner.
+A unique local key borrows a separate compute view and accumulates its
+gradient locally. It has no AG or RS. This mixed layout requires the
+ordered block registry and at least one multi-rank weight group on every
+rank. An empty route still participates in the forward and backward
+protocols. Its zero gradient goes through normal optimizer handling,
+including any momentum or weight decay. Physical expert packs remain
+outside this path.
+
 Keep TP ranges unchanged when changing DP size. The checkpoint provider
 agrees on the logical coordinates of each physical key across its replicas.
 One rank substituting another lane's equally shaped ranges fails the save.
@@ -959,7 +972,9 @@ lifetime choices, with its own validation before exposure.
 [FSDP with TP and SP](validation.md#stage-6-tensor-and-sequence-parallelism)
 uses the model's existing communication and contribution contracts.
 [Context parallelism](validation.md#stage-6-context-parallelism) also has
-CPU coverage. The next combination is expert parallelism.
+CPU coverage. [Expert parallelism](validation.md#stage-6-expert-parallelism)
+covers separate replica groups and single-owner experts.
+The next target is the unequal Block schedule comparison.
 
 ```mermaid
 flowchart TD

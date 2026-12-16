@@ -76,7 +76,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
     """Bind local training blocks. batch_shape fixes the global token length and per-DP microbatch size.
 
     Sharded weights require device fields, an explicit scratch budget and a
-    communicator with AG/RS implementations for every parameter replica group.
+    communicator with AG/RS implementations for each multi-rank parameter replica group.
     """
     import random
     import torch

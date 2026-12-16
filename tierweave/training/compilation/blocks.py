@@ -507,7 +507,7 @@ class _ChunkLowerer:
                 upstream = self._add(task_id if boundary else f"{name}/input_gradient", Lane.COMPUTE,
                     TaskValue(computed, item=0), (computed,), public=boundary)
             if sharded is not None:
-                reductions = sharded.reduce(self._add, name, keys, computed)
+                reductions = sharded.reduce(self._add, name, keys, computed, self.store, self._version)
                 self.last_backward.update(reductions)
             elif cpu_keys:
                 def copy_gradients(ctx: TaskContext, source=computed, lease=reserved) -> Any:

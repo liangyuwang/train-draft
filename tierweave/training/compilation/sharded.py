@@ -17,6 +17,8 @@ def block_weight_transfers(
     by_key = {transfer.keys[0]: transfer for transfer in transfers}
     groups = {transfer.group: transfer.ranks for transfer in transfers}
     members = {name: set(ranks) for name, ranks in groups.items()}
+    if {rank for ranks in members.values() if len(ranks) > 1 for rank in ranks} != blocks.keys():
+        raise ValueError("Sharded block plans require a multi-rank replica group on every rank")
     reference = tuple((plan.id, plan.activation_policy) for plan in blocks[0])
     sites = {}
     covered = set()
@@ -118,13 +120,19 @@ class ShardedWeights:
 
         return add(f"{name}/load", Lane.AUX_COMPUTE, acquire, tuple(gathers.values()) or dependencies)
 
-    def reduce(self, add, name, keys, backward):
+    def reduce(self, add, name, keys, backward, store, version):
         reductions = {}
         for key in keys:
             transfer = self.transfers[key]
             if transfer.shard_degree == 1:
-                task = add(f"{name}/reduce/{key}", Lane.AUX_COMPUTE,
-                           lambda ctx, key=key: ctx.get(backward)[1].pop(key), (backward,))
+                def local(ctx, key=key, replicated=len(transfer.ranks) > 1):
+                    gradient = ctx.get(backward)[1].pop(key)
+                    if replicated:
+                        # A singleton HSDP row still needs its column SUM.
+                        return gradient
+                    store.accumulate_sharded_gradient(key, gradient, version(ctx), ctx)
+
+                task = add(f"{name}/reduce/{key}", Lane.AUX_COMPUTE, local, (backward,))
             else:
                 task = add(f"{name}/reduce/{key}", Lane.AUX_COMPUTE, _unbound, (backward,))
                 self.uses.append(WeightUse(task, transfer, backward))

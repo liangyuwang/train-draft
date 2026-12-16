@@ -153,7 +153,9 @@ def plan_owner_transfers(
     for part in sliced.transfers if sliced is not None else (None,):
         group = part.group if part is not None else whole_owner_group
         replica = groups.get(group)
-        if replica is None or replica.size < 2 or plan.optimizer_plan is not None:
+        if (replica is None or plan.optimizer_plan is not None
+                or replica.size == 1 and (part is None or sliced.weight_partition != "sharded"
+                                         or part.hybrid is not None or sliced.muon_keys)):
             raise ValueError(f"Owner transfer group {group!r} requires replicated direct AdamW parameters")
         if part is None:
             buckets = _whole_buckets(group, plan, replica.ranks)

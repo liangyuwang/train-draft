@@ -804,7 +804,7 @@ def compile_training_preview(
     group_names = (() if _whole_owner_group is None else (_whole_owner_group,))
     if sliced_plan is not None:
         group_names = tuple(dict.fromkeys(
-            name for t in sliced_plan.transfers for name in
+            name for t in sliced_plan.transfers if len(t.ranks) > 1 for name in
             ((t.group,) if t.hybrid is None else tuple(g.name for g in t.hybrid.shards if g.size > 1))))
     selections = {}
     for group_name in group_names:
@@ -989,7 +989,7 @@ def compile_training_preview(
                 "padding_elements": t.width * t.sliced.shard_degree - t.sliced.numel,
                 "gather_temporary_bytes": t.staging_bytes,
                 "reduce_temporary_bytes": t.staging_bytes + t.clone_bytes,
-                **({"implementations": selections[t.group]} if t.sliced.hybrid is None else {
+                **({"implementations": selections.get(t.group, {})} if t.sliced.hybrid is None else {
                     "shard_degree": t.sliced.shard_degree, "copies": t.sliced.hybrid.copies,
                     "shard_groups": tuple(g.ranks for g in t.sliced.hybrid.shards),
                     "replica_groups": tuple(g.ranks for g in t.sliced.hybrid.replicas),

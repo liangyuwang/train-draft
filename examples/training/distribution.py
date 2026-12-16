@@ -128,6 +128,14 @@ def _agree_training_setup(model, config, parallel, rank, control_group, *, commu
     from .optimizer import model_optimizer_policy
 
     def local_policy():
+        width = parallel.tp * parallel.cp
+        if parallel.ep > 1 and (not model.config.num_experts or model.config.num_experts % parallel.ep):
+            raise ValueError("Training EP requires num_experts divisible by ep and greater than zero")
+        if (width > 1 or parallel.ep > 1) and model.config.dropout:
+            raise ValueError("Model-parallel training requires dropout=0")
+        if width > 1 and config.attention != "sdpa":
+            raise ValueError("Native training TP/CP requires sdpa attention")
+
         if (not isinstance(batch_shape, (list, tuple)) or len(batch_shape) != 2
                 or any(type(n) is not int or n < 1 for n in batch_shape) or batch_shape[1] > model.config.block_size):
             raise ValueError("batch_shape must be a positive (batch, sequence) within model context")
@@ -199,13 +207,6 @@ def build_local_model(model_config, config, parallel, rank, communicator, batch_
 
     width = parallel.tp * parallel.cp
     sequence_degree, sequence_index = sequence_partition(parallel, rank)
-    if parallel.ep > 1 and (not model_config.num_experts or model_config.num_experts % parallel.ep):
-        raise ValueError("Training EP requires num_experts divisible by ep and greater than zero")
-    if (width > 1 or parallel.ep > 1) and model_config.dropout:
-        raise ValueError("Model-parallel training requires dropout=0")
-    if width > 1 and config.attention != "sdpa":
-        raise ValueError("Native training TP/CP requires sdpa attention")
-
     torch.manual_seed(config.seed)
     model = build_model(model_config, attention=config.attention)
     optimizer_policy = _agree_training_setup(model, config, parallel, rank, control_group,

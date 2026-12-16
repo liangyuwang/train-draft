@@ -236,10 +236,12 @@ def plan_sliced_transfers(
                     for b in buckets):
         raise ValueError("Sliced Muon requires device masters and state for all buckets")
     replicas = {group.name: group.ranks for group in groups}
+    # A physical expert can be unique while the dense weights still shard.
+    allow_local = weight_partition == "sharded" and not muon and hybrid is None
     grouped: dict[tuple[int, str, str | None], list[BucketLayout]] = {}
     for bucket in buckets:
         members = replicas.get(bucket.group, ())
-        if (len(members) < 2 or bucket.owner_rank not in members or bucket.optimizer_owners
+        if ((len(members) < 2 and not allow_local) or bucket.owner_rank not in members or bucket.optimizer_owners
                 or bucket.optimizer_unit is not None or bucket.residency != "resident"
                 or bucket.gradient_residency != "device"
                 or bucket.effective_gradient_reduction_device != "device"
@@ -292,6 +294,8 @@ def plan_sliced_transfers(
             by_key[key] = transfer
         for rank in members:
             local[rank].append(transfer)
+    if allow_local and any(not any(len(t.ranks) > 1 for t in values) for values in local.values()):
+        raise ValueError("Sharded weights require a replicated transfer on every rank")
     if any(not values for values in local.values()):
         raise ValueError("Sliced optimizer layout requires at least one transfer per rank")
     return SlicedPlan(tuple(transfers), ranks,

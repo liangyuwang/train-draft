@@ -78,6 +78,31 @@ class ShardedModulePreviewTests(unittest.TestCase):
             self.assertEqual(len(calls), 6)
             self.assertEqual({c["group"] for c in calls}, {"dense", f"copies{rank['rank'] % 2}"})
 
+    def test_unique_experts_have_local_tasks_and_only_the_router_uses_shard_collectives(self):
+        groups = (GroupSpec("router", "replica", (0, 1)), GroupSpec("ep", "ep", (0, 1)),
+                  GroupSpec("lane0", "replica", (0,)), GroupSpec("lane1", "replica", (1,)))
+        mesh = ParallelTopology(GroupRegistry(2, groups))
+        fields = dict(master_weight_residency="device", optimizer_state_residency="device")
+        specs = [ParameterLayoutSpec(key, (3, 2), 0, group, dtype="float32", owner_rank=owner,
+                     state_names=("first_moment", "second_moment"), **fields)
+                 for key, group, owner in (("gate", "router", 0), ("e0", "lane0", 0), ("e1", "lane1", 1))]
+        layout = plan_bucket_layout(specs, groups, rank_stages={0: 0, 1: 0})
+        params = tuple(ParameterDescription(p, optimizer=OptimizerConfig(kind="adamw"), **fields)
+                       for p in layout.placements)
+        ops = BlockCommunication(forward=FusedOpContract("dispatch", "ep", "moe"),
+                                 backward=FusedOpContract("return", "ep", "moe"))
+        ranks = tuple(RankDescription(i, (InvocationDescription("moe", ("gate", f"e{i}"), communication=ops),))
+                      for i in range(2))
+        result = _preview(TrainingDescription(mesh, params, ranks, (), layout_plan=layout, device_type="cpu",
+            microbatches=1, scheduling=SchedulingPolicy({"communication_temporary_bytes": 256})))
+        for i, rank in enumerate(result["ranks"]):
+            key = result["metadata"]["fsdp"]["keys"][f"e{i}"]
+            self.assertEqual(key["valid_elements_per_owner"], [6])
+            self.assertEqual(key["implementations"], {})
+            self.assertEqual(key["reduce_temporary_bytes"], 0)
+            groups = [c["group"] for c in rank["manifest"] if c["group"] != "world"]
+            self.assertEqual(groups, ["router", "ep", "router", "ep", "router"])
+
     def test_group_members_must_agree_on_order_even_for_equal_shapes(self):
         model = _description()
         last = model.ranks[-1]

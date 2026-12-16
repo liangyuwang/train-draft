@@ -1,5 +1,22 @@
 # Validation boundaries
 
+## Stage 6 expert parallelism
+
+Four disjoint unittest batches covered all 365 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,259 tests, 3,208 passed and 51 were skipped.
+
+On 2026-12-16, the [NanoGPT comparison](../tests/test_fsdp_model_parallel.py)
+used four CPU/Gloo ranks with EP=2 and EP=4. Two top-k choices for a
+single token left experts 2 and 3 idle for the first update. The test
+checked zero gradients on those experts, a nonzero router gradient,
+the exact number of AG/RS calls per group, loss and two updates of every
+master and AdamW moment. Additional cases combined EP=2 with CP and with
+TP plus SP. Ranks rejected an inconsistent expert count during setup.
+[Preview](../tests/test_fsdp_model_parallel_preview.py) checked local-only
+expert keys and the router collectives around dispatch and return. This
+covers the direct native layout. Packed kernels and GPU transport were
+not exercised.
+
 ## Stage 6 context parallelism
 
 Four disjoint unittest batches covered all 365 test modules on macOS arm64

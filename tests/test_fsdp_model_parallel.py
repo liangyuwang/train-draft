@@ -1,4 +1,4 @@
-"""NanoGPT FSDP with tensor, sequence and context parallel token layouts."""
+"""NanoGPT FSDP with tensor, sequence, context and expert parallelism."""
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
@@ -30,7 +30,7 @@ def _worker(rank, rendezvous, cases):
             mesh = training_topology(parallel)
             routes = {g.name: {"reduce_scatter": "torch_all_reduce_slice",
                                "all_gather_into_tensor": "torch_all_gather_concat"}
-                      for g in mesh.groups() if g.kind == "replica"}
+                      for g in mesh.groups() if g.kind == "replica" and g.size > 1}
             with closing(ProcessGroups.create(mesh, backend="gloo", warmup=False)) as groups:
                 _compare(rank, parallel, Communicator(groups, implementations=routes))
             if parallel == ParallelConfig(dp=2, cp=2):
@@ -55,17 +55,35 @@ def _reject_mixed_samples(rank, mesh, parallel):
             raise AssertionError("accepted a context group crossing independent samples")
 
 
+def _idle_lane_token(reference, model):
+    """Choose a real token whose top two experts both live on the first EP lane."""
+    import torch
+
+    selected = []
+    router = reference.get_submodule("blocks.0.mlp.router")
+    with torch.no_grad(), router.register_forward_hook(
+            lambda _, args, logits: selected.append(logits.topk(model.top_k).indices)):
+        reference(torch.arange(model.vocab_size).view(-1, 1))
+    candidates = (selected[0] < model.num_experts // 2).all(dim=1).nonzero()
+    if not len(candidates):
+        raise AssertionError("Fixture requires a token routed entirely to the first EP lane")
+    return int(candidates[0, 0])
+
+
 def _compare(rank, parallel, comm):
     import torch
     import torch.distributed as dist
 
     check = unittest.TestCase()
     length = 8 if parallel.cp > 1 and parallel.sequence_parallel else 6
-    model = NanoGPTConfig(vocab_size=17, block_size=length, n_layer=1, n_head=2, n_embd=8, bias=True)
+    idle_case = parallel.ep > 1 and parallel.cp == parallel.tp == 1
+    model = NanoGPTConfig(vocab_size=17, block_size=1 if idle_case else length, n_layer=1, n_head=2, n_embd=8,
+                          bias=True, num_experts=4 if parallel.ep > 1 else 0, top_k=2 if parallel.ep > 1 else 1)
     config = TrainConfig(parallel=parallel, batch_size=2, microbatches=2, learning_rate=.001,
                          grad_clip=.1, bucket_target_bytes=256, offload=())
     torch.manual_seed(config.seed)
     reference = build_model(model)
+    token = _idle_lane_token(reference, model) if idle_case else None
     parameters = dict(reference.named_parameters())
     recipes = optimizer_configs(reference, config)
     optimizer = torch.optim.AdamW([{"params": [p], "weight_decay": recipes[k].weight_decay}
@@ -82,6 +100,12 @@ def _compare(rank, parallel, comm):
                   check.assertRaisesRegex(ValueError, "settings.*differ"),
                   make_session(model, replace(config, parallel=mode), **settings, **options)):
                 check.fail("inconsistent sharding")
+
+    if parallel == ParallelConfig(dp=4, ep=2):
+        invalid = replace(model, num_experts=3) if rank == 1 else model
+        with (check.assertRaisesRegex(ValueError, "rank 1.*num_experts"),
+              make_session(invalid, config, **settings, **sharded)):
+            check.fail("one participant supplied an indivisible expert count")
 
     if parallel == ParallelConfig(dp=2, cp=2):
         for length, reason in ((5, "divisible"), (4, "settings.*differ")):
@@ -104,10 +128,21 @@ def _compare(rank, parallel, comm):
             check.assertEqual(len(qkv.ranges), 3)
         check.assertEqual(session.loss_replication, 1 if parallel.sequence_parallel else parallel.tp)
         check.assertIsNone(session.store.optimizer_plan)
+        def replica_group(key):
+            if ".experts." in key:
+                return f"expert-copy/{rank % parallel.ep}"
+            return f"tp-copy/{rank % parallel.tp}" if shards[key].is_sharded else "dp"
+
+        if parallel.ep > 1:
+            experts = {int(k.split(".experts.")[1].split(".")[0]) for k in shards if ".experts." in k}
+            start = (rank % parallel.ep) * (model.num_experts // parallel.ep)
+            check.assertEqual(experts, set(range(start, start + model.num_experts // parallel.ep)))
         expected_calls = Counter()
         for call in session.calls:
             for key in call.block.parameter_keys:
-                group = f"tp-copy/{rank % parallel.tp}" if shards[key].is_sharded else "dp"
+                group = replica_group(key)
+                if comm.groups.specs[group].size == 1:
+                    continue
                 expected_calls["all_gather_into_tensor", group] += 2 * config.microbatches
                 expected_calls["reduce_scatter", group] += config.microbatches
         submit = comm.shard_collective
@@ -125,6 +160,8 @@ def _compare(rank, parallel, comm):
             optimizer.zero_grad(set_to_none=True)
             batches, expected_loss = [], 0.
             for tokens, targets in data:
+                if idle_case and step == 0:
+                    tokens.fill_(token)
                 loss = causal_loss_sum(reference(tokens), targets) * scale
                 loss.backward()
                 expected_loss += float(loss.detach())
@@ -137,6 +174,11 @@ def _compare(rank, parallel, comm):
                     torch.testing.assert_close(part, full.chunk(token_parts, dim=1)[interval])
                 batches.append(Microbatch(*local))
             gradients = {k: p.grad.clone() for k, p in parameters.items()}
+            if idle_case and step == 0:
+                for name, value in gradients.items():
+                    if ".experts." in name and int(name.split(".experts.")[1].split(".")[0]) >= 2:
+                        check.assertEqual(value.count_nonzero().item(), 0)
+                check.assertGreater(gradients["blocks.0.mlp.router.weight"].norm().item(), 0)
             norm = torch.nn.utils.clip_grad_norm_(reference.parameters(), config.grad_clip)
             check.assertGreater(float(norm), config.grad_clip)
             optimizer.step()
@@ -162,8 +204,12 @@ def _compare(rank, parallel, comm):
                         dense = torch.cat([dense.narrow(shard.axis, a, b - a) for a, b in shard.ranges],
                                           dim=shard.axis)
                     # CP contributes distinct intervals even when ordinary TP lanes duplicate tokens.
-                    degree, ordinal = ((parallel.dp * parallel.cp, rank // parallel.tp)
-                                       if shard.is_sharded else (4, rank))
+                    if ".experts." in key:
+                        degree, ordinal = 4 // parallel.ep, rank // parallel.ep
+                    elif shard.is_sharded:
+                        degree, ordinal = parallel.dp * parallel.cp, rank // parallel.tp
+                    else:
+                        degree, ordinal = 4, rank
                     width = (dense.numel() + degree - 1) // degree
                     expected = dense.flatten()[ordinal * width:(ordinal + 1) * width]
                     torch.testing.assert_close(actual, expected, rtol=2e-4, atol=atol,
@@ -183,6 +229,10 @@ class FSDPModelParallelTests(unittest.TestCase):
     def test_context_intervals_with_and_without_duplicate_tp_lanes(self):
         self._run(ParallelConfig(dp=2, cp=2), ParallelConfig(tp=2, cp=2),
                   ParallelConfig(tp=2, cp=2, sequence_parallel=True))
+
+    def test_expert_replica_groups_with_an_idle_lane_and_context_parallelism(self):
+        self._run(ParallelConfig(dp=4, ep=2), ParallelConfig(dp=4, ep=4), ParallelConfig(dp=2, cp=2, ep=2),
+                  ParallelConfig(dp=2, tp=2, ep=2, sequence_parallel=True))
 
     def _run(self, *cases):
         import torch.multiprocessing as mp
