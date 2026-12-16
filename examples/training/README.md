@@ -320,7 +320,7 @@ prepared data and a shared output/checkpoint directory. Single-host runs use
 The Python [session builder](session.py) accepts `weight_partition="sharded"`
 and a positive `communication_temporary_bytes` scratch budget. Set
 `offload=()` explicitly, use FP32 eager AdamW and register both shard
-collectives for every weight replica group. The [TP/SP test](../../tests/test_fsdp_model_parallel.py)
+collectives for every weight replica group. The [TP/SP and CP test](../../tests/test_fsdp_model_parallel.py)
 shows a four-rank Gloo configuration. The example initializes from complete
 CPU inputs. For bounded initialization use the [owned store input](../../docs/training_sharding.md#single-stage-fsdp).
 The training CLI and its full-weight evaluation helper retain the replicated

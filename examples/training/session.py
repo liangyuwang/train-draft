@@ -110,11 +110,8 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
             control_group = parent
     if batch_shape is None:
         batch_shape = (config.batch_size, model_config.block_size)
-    if (len(batch_shape) != 2 or any(type(n) is not int or n < 1 for n in batch_shape)
-            or batch_shape[1] > model_config.block_size):
-        raise ValueError("batch_shape must be a positive (batch, sequence) within model context")
     model, keys, shards, replicas, optimizer_policy = build_local_model(
-        model_config, config, parallel, rank, communicator, batch_shape[1], control_group=control_group,
+        model_config, config, parallel, rank, communicator, batch_shape, topology=topology, control_group=control_group,
         weight_partition=weight_partition, communication_temporary_bytes=communication_temporary_bytes)
     capacities = {}
     if sharded:

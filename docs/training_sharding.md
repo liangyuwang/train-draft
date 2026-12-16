@@ -511,6 +511,18 @@ one TP lane per sample. With sequence parallelism, each lane contributes
 distinct tokens. The module owns that decision. The storage layer sums
 the contributions it receives. See the [NanoGPT comparison](../tests/test_fsdp_model_parallel.py).
 
+In the example, [context parallelism](../examples/training/distribution.py)
+assigns different context intervals to CP lanes. The FSDP group for an
+unpartitioned weight includes all DP, CP and TP lanes. A TP-local matrix
+has only the DP and CP lanes at its TP coordinate. With TP=2 and CP=2,
+two duplicate TP lanes see each half of the sequence. When SP is enabled,
+each of the four lanes sees a distinct quarter. Include each independent
+contribution exactly once. The same block contracts still own the
+attention exchanges. Before binding modules, the example checks the
+actual groups against token ownership and compares batch shapes within
+each context, tensor and pipeline group. It reuses the optimizer setup
+exchange for these checks.
+
 Keep TP ranges unchanged when changing DP size. The checkpoint provider
 agrees on the logical coordinates of each physical key across its replicas.
 One rank substituting another lane's equally shaped ranges fails the save.
@@ -946,7 +958,8 @@ lifetime choices, with its own validation before exposure.
 [Stage 6 HSDP](validation.md#stage-6-hybrid-sharding) covers direct AdamW.
 [FSDP with TP and SP](validation.md#stage-6-tensor-and-sequence-parallelism)
 uses the model's existing communication and contribution contracts.
-The next combination is context parallelism.
+[Context parallelism](validation.md#stage-6-context-parallelism) also has
+CPU coverage. The next combination is expert parallelism.
 
 ```mermaid
 flowchart TD

@@ -122,13 +122,30 @@ class CanonicalGradientBlock:
         return self.block.backward(record, grad_output, lease, Sink(), **kwargs)
 
 
-def _agree_optimizer_policy(model, config, parallel, rank, control_group, weight_partition, communication_temporary_bytes):
-    """All participants decide on the same recipe before any rank drops parameters."""
+def _agree_training_setup(model, config, parallel, rank, control_group, *, communicator, batch_shape,
+                          topology, weight_partition, communication_temporary_bytes):
+    """Agree on token ownership and optimizer settings before binding distributed modules."""
     from .optimizer import model_optimizer_policy
+
+    def local_policy():
+        if (not isinstance(batch_shape, (list, tuple)) or len(batch_shape) != 2
+                or any(type(n) is not int or n < 1 for n in batch_shape) or batch_shape[1] > model.config.block_size):
+            raise ValueError("batch_shape must be a positive (batch, sequence) within model context")
+        if batch_shape[1] % sequence_partition(parallel, rank)[0]:
+            raise ValueError("The sequence length must be divisible by the training sequence degree")
+        if max(parallel.tp, parallel.cp, parallel.ep) > 1:
+            # Token offsets use rank arithmetic. Equally sized groups can
+            # otherwise mix independent samples without a shape mismatch.
+            actual = communicator.groups.parallel
+            for group in topology.groups():
+                if group.kind in {"tp", "cp", "tp_cp", "ep"} and rank in group.ranks:
+                    if actual.group_for_rank(group.kind, rank) != group:
+                        raise ValueError(f"Training group {group.name!r} disagrees with token ownership")
+        return model_optimizer_policy(model, config)
 
     world_size = parallel.dp * parallel.tp * parallel.cp * parallel.pp
     if world_size == 1:
-        return model_optimizer_policy(model, config)
+        return local_policy()
 
     import torch.distributed as dist
     from tierweave.training.checkpointing.contracts import metadata_digest
@@ -141,7 +158,7 @@ def _agree_optimizer_policy(model, config, parallel, rank, control_group, weight
     try:
         if dist.get_rank(control_group) != rank:
             raise ValueError("Training rank does not match the optimizer control group")
-        policy = model_optimizer_policy(model, config)
+        policy = local_policy()
         # Agree on the storage setup and certified communication capacity
         # before even plain DP can enter different sets of collectives.
         fields = ("optimizer", "muon_unit", "optimizer_rules", "lr_groups",
@@ -150,22 +167,27 @@ def _agree_optimizer_policy(model, config, parallel, rank, control_group, weight
                   "dtype", "offload", "block_offload", "residency", "gradient_reduction_device")
         settings = asdict(config)
         digest = metadata_digest((asdict(parallel), {key: settings[key] for key in fields}, policy.to_dict(),
-                                  weight_partition, communication_temporary_bytes))
-        packet = digest, None
+                                  asdict(model.config), weight_partition, communication_temporary_bytes))
+        packet = digest, tuple(batch_shape), None
     except Exception as error:
         failure = error
-        packet = None, f"{type(error).__name__}: {error}"
+        packet = None, None, f"{type(error).__name__}: {error}"
     packets = [None] * world_size
     dist.all_gather_object(packets, packet, group=control_group)
-    errors = [f"rank {rank}: {message}" for rank, (_, message) in enumerate(packets) if message]
+    errors = [f"rank {rank}: {message}" for rank, (_, _, message) in enumerate(packets) if message]
     if errors:
-        raise ValueError("Invalid optimizer policy: " + "; ".join(errors)) from failure
-    if any(item != packets[0] for item in packets[1:]):
+        raise ValueError("Invalid training setup or optimizer policy: " + "; ".join(errors)) from failure
+    if any(item[0] != packets[0][0] for item in packets[1:]):
         raise ValueError("Training settings or resolved optimizer policy differ across ranks")
+    # Only participants in a common sequence or pipeline must use the
+    # same shape. Independent data replicas may have different local batches.
+    for group in topology.groups():
+        if group.kind in {"cp", "tp", "pp"} and len({packets[r][1] for r in group.ranks}) > 1:
+            raise ValueError(f"Batch settings differ within group {group.name!r}")
     return policy
 
 
-def build_local_model(model_config, config, parallel, rank, communicator, sequence_length, *, control_group=None,
+def build_local_model(model_config, config, parallel, rank, communicator, batch_shape, *, topology, control_group=None,
                       weight_partition="replicated", communication_temporary_bytes=None):
     """Initialize distributed components from the canonical seeded dense weights."""
     import torch
@@ -177,8 +199,6 @@ def build_local_model(model_config, config, parallel, rank, communicator, sequen
 
     width = parallel.tp * parallel.cp
     sequence_degree, sequence_index = sequence_partition(parallel, rank)
-    if sequence_length % sequence_degree:
-        raise ValueError("The sequence length must be divisible by the training sequence degree")
     if parallel.ep > 1 and (not model_config.num_experts or model_config.num_experts % parallel.ep):
         raise ValueError("Training EP requires num_experts divisible by ep and greater than zero")
     if (width > 1 or parallel.ep > 1) and model_config.dropout:
@@ -188,8 +208,9 @@ def build_local_model(model_config, config, parallel, rank, communicator, sequen
 
     torch.manual_seed(config.seed)
     model = build_model(model_config, attention=config.attention)
-    optimizer_policy = _agree_optimizer_policy(model, config, parallel, rank, control_group,
-                                               weight_partition, communication_temporary_bytes)
+    optimizer_policy = _agree_training_setup(model, config, parallel, rank, control_group,
+        communicator=communicator, batch_shape=batch_shape, topology=topology, weight_partition=weight_partition,
+        communication_temporary_bytes=communication_temporary_bytes)
     options = {}
 
     def local_group(kind):
@@ -230,7 +251,7 @@ def build_local_model(model_config, config, parallel, rank, communicator, sequen
                 value.copy_(source)
     else:
         declarations = {}
-    model.embedding.position_offset = sequence_index * (sequence_length // sequence_degree)
+    model.embedding.position_offset = sequence_index * (batch_shape[1] // sequence_degree)
     stage = rank // width % parallel.pp
     suffix = f"/stage/{stage}" if parallel.pp > 1 else ""
     stage_rank = (rank // (width * parallel.pp)) * width + rank % width

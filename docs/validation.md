@@ -1,5 +1,22 @@
 # Validation boundaries
 
+## Stage 6 context parallelism
+
+Four disjoint unittest batches covered all 365 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,257 tests, 3,206 passed and 51 were skipped.
+
+On 2026-12-16, the [FSDP reference](../tests/test_fsdp_model_parallel.py)
+used four Gloo ranks for DP=2 with CP=2 and TP=2 with CP=2, the latter
+both with and without sequence parallelism. It checked each lane's input
+and target interval, the per-group AG/RS counts and two AdamW steps against
+dense loss, gradients and state. The existing [eight-rank CPU reference](../tests/test_nanogpt_joint_tp_cp.py)
+also passed. The setup tests reject context groups crossing independent
+samples, an indivisible sequence length on one participant and different
+valid lengths inside one context group before model communication.
+After narrowing batch-shape agreement to the participants, 13 focused
+tests passed with one GPU skip. Both model-parallel tests passed again
+with unequal batch sizes on independent data replicas.
+
 ## Stage 6 tensor and sequence parallelism
 
 Four disjoint unittest batches covered all 365 test modules on macOS arm64
