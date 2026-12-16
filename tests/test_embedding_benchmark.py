@@ -1,4 +1,5 @@
 """Local learned embeddings with integer inputs and two floating table gradients."""
+from dataclasses import replace
 import importlib.util
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,30 @@ from tierweave.modeling.gpt.components.embedding.learned import learned_embeddin
 
 
 class EmbeddingBenchmarkTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")
+    def test_nested_keyword_operands_cannot_be_modified(self):
+        item = get_benchmark(gpt, "embedding.learned")
+
+        def inputs(shape, **options):
+            setup = item.declaration.inputs(shape, **options)
+            lookup = setup["functional"]
+
+            def functional(torch, tokens, weights, *, context):
+                self.assertEqual(tuple(tokens.shape), shape[:2])
+                context["positions"][0].add_(1)
+                return lookup(torch, tokens, weights)
+
+            def kwargs(torch, target):
+                return {"context": {"positions": (torch.arange(shape[1], device=target),)}}
+
+            return dict(setup, functional=functional, prepare_kwargs=kwargs)
+
+        custom = replace(item, declaration=replace(item.declaration, inputs=inputs))
+        case = custom.case(shape=(1, 2, 4), mode="prefill")
+        result, = run_benchmark(case, ["functional"], mode="performance", warmup=0, repeats=1).results
+        self.assertEqual(result.status, "mismatch")
+        self.assertIn("Modified module operand kwargs['context']['positions'][0]", result.reason)
+
     def test_discovery_and_validation_require_no_tensor_runtime(self):
         benchmark = get_benchmark(gpt, "embedding.learned")
         self.assertIn("learned", benchmark.candidates)

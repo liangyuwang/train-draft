@@ -52,6 +52,9 @@ is allowed. Review indirect calls and initialization behavior separately.
 The [benchmark device adapter](../tierweave/benchmarking/backends/torch.py)
 owns CUDA selection, index checks before narrowing, BF16 support, RNG isolation,
 completion, current-stream events and process-wide allocator peak counters.
+For an unqualified `cuda` request, event and allocator probes use the
+concrete `metadata.device` supplied by the fixture when available. Explicit
+ordinals must agree before the probe can access a stream or reset counters.
 [Module](../tierweave/benchmarking/modules.py), [tensor](../tierweave/benchmarking/tensors.py)
 and [group](../tierweave/benchmarking/groups.py) cases bind completion at preparation.
 The [group adapter](../tierweave/benchmarking/backends/torch_distributed.py)

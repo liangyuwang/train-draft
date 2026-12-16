@@ -31,6 +31,18 @@ class ModuleSource(Protocol):
 _StateShapes = Mapping[str, tuple[int, ...]]
 
 
+def _tensor_arguments(torch, value, path="kwargs"):
+    """Find tensor leaves even when a module groups arguments into containers."""
+    if torch.is_tensor(value):
+        yield path, value
+    elif isinstance(value, Mapping):
+        for key, child in value.items():
+            yield from _tensor_arguments(torch, child, f"{path}[{key!r}]")
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            yield from _tensor_arguments(torch, child, f"{path}[{index}]")
+
+
 def _logical_operands(values, shape, parameters, output_shape, *, dtype, index_dtype, index_limit, training):
     """Validate complete caller-owned operands and isolate them from autograd and module mutations."""
     import torch
@@ -336,7 +348,7 @@ def local_module_case(
                 if training:
                     yield "cotangent", cotangent
                 if kwargs:
-                    yield from ((k, v) for k, v in kwargs.items() if torch.is_tensor(v))
+                    yield from _tensor_arguments(torch, kwargs)
                 if use_functional:
                     yield from parameters.items()
                 else:

@@ -196,8 +196,9 @@ without tensor allocation, device probes or optional kernels.
 | Optional `local_modules` | Map each declared local candidate to a factory taking `(config, build_component)`. Call `build_component(kind, name)` for a fresh submodule with its matching local contract bound. |
 | Optional `build_module` | Construct a registered implementation with additional arguments. Return the measured module and the component whose contract and layout must match. |
 | Optional `check_candidate` | Called as `check_candidate(name, torch)` for registered modules on the selected device. Return `None` to proceed or a pair of `"not_applicable"` or `"unavailable"` and a reason. |
-| Optional `weight_scale`, `output_shape` | Scalar or per-key scale for generated weights, and an explicit result shape when it differs from the activation shape. |
-| Optional `index_dtype`, `index_limit` | Generate integer indices in `[0, index_limit)` with `int32` or `int64` for lookup inputs. |
+| Optional `weight_scale` | Scalar or per-key scale for generated weights. |
+| Optional `input_shape`, `output_shape` | Explicit operand and result shapes. Both default to `(B, T, H)` for floating activations. |
+| Optional `index_dtype`, `index_limit` | Generate integer indices in `[0, index_limit)` with `int32` or `int64`. Lookup inputs default to `(B, T)`. |
 | Optional `metrics` | Return [metric declarations](../../../../docs/benchmark_metrics.md) for the logical operation given `mode` and `dtype`. Share the counts across implementations and layouts. |
 | Optional `describe_operands` | Derive metadata from logical inputs and weights during benchmark preparation, before timing. |
 
@@ -208,7 +209,7 @@ checks device, schema, requested layout and a matching local precision contract.
 For a distributed comparison, supply complete logical tensors to
 [`reference_outputs`](../../../benchmarking/README.md#use-complete-logical-operands)
 and project the results to the local module's declared shards.
-`ComponentBenchmark.validate_shape` checks GPT query lengths.
+`ComponentBenchmark.module_inputs` checks GPT query lengths and supplies the token layout.
 `ComponentBenchmark.logical_reference` interprets token IDs, chooses the
 default mode and maps a complete decode prefix to its last causal output.
 Keep those conventions with GPT so other module families can use their

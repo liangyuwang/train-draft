@@ -27,3 +27,12 @@ def changed_conditions(first: Mapping, current: Mapping) -> tuple[str, ...]:
     return tuple(key for key in CONDITION_FIELDS
                  if (key in first) != (key in current)
                  or (key in first and not same_json(first[key], current[key])))
+
+
+def changed_work(first, current) -> bool:
+    """Compare fixed work declared in both passes. Timing may add its own metrics."""
+    def amounts(metrics):
+        return {(m.name, m.unit, m.definition): m.amount for m in metrics if m.amount is not None}
+
+    left, right = amounts(first), amounts(current)
+    return any(left[key] != right[key] for key in left.keys() & right.keys())

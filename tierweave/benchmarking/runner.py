@@ -13,7 +13,7 @@ from typing import Any, ContextManager, Protocol
 
 from .backends.torch import prepare_events
 from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
-from .evidence import changed_conditions
+from .evidence import changed_conditions, changed_work
 from .measurement import Measurement, variability, warm_up
 from .metrics import Metric, metric_values, rank_metrics
 
@@ -332,7 +332,7 @@ def _sample(
     events = None
     if measurement.cuda_events:
         with case.participants.local_step("CUDA event setup") if case.participants else nullcontext():
-            events = prepare_events(case.conditions["device"])
+            events = prepare_events(case.conditions["device"], declared=prepared.metadata.get("device"))
     cuda_seconds = []
     minimum = measurement.min_seconds / measurement.rounds
     elapsed = 0.
@@ -472,7 +472,8 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
     resources.__exit__(None, None, None)
 
     if separate is not None or phase == "accuracy":
-        return result
+        observation, anchor = result
+        return replace(observation, metrics=(*case.metrics, *prepared.metrics)), anchor
     if phase == "performance":
         status = "measured" if reason is None else "mismatch"
     elif name == case.reference:
@@ -516,7 +517,12 @@ def _candidate_names(reference: str | None, candidates: Iterable[str]) -> tuple[
 def _combine(accuracy, measured):
     """Keep accuracy evidence and every completed timing, even on failure."""
     if measured.status != "measured" and accuracy.status != "mismatch":
-        return replace(measured, checks=measured.checks or accuracy.checks)
+        if measured.checks:
+            return measured
+        metadata = dict(measured.metadata)
+        if accuracy.checks and "checked_rank" in accuracy.metadata:
+            metadata["checked_rank"] = accuracy.metadata["checked_rank"]
+        return replace(measured, checks=accuracy.checks, metadata=metadata)
     reason = "\n".join(filter(None, (accuracy.reason, measured.reason))) or None
     # An owner can supply metric samples during validation. Only observations
     # from the timing pass count, even when that pass omits a metric entirely.
@@ -613,7 +619,8 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
                                             verify_timed=verify_timed, phase=phase, measurement=measurement)
         if expected is not None and result.seconds:
             changed = changed_conditions(expected.metadata, result.metadata)
-            if expected.seconds and expected.metrics != result.metrics:
+            if expected.metrics != result.metrics and (
+                    expected.seconds or changed_work(expected.metrics, result.metrics)):
                 changed += ("metrics",)
             if changed:
                 # Vote before dropping samples so all ranks reduce the same number of durations.
@@ -647,10 +654,12 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
                 result, _ = execute(name, reference, "performance", expected)
                 if result.status == "inconsistent" or (
                         prior is not None and result.status in ("unavailable", "not_applicable")):
-                    diagnostics = {k: result.metadata[k] for k in ("checked_rank", "failed_ranks")
-                                   if k in result.metadata}
+                    # Only the failed ranks belong to this round. The retained checks came from an earlier one.
+                    metadata = dict(expected.metadata)
+                    if "failed_ranks" in result.metadata:
+                        metadata["failed_ranks"] = result.metadata["failed_ranks"]
                     result = replace(expected, status="mismatch", reason=result.reason,
-                                     metadata={**expected.metadata, **diagnostics})
+                                     metadata=metadata)
                 elif prior is not None:
                     result = _append_round(prior, result)
                 measured[name] = result

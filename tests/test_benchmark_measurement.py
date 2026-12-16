@@ -137,6 +137,29 @@ class MeasurementTests(unittest.TestCase):
         torch.cuda.current_stream.assert_not_called()
         torch.cuda.Event.assert_not_called()
 
+    def test_cuda_events_follow_the_prepared_device_and_reject_conflicts_before_stream_lookup(self):
+        torch = MagicMock()
+        torch.cuda.device_count.return_value = 2
+        torch.cuda.current_device.return_value = 0
+        torch.device.side_effect = lambda kind, index: MagicMock(type=kind, index=index)
+        torch.cuda.Event.return_value.elapsed_time.return_value = 1.
+
+        @contextmanager
+        def prepare(name):
+            yield PreparedBenchmark(lambda: 1, metadata={"device": "cuda:1"})
+
+        def measure(device):
+            case = replace(self.case, prepare=prepare, conditions={"device": device})
+            return run_benchmark(case, ["x"], mode="performance", warmup=0, repeats=1,
+                                 measurement=Measurement(cuda_events=True))
+
+        with patch.dict(sys.modules, {"torch": torch}):
+            with self.assertRaises(ValueError):
+                measure("cuda:0")
+            torch.cuda.current_stream.assert_not_called()
+            self.assertTrue(measure("cuda").passed)
+        self.assertEqual(torch.cuda.current_stream.call_args.args[0].index, 1)
+
     def test_cuda_events_are_secondary_to_completion_time(self):
         torch = MagicMock()
         torch.cuda.device_count.return_value = 4

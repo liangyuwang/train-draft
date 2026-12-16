@@ -43,12 +43,18 @@ For each implementation, declare fixed options in `metadata.settings` and
 runtime capabilities in `metadata.environment`. Keep observed counts and
 latencies separate. The runner checks the same [execution fields](../tierweave/benchmarking/evidence.py)
 across accuracy and timing passes and between rounds. A change on any rank
-disqualifies the implementation. The report keeps earlier consistent samples
-and excludes the changed round.
+disqualifies the implementation. Rates shared by the accuracy and timing
+passes must count the same work per call. Timing can add metrics. The report
+keeps earlier consistent samples and excludes the changed round. For group
+trials, `checked_rank` identifies the source of the retained numerical checks
+and `failed_ranks` identifies the participants reporting failures.
 
 Local module fixtures check operand identity and PyTorch version counters
-outside the timer. Never write through raw storage or `.data` to bypass these
-checks. Workloads that intentionally mutate state must restore it before reuse.
+outside the timer, including tensor arguments in mappings, lists and tuples.
+A modified operand invalidates the sample. Attempting to reuse the changed
+fixture raises before the next call. Writes through raw storage or `.data`
+can bypass version checks. Use a prepared trial with explicit reset for
+workloads that intentionally mutate state.
 
 ## Timing profiles
 

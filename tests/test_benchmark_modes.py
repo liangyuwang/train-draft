@@ -98,6 +98,28 @@ class BenchmarkModes(unittest.TestCase):
         metadata = report.results[-1].metadata
         self.assertEqual((metadata["tasks"], metadata["cache_hits"], metadata["ttft_seconds"]), (2, 3, [.1]))
 
+    def test_timing_can_add_a_rate_but_cannot_change_preflight_work(self):
+        rate = Metric("rate", "items/s", "Items per call", amount=2)
+
+        def timing(name):
+            return nullcontext(PreparedBenchmark(lambda: 2, metrics=(rate,)))
+
+        case = replace(self.case, prepare_timing=timing)
+        report = run_benchmark(case, ["fast"], mode="both", warmup=0, repeats=1)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.results[1].metrics, (rate,))
+        for changed in ("slow", "fast"):
+            def prepare(name):
+                metric = replace(rate, amount=1) if name == changed else rate
+                return nullcontext(PreparedBenchmark(lambda: 2, metrics=(metric,)))
+
+            with self.subTest(changed=changed):
+                report = run_benchmark(replace(case, prepare=prepare), ["fast"], mode="both", warmup=0, repeats=1)
+                result = next(row for row in report.results if row.candidate == changed)
+                self.assertEqual((result.status, result.seconds), ("mismatch", ()))
+                self.assertFalse(report.passed)
+                self.assertTrue(all(changed not in col["ranks"] for col in report.to_dict()["metric_rankings"]))
+
     def test_preflight_samples_cannot_fill_a_missing_timing_metric(self):
         @contextmanager
         def prepare(name):

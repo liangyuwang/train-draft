@@ -155,11 +155,10 @@ class ModuleBenchmark(_Comparison):
         modes = declaration.modes if logical_operands is None else declaration.reference_modes
         if mode not in modes:
             raise ValueError(f"{self.workload} requires one of {modes}")
-        validate_shape = getattr(declaration, "validate_shape", None)
-        if validate_shape is not None:
-            validate_shape(shape, mode)
         defaults.update(options)
-        operands = dict(declaration.inputs(shape, **defaults))
+        configure = getattr(declaration, "module_inputs", None)
+        operands = (dict(declaration.inputs(shape, **defaults)) if configure is None
+                    else configure(shape, mode, defaults))
         functional = operands.get("functional")
         if declaration.reference_kind == "functional":
             if not callable(functional):

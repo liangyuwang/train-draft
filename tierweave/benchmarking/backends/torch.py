@@ -75,11 +75,18 @@ def device_metadata(torch: Any, target: Any) -> dict[str, Any]:
             "torch_num_threads": torch.get_num_threads()}
 
 
-def _cuda_probe(device):
+def _cuda_probe(device, declared):
     """Resolve one concrete device before creating events or touching allocator counters."""
+    device = str(device)
+    if declared is not None:
+        validate_device(declared)
+        if declared != device and not (device == "cuda" and declared.startswith("cuda:")):
+            raise ValueError(f"Prepared device {declared} disagrees with requested device {device}")
+        device = declared
+
     import torch
 
-    target = target_device(torch, str(device))
+    target = target_device(torch, device)
     if target.type != "cuda":
         raise ValueError("CUDA measurements require a CUDA target")
     return torch.cuda, target
@@ -91,9 +98,9 @@ class _EventTimer(NamedTuple):
     seconds: Callable[[], float]
 
 
-def prepare_events(device):
+def prepare_events(device, *, declared=None):
     """Initialize both events on the selected current stream outside timing."""
-    cuda, target = _cuda_probe(device)
+    cuda, target = _cuda_probe(device, declared)
     stream = cuda.current_stream(target)
     start, end = (cuda.Event(enable_timing=True) for _ in range(2))
     start.record(stream)
@@ -107,9 +114,9 @@ def prepare_events(device):
     return _EventTimer(partial(start.record, stream), partial(end.record, stream), seconds)
 
 
-def prepare_cuda_peaks(device):
+def prepare_cuda_peaks(device, *, declared=None):
     """Reset process-wide peaks on the selected device and bind their completion read."""
-    cuda, target = _cuda_probe(device)
+    cuda, target = _cuda_probe(device, declared)
     allocator = cuda.get_allocator_backend()
     if allocator != "native":
         return str(target), f"Unavailable for {allocator} allocator", None

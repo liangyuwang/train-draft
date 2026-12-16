@@ -80,7 +80,6 @@ def _embedding_inputs(shape, *, vocab_size, index_dtype, max_seq_len=None, posit
 
     return dict(
         config=config, functional=functional, formula=formula, index_dtype=index_dtype, index_limit=vocab_size,
-        input_shape=(batch, length),
         prepare_kwargs=prepare_kwargs if position_offset or position_ids is not None else None,
         parameter_schema="embedding.token_position.v1", parameter_layout_recipe="embedding.token_position.direct.v1",
         state_shapes={"token.weight": (vocab_size, width), "position.weight": (capacity, width)},

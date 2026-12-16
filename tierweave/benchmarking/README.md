@@ -188,8 +188,8 @@ and the independent equation.
 
 The module declaration supplies `shape_fields` and supported modes. For
 plain tensors the input dimensions define the logical shape. Owners can
-validate additional constraints in `validate_shape` and adapt inputs or
-select outputs in `logical_reference`. For example, the
+validate and prepare mode-specific operands in `module_inputs(shape, mode, options)`
+and adapt inputs or select outputs in `logical_reference`. For example, the
 [GPT declaration](../modeling/gpt/components/registry.py) selects training
 when given an output gradient and prefill otherwise. For supported GPT
 `mode="decode"` calls, pass the complete prefix to obtain the final output.
@@ -198,8 +198,8 @@ family has no standalone comparison.
 
 For `local_module_case`, `input_shape` and `output_shape` default to the
 declared shape. Supply each differing extent in the owner's input factory.
-For example, [learned embeddings](../modeling/gpt/components/embedding/learned.py)
-declare two-dimensional token IDs and produce three-dimensional activations.
+For example, [GPT](../modeling/gpt/components/README.md#declare-a-built-in-comparison)
+uses two-dimensional token IDs for lookups and produces three-dimensional activations.
 
 Use `project_parameters(module, weights)` to prepare an individual shard.
 Then `project_reference(module, results, tokens=...)` selects local

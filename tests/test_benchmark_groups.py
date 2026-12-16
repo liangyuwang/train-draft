@@ -57,6 +57,29 @@ def _worker(rank, rendezvous):
         test.assertIn("rank 1", excluded.reason)
         test.assertFalse(started)
 
+        # A peer can skip an excluded trial only if every prepared owner retired it.
+        released = []
+
+        def broken_cleanup(name, *args):
+            if rank == 1 and name == "missing":
+                return "excluded during preparation"
+
+            def start():
+                if rank == 1:
+                    raise ImportError("excluded during setup")
+
+            def close():
+                released.append(name)
+                if rank == 0:
+                    raise RuntimeError("release failed")
+
+            return _trial(test.fail, start=start, close=close)
+
+        for name in ("missing", "bad"):
+            with test.assertRaisesRegex(RuntimeError, "Cleanup .*rank 1: excluded .*failed on rank 0: release failed"):
+                run_benchmark(_case(broken_cleanup), [name], mode="performance", warmup=0, repeats=1)
+        test.assertEqual(released, ["missing", "bad"] if rank == 0 else ["bad"])
+
         case = _case(prepare, performance_baseline="other")
         # Alternate the slowest rank across samples. A maximum of local medians
         # differs from the median of per-sample maxima.
@@ -108,7 +131,7 @@ def _worker(rank, rendezvous):
         # must disqualify the timed candidate on every participant.
         def switch_on_peer(name, *args):
             trial = prepare(name, *args)
-            changed = name == "other" and rank == 1 and "other" in started
+            changed = name == "other" and rank == 0 and "other" in started
             trial.metadata = {"settings": {"rank": rank, "switched": changed}}
             return trial
 
@@ -119,7 +142,9 @@ def _worker(rank, rendezvous):
         test.assertEqual(other.status, "mismatch")
         test.assertIn("conditions changed", other.reason)
         test.assertEqual(other.seconds, ())
-        test.assertEqual(other.metadata["failed_ranks"], [1])
+        test.assertEqual(other.metadata["failed_ranks"], [0])
+        test.assertEqual(other.metadata["checked_rank"], 1)
+        test.assertEqual(other.checks[0].name, "output")
         test.assertEqual(other.metadata["settings"], {"rank": rank, "switched": False})
 
         # Rank 1 fails preflight, then rank 0 produces an invalid timed sample.

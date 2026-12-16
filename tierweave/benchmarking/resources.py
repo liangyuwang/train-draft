@@ -44,7 +44,10 @@ def measure_resources(prepared, *, device, peak_bytes=None, metadata=None, local
     finish = error = None
     if device.partition(":")[0] == "cuda":
         try:
-            report["device"], report["cuda_peak_scope"], finish = prepare_cuda_peaks(device)
+            declared = prepared.metadata.get("device")
+            if metadata is not None and metadata.get("device") != declared:
+                raise ValueError("Resource observation conditions changed: device")
+            report["device"], report["cuda_peak_scope"], finish = prepare_cuda_peaks(device, declared=declared)
         except Exception as exc:
             if local_step is None:
                 raise

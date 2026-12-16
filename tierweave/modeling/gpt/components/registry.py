@@ -111,10 +111,14 @@ class ComponentBenchmark:
             raise ValueError("Default mode must be one of the declared benchmark modes")
         object.__setattr__(self, "defaults", MappingProxyType(defaults))
 
-    @staticmethod
-    def validate_shape(shape, mode):
+    def module_inputs(self, shape, mode, options):
+        """Apply the GPT query and token layout conventions to a benchmark fixture."""
         if mode == "decode" and shape[1] != 1:
             raise ValueError("decode requires query length one")
+        operands = dict(self.inputs(shape, **options))
+        if operands.get("index_dtype") is not None:
+            operands.setdefault("input_shape", shape[:2])
+        return operands
 
     def logical_reference(self, evaluate, inputs, *, mode, output_gradient, options):
         """Use complete token indices or activations and replay the full prefix for decode."""

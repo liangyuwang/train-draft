@@ -51,7 +51,7 @@ class _Participants(TorchGroup):
         return [json.loads(bytes(row[:size])) for row, size in zip(packets, lengths, strict=True)]
 
     @contextmanager
-    def local_step(self, stage, *, preparing=False):
+    def local_step(self, stage, *, preparing=False, on_exclusion=None):
         """Vote on local work before any rank starts the next collective."""
         error = None
         try:
@@ -68,7 +68,13 @@ class _Participants(TorchGroup):
             reason = self._records(str(error) if error is not None else "")
             details = ", ".join(f"rank {rank}: {msg}" for rank, msg, vote in zip(self.ranks, reason, votes) if vote)
             failure = {1: BenchmarkNotApplicable, 2: BenchmarkUnavailable, 3: RuntimeError}[max(votes)]
-            raise failure(f"{stage} failed on {details}") from error
+            message = f"{stage} failed on {details}"
+            # Only a collectively agreed exclusion can advance to another trial.
+            # Every peer must first know that all partially prepared owners closed.
+            if on_exclusion is not None and failure is not RuntimeError:
+                with self.local_step(f"Cleanup ({message})"):
+                    on_exclusion()
+            raise failure(message) from error
 
     def collect_resources(self, report):
         return {"unit": "bytes", "by_rank": dict(zip(map(str, self.ranks), self._records(report), strict=True))}
@@ -187,7 +193,7 @@ class _Local:
     rank, ranks, group = 0, (0,), None
 
     @staticmethod
-    def local_step(stage, *, preparing=False):
+    def local_step(stage, *, preparing=False, on_exclusion=None):
         return nullcontext()
 
 
@@ -212,7 +218,7 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
         high = name == anchor
         precision = reference_dtype if high else None
         with ExitStack() as stack:
-            with participants.local_step("Preparation", preparing=True):
+            with participants.local_step("Preparation", preparing=True, on_exclusion=stack.close):
                 if distributed and backends and participants.backend not in backends:
                     raise BenchmarkNotApplicable(f"Supported process group backends: {backends}")
                 if name not in (anchor, baseline, *candidates):
@@ -237,7 +243,7 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                 stack.callback(trial.close)
                 if high and not callable(trial.formula):
                     raise ValueError("A group reference requires an independent formula")
-            with participants.local_step("Collective setup", preparing=True):
+            with participants.local_step("Collective setup", preparing=True, on_exclusion=stack.close):
                 try:
                     trial.start()
                 except ImportError as error:
