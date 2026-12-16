@@ -6,6 +6,7 @@ leases. They do not allocate stores, initialize process groups or execute math.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any, Callable, TypeVar
 from weakref import WeakMethod, ref
 
@@ -350,6 +351,30 @@ class SlicedUpdate(_StatePacket):
         if self.cancel_retirement is not None:
             self.cancel_retirement()
             self.cancel_retirement = None
+
+
+@dataclass
+class SlicedMuonUpdate(_StatePacket):
+    """Tentative device fields for one local update and all of its matrix tasks."""
+
+    version: int
+    coefficient: float
+    controls: tuple[tuple[OptimizerConfig, int], ...]
+    bindings: Any
+    inputs: dict[str, Any] = field(default_factory=dict)
+    momentum: dict[str, Any] = field(default_factory=dict)
+    directions: dict[str, Any] = field(default_factory=dict)
+    received: dict[str, int] = field(default_factory=dict)
+    consumed: bool = False
+    _lock: Any = field(default_factory=Lock, repr=False)
+
+    def record_direction(self, key: str, numel: int) -> None:
+        """The plan proves disjoint coverage. Count submitted copies per local key."""
+        with self._lock:
+            if (self.consumed or key not in self.directions or type(numel) is not int or numel <= 0
+                    or self.received.get(key, 0) + numel > self.directions[key].numel()):
+                raise RuntimeError("Invalid sliced Muon direction return")
+            self.received[key] = self.received.get(key, 0) + numel
 
 
 __all__ = ('ParameterSpec', 'ParameterEntry', 'OptimizerStaging', 'DeviceOptimizerState', 'DeviceUpdate', 'HostUpdate', 'GradientTransfer', 'CpuOptimizerUpdate', 'ComponentOptimizerUpdate')

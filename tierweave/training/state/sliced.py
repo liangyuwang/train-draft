@@ -1,12 +1,15 @@
-"""Valid AdamW fields in equal-width transfers by logical stage and replica group."""
+"""Valid optimizer fields in equal-width transfers by logical stage and replica group."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from ...core.communication import GroupSpec
+from ..optimizers import OptimizerConfig, OptimizerUnitLayout
+from ..optimizers.runtime import plain_optimizer_settings
 from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
+from .sliced_optimizer import SlicedOptimizerPlan, plan_sliced_optimizer_tasks
 
 
 _MOMENTS = ("first_moment", "second_moment")
@@ -53,12 +56,21 @@ class SlicedTransfer:
 
 @dataclass(frozen=True)
 class SlicedPlan:
-    """Pack all local transfers into one master and two moments, omitting wire padding."""
+    """Pack each persistent field independently, omitting wire padding and unrelated keys."""
 
     transfers: tuple[SlicedTransfer, ...]
     ranks: tuple[int, ...]
     _local: Mapping[int, tuple[SlicedTransfer, ...]] = field(repr=False, compare=False)
     _regions: Mapping[int, tuple[SlicedRegion, ...]] = field(repr=False, compare=False)
+    state_names: Mapping[str, tuple[str, ...]]
+    unit_layouts: Mapping[str, OptimizerUnitLayout]
+    muon_keys: frozenset[str]
+    optimizer_tasks: SlicedOptimizerPlan | None = None
+
+    def validate_config(self, key: str, config: OptimizerConfig) -> None:
+        name = "Muon" if key in self.muon_keys else "AdamW"
+        if not plain_optimizer_settings(config) or config.kind != name.lower():
+            raise ValueError(f"Sliced parameter {key!r} requires direct {name}")
 
     def for_rank(self, rank: int) -> tuple[SlicedTransfer, ...]:
         return self._local[rank]
@@ -85,24 +97,31 @@ class SlicedPlan:
             segments.append({"stage": transfer.stage, "group": transfer.group, "ranks": list(transfer.ranks),
                              "numel": transfer.numel, "width": transfer.width, "order": order})
         regions.update({part.key: [part.start, part.stop] for part in self.slices(rank)})
+        units = {key: asdict(self.unit_layouts[key]) for key in regions if key in self.unit_layouts}
+        result = {"regions": regions}
+        if units:
+            result["unit_layouts"] = units
         if len(self.transfers) == 1:
             segment = segments[0]
             del segment["stage"]
-            return {**segment, "regions": regions}
-        return {"segments": segments, "regions": regions}
+            return {**segment, **result}
+        return {"segments": segments, **result}
 
     def buffers(self, rank: int) -> tuple[PersistentBufferSpec, ...]:
         """Replace the layout's whole-owner master and state buffers on this rank."""
-        length = self.valid_numel(rank)
-        if not length:
-            return ()
-        regions = tuple(ParameterRegion(p.key, p.offset, p.numel, (p.numel,)) for p in self.slices(rank))
+        by_name: dict[str | None, list[ParameterRegion]] = {}
+        for part in self.slices(rank):
+            for name in (None, *self.state_names[part.key]):
+                regions = by_name.setdefault(name, [])
+                offset = regions[-1].offset_elements + regions[-1].numel if regions else 0
+                regions.append(ParameterRegion(part.key, offset, part.numel, (part.numel,)))
         fields = []
-        for name in (None, *_MOMENTS):
+        for name, regions in by_name.items():
             cpu = self.cpu_moments(rank) if name else self.cpu_master(rank)
+            length = regions[-1].offset_elements + regions[-1].numel
             fields.append(PersistentBufferSpec(
                 f"sliced/{rank}/" + (f"state/{name}" if name else "master"),
-                "state" if name else "master", "float32", length, (rank,), regions,
+                "state" if name else "master", "float32", length, (rank,), tuple(regions),
                 state_name=name, location="cpu" if cpu else "device", cpu_locations=(rank,) if cpu else (),
             ))
         return tuple(fields)
@@ -128,8 +147,31 @@ class SlicedPlan:
         return result
 
 
-def plan_sliced_transfers(buckets: tuple[BucketLayout, ...], groups: tuple[GroupSpec, ...]) -> SlicedPlan:
+def plan_sliced_transfers(
+    buckets: tuple[BucketLayout, ...], groups: tuple[GroupSpec, ...], *,
+    state_names: Mapping[str, tuple[str, ...]], unit_layouts: Mapping[str, OptimizerUnitLayout],
+) -> SlicedPlan:
     """Cut each stage and group independently in first-bucket order, including on restore."""
+    shapes = {p.key: p.shape for bucket in buckets for p in bucket.regions}
+    if state_names.keys() != shapes.keys():
+        raise ValueError("Sliced optimizer fields must cover the declared parameter keys")
+    muon = frozenset(key for key, names in state_names.items() if names == ("momentum",))
+    if not isinstance(unit_layouts, Mapping) or set(unit_layouts) - muon:
+        raise ValueError("sliced_unit_layouts must map sliced Muon keys to OptimizerUnitLayout values")
+    for key, shape in shapes.items():
+        if key in muon:
+            if len(shape) != 2:
+                raise ValueError(f"Sliced Muon requires a two-dimensional matrix for {key!r}")
+            if key in unit_layouts:
+                layout = unit_layouts[key]
+                if not isinstance(layout, OptimizerUnitLayout):
+                    raise TypeError("sliced_unit_layouts values must be OptimizerUnitLayout instances")
+                layout.batch_shape(shape)
+        elif set(state_names[key]) != set(_MOMENTS):
+            raise ValueError(f"Sliced parameter {key!r} requires direct AdamW moments or Muon momentum")
+    if muon and any(b.master_weight_residency != "device" or b.optimizer_state_residency != "device"
+                    for b in buckets):
+        raise ValueError("Sliced Muon requires device masters and state for all buckets")
     replicas = {group.name: group.ranks for group in groups}
     grouped: dict[tuple[int, str], list[BucketLayout]] = {}
     for bucket in buckets:
@@ -180,23 +222,32 @@ def plan_sliced_transfers(buckets: tuple[BucketLayout, ...], groups: tuple[Group
         raise ValueError("Sliced optimizer layout requires at least one transfer per rank")
     return SlicedPlan(tuple(transfers), ranks,
                       MappingProxyType({rank: tuple(values) for rank, values in local.items()}),
-                      MappingProxyType({rank: tuple(values) for rank, values in packed.items()}))
+                      MappingProxyType({rank: tuple(values) for rank, values in packed.items()}),
+                      MappingProxyType({k: v if k in muon else _MOMENTS for k, v in state_names.items()}),
+                      MappingProxyType(dict(unit_layouts)), muon)
 
 
-def plan_optimizer_partition(optimizer_partition: str, plan: BucketLayoutPlan | None) -> SlicedPlan | None:
+def plan_optimizer_partition(
+    optimizer_partition: str, plan: BucketLayoutPlan | None, *,
+    sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
+) -> SlicedPlan | None:
     """Walk the keys and the rank cuts once, without materializing padded elements."""
     if type(optimizer_partition) is not str or optimizer_partition not in {"bucket", "sliced"}:
         raise ValueError("optimizer_partition must be 'bucket' or 'sliced'")
     if optimizer_partition == "bucket":
+        if sliced_unit_layouts is not None:
+            raise ValueError("sliced_unit_layouts require optimizer_partition='sliced'")
         return None
     if plan is None:
         raise ValueError("Sliced transfer requires an explicit layout_plan")
     if plan.optimizer_plan is not None:
-        raise ValueError("Sliced optimizer fields require direct AdamW")
-    for parameter in plan.parameters:
-        if set(parameter.state_names) != set(_MOMENTS):
-            raise ValueError(f"Sliced parameter {parameter.key!r} requires direct AdamW moments")
-    sliced = plan_sliced_transfers(plan.buckets, plan.groups)
+        raise ValueError("Sliced optimizer fields require direct AdamW or Muon without managed optimizer tasks")
+    sliced = plan_sliced_transfers(plan.buckets, plan.groups,
+        state_names={p.key: p.state_names for p in plan.parameters},
+        unit_layouts={} if sliced_unit_layouts is None else sliced_unit_layouts)
+    if sliced.muon_keys:
+        tasks = plan_sliced_optimizer_tasks(sliced, plan.groups, group_bytes=plan.optimizer_group_bytes)
+        sliced = replace(sliced, optimizer_tasks=tasks)
     if plan.topology is not None:
         required = sliced.cpu_bytes_by_domain(plan)
         for domain in plan.topology.cpu_domains:

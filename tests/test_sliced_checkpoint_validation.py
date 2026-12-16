@@ -17,20 +17,42 @@ from tierweave.training.planning import plan_bucket_layout
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
 class SlicedCheckpointValidationTests(unittest.TestCase):
-    def provider(self, rank, size, shape=(5, 3)):
+    def provider(self, rank, size, shape=(5, 3), *, heads=None):
         import torch
 
         group = GroupSpec("dp", "replica", tuple(range(size)))
         fields = dict(dtype="float32", master_weight_residency="device", optimizer_state_residency="device")
-        param = ParameterLayoutSpec("w", shape, 0, group.name, owner_rank=0,
-                                    state_names=("first_moment", "second_moment"), **fields)
+        kind = "muon" if heads else "adamw"
+        names = ("momentum",) if heads else ("first_moment", "second_moment")
+        param = ParameterLayoutSpec("w", shape, 0, group.name, owner_rank=0, state_names=names, **fields)
         layout = plan_bucket_layout((param,), (group,), rank_stages=dict.fromkeys(group.ranks, 0))
-        spec = ParameterSpec("w", residency=Residency.RESIDENT, optimizer=OptimizerConfig(kind="adamw"), **fields)
+        spec = ParameterSpec("w", residency=Residency.RESIDENT, optimizer=OptimizerConfig(kind=kind), **fields)
         initial = torch.full(shape, -1.) if size == 1 else torch.arange(param.numel, dtype=torch.float32).view(shape)
         store = ParameterStore.from_plan(layout, {"w": spec}, {"w": initial}, rank=rank, device="cpu",
-                                         optimizer_partition="bucket" if size == 1 else "sliced")
+                                         optimizer_partition="bucket" if size == 1 else "sliced",
+                                         sliced_unit_layouts={"w": heads} if heads else None)
         self.addCleanup(store.close)
         return ParameterStoreState(store, parameter_shards={"w": ParameterShard("weight", shape)})
+
+    def test_same_tensor_shape_cannot_hide_changed_muon_heads(self):
+        from tests.test_checkpoint_resharding import CheckpointReshardingTests
+        from tierweave.training.checkpointing.resharding.planner import plan_store_reshard
+        from tierweave.training.optimizers import OptimizerUnitLayout
+
+        def stores(axis):
+            return [self.provider(rank, 2, (6, 4), heads=OptimizerUnitLayout(axis, 2)) for rank in range(2)]
+
+        source, target = stores(0), stores(1)
+        with self.assertRaisesRegex(ValueError, "optimizer task"):
+            ParameterStoreState(source[0].store, parameter_shards={
+                "w": ParameterShard("weight", (12, 4), 0, ((0, 6),))}).descriptor()
+        original = target[0].state_dict()
+        with self.assertRaisesRegex(ValueError, "optimizer (geometry|plan)"):
+            target[0].validate_state_dict(source[0].state_dict())
+        records, _ = CheckpointReshardingTests.sources(source)
+        with self.assertRaisesRegex(ValueError, "optimizer mathematics"):
+            plan_store_reshard(records, target[0], [provider.descriptor().as_dict() for provider in target])
+        _equal(original, target[0].state_dict())
 
     def test_strict_snapshot_rejects_changed_partition_even_when_local_shapes_match(self):
         source = self.provider(0, 2, (1, 2))

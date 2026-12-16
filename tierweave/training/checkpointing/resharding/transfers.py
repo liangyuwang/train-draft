@@ -68,13 +68,13 @@ def changed_partitions(source, target, source_ranks, target_ranks):
     return changed
 
 
-def field_coordinates(marker, field, bounds=None):
+def field_coordinates(marker, field, bounds=None, *, recipe=None):
     """Flat optimizer fields stay inside their original TP-local region."""
     identity, region = marker
     if field == "backing":
         return ("weight", identity), region
     identifier = (("master_weight", identity) if field == "master" else
-                  ("optimizer_state", identity, AdamWOptimizer.recipe, field))
+                  ("optimizer_state", identity, recipe, field))
     if bounds is None:
         return identifier, region
     return (*identifier, repr(region)), TensorRegion((prod(region.local_shape),), 0, (tuple(bounds),))
@@ -122,7 +122,8 @@ def parameter_transfers(selected, entries, changed, rank, *, sliced=False, targe
                 if target_slice is not None:
                     bounds = target_slice["regions"][key]
                     shape = (bounds[1] - bounds[0],)
-            groups[field_coordinates(marker, field, bounds)].append(slot)
+            recipe = definition.get("optimizer", {}).get("recipe")
+            groups[field_coordinates(marker, field, bounds, recipe=recipe)].append(slot)
             destinations[slot] = (key, field, shape)
     for (tensor_id, region), slots in groups.items():
         targets[tensor_id].append(region.as_shard(slots))
@@ -168,7 +169,7 @@ def parameter_transfers(selected, entries, changed, rank, *, sliced=False, targe
         if target_slice is not None and not mapping["master_present"]:
             step = 0
         if sliced or marker[0] in changed:
-            states = {name: fields[name] for name in ("first_moment", "second_moment") if name in fields}
+            states = {name: fields[name] for name in mapping["local_state_names"]}
         else:
             states = selected[marker]["optimizer_state"] if mapping["master_present"] else {}
         records[key] = dict(version=version, optimizer_step=step, optimizer_state=states,

@@ -30,6 +30,7 @@ from ...optimizers.registry import get_optimizer
 from ...optimizers.runtime import RuntimeOptimizerConfig
 from ...state.layout import BucketLayout, ParameterRegion
 from ...state.sliced import plan_sliced_transfers
+from ...state.snapshots import direct_optimizer_signature
 from ..contracts import metadata_digest
 from ..tensor_references import TensorReference
 from .contracts import ReplicaCheck, TensorRegion
@@ -155,7 +156,25 @@ def sliced_layouts(ranks):
     if (plan.get("optimizer_plan") is not None or plan.get("shards") or order != plan["parameter_order"]
             or len(set(order)) != len(order) or len({group.name for group in groups}) != len(groups)):
         raise ValueError("Checkpoint sliced layout requires direct updates and unique ordered keys")
-    sliced = plan_sliced_transfers(buckets, groups)
+    # Unit boundaries are logical. Rebuild them from the optimizer declaration,
+    # independently of the temporary compute host and the saved field intervals.
+    state_names, unit_layouts = {}, {}
+    for entries, _, _ in ranks.values():
+        for key, (marker, definition, _) in entries.items():
+            if key in state_names:
+                continue
+            optimizer = definition.get("optimizer", {})
+            if optimizer.get("config", {}).get("kind") not in {"adamw", "muon"}:
+                raise ValueError(f"Unsupported sliced optimizer for {key!r}")
+            config = _optimizer_config(optimizer["config"])
+            math = get_optimizer(config).plan(marker[1].local_shape, config)
+            if (optimizer["recipe"] != math.recipe
+                    or tuple(item["name"] for item in optimizer["states"]) != math.state_names):
+                raise ValueError(f"Checkpoint sliced optimizer recipe changed for {key!r}")
+            state_names[key] = math.state_names
+            if "unit_layout" in optimizer:
+                unit_layouts[key] = OptimizerUnitLayout(**optimizer["unit_layout"])
+    sliced = plan_sliced_transfers(buckets, groups, state_names=state_names, unit_layouts=unit_layouts)
     if set(sliced.ranks) != ranks.keys():
         raise ValueError("Checkpoint sliced layout differs from its participants")
     fields = [buffer for buffer in plan["buffers"] if buffer["kind"] in {"master", "state"}]
@@ -179,10 +198,9 @@ def sliced_layouts(ranks):
                     or (marker[1].local_shape, mapping["owner_rank"]) != declared[key]):
                 raise ValueError("Checkpoint sliced replicas disagree on parameter identities or placement")
             present = expected["regions"][key] is not None
-            names = {"first_moment", "second_moment"} if present else set()
-            if (mapping["master_present"] is not present or set(mapping["local_state_names"]) != names
-                    or definition.get("optimizer", {}).get("config", {}).get("kind") != "adamw"):
-                raise ValueError(f"Checkpoint sliced AdamW field ownership differs for {key!r}")
+            names = set(state_names[key]) if present else set()
+            if mapping["master_present"] is not present or set(mapping["local_state_names"]) != names:
+                raise ValueError(f"Checkpoint sliced field ownership differs for {key!r}")
         result[rank] = expected
     if len(set(markers.values())) != len(order):
         raise ValueError("Checkpoint sliced layout must identify each parameter region once")
@@ -337,14 +355,16 @@ def validate_source_snapshot(state: Mapping[str, Any], descriptor: Mapping[str, 
         }
         if metadata_digest(mappings[task_id]) != metadata_digest(expected_mapping):
             raise ValueError("Checkpoint optimizer task mapping differs from the saved source plan")
-    for key, (marker, _, _) in entries.items():
+    for key, (marker, definition, _) in entries.items():
         saved = state["parameters"][key]
         if optimizer_plan is not None and key in optimizer_plan.tasks_by_key:
             expected = ("tasks", tuple((task.id, task.math_plan.signature)
                                        for task in optimizer_plan.tasks_by_key[key]))
         else:
             config = _optimizer_config(saved["optimizer"])
-            expected = get_optimizer(config).plan(marker[1].local_shape, config).signature
+            unit = definition["optimizer"].get("unit_layout")
+            expected = direct_optimizer_signature(config, marker[1].local_shape,
+                                                   None if unit is None else OptimizerUnitLayout(**unit))
         # The original v1 snapshot reader accepts checkpoints predating the
         # optional per-parameter plan signature. Later schemas require it.
         if "optimizer_plan_signature" not in saved and expected_version == 1:

@@ -138,6 +138,16 @@ _CAPABILITIES = CapabilityCatalog((
                   + _tests("tests/test_sliced_checkpoint_gloo.py") + _tests("tests/test_sliced_checkpoint_validation.py")),
     ),
     CapabilitySpec(
+        "training.sliced_muon", "implemented",
+        "Keep Muon momentum on flat owners and send only split matrix units to a compute rank.",
+        conditions=("Sliced device FP32 storage and eager direct Muon, optionally mixed with AdamW.",
+                    "Each storage key is one complete matrix or explicitly declared independent row or column blocks.",
+                    "Budget each complete FP32 matrix input within optimizer_group_bytes."),
+        limitations=("A matrix spanning tensor-parallel storage keys requires the managed optimizer path.",
+                     "Kernel workspace and physical communication overlap require separate validation."),
+        evidence=_tests("tests/test_sliced_muon_preview.py") + _tests("tests/test_sliced_muon_gloo.py"),
+    ),
+    CapabilitySpec(
         "training.optimizer_policy", "implemented",
         "Resolve optimizer settings and matrix units from logical parameter names before placement.",
         conditions=("The caller supplies canonical paths, aliases and global shapes.",

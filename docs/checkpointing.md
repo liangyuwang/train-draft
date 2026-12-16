@@ -254,11 +254,19 @@ optimizer semantics automatically.
 
 ## Sliced optimizer recovery
 
-The [sliced AdamW partition](training_sharding.md#sliced-adamw) uses store
+The sliced partition for [AdamW](training_sharding.md#sliced-adamw)
+and [Muon](training_sharding.md#sliced-muon) uses store
 snapshot format 4. Each rank saves full compute weights and only its
-valid master and moment intervals. The descriptor and snapshot both record
+valid master and moment or momentum intervals. The descriptor and snapshot both record
 key order, group ranks, segment width and key-local bounds. Empty intervals
 carry no optimizer tensors. Wire padding never enters the snapshot.
+
+For Muon, a declared unit layout records its axis and block size. Changing
+either, or switching to whole-matrix math, fails compatibility checks even
+when momentum tensor shapes match. The owner of a temporary matrix can
+change on restore. The saved momentum follows the original parameter
+coordinates. For explicit heads keep the target sliced with the same
+unit declaration.
 
 Load into newly allocated storage before constructing the engine. Default
 restore requires the original cuts. To change DP size or move between

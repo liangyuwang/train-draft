@@ -8,6 +8,8 @@ on today's store. [Field inspection](bucket_layout.md#inspect-field-coordinates)
 and [per-route shard collectives](communication_operations.md#equal-size-shard-collectives)
 are available independently. AdamW can combine transfers across
 [whole owners](#whole-owner-transfer) or [field slices](#sliced-adamw).
+[Sliced Muon](#sliced-muon) separates momentum ownership from the device
+that temporarily processes a complete matrix.
 Default optimizer assignments and checkpoint
 formats remain unchanged. The [migration plan](#migration-plan)
 defines what to demonstrate before enabling each new path.
@@ -398,6 +400,45 @@ The final fence waits for all local commits and pipeline work. Each group
 certifies its own optimizer settings in the existing world exchange. A
 disagreement in one group rejects execution on all stages.
 
+### Sliced Muon
+
+Use `optimizer_partition="sliced"` with a direct Muon configuration and
+`state_names=("momentum",)` on each selected two-dimensional parameter.
+Keep masters, optimizer state and gradients on device in FP32. The
+orthogonalization phase uses the recipe's configured precision. The
+initial path uses eager math and supports direct AdamW on other keys.
+Use the existing [managed optimizer path](optimizers.md#tp-task-execution)
+when a matrix itself spans TP ranks.
+
+By default the entire matrix is a unit. Pass the same optional
+`sliced_unit_layouts` mapping to `ParameterStore.from_plan` and
+`compile_training_preview`. For example, mapping storage key `q` to
+`OptimizerUnitLayout(axis=0, block_size=2)` declares independent row pairs.
+For a 6-by-4 matrix on two ranks the owner boundary is at row three.
+Only the middle pair crosses it. Column units use strided intersections.
+The head declaration changes the optimizer equation and must remain fixed
+on [recovery](checkpointing.md#sliced-optimizer-recovery).
+
+The [unit planner](../tierweave/training/state/sliced_optimizer.py) runs
+once per sliced layout. It assigns local units first, then balances the
+estimated matrix work across owners of split units. Valid state intervals
+retain FP32 momentum. After gradient acceptance each owner constructs the
+momentum candidate and optional Nesterov input. A split unit exchanges
+that input before normalization. The compute rank uses the original unit
+shape for normalization, Newton–Schulz and shape scaling. The return exchange
+delivers direction intervals. The [update](../tierweave/training/state/sliced_updates.py)
+joins all local returns and AdamW candidates before changing persistent
+fields. Replicated compute weights still use the shared publication AG.
+
+Limit FP32 input bytes per group with `optimizer_group_bytes` in the bucket
+planner. A single larger unit is rejected. `optimizer_window` limits the
+groups in flight. Inspect `metadata.sliced_optimizer_plan` for units, hosts,
+estimated work, inter-rank bytes in both directions and the largest
+per-rank group payload. Device slots report the window budget. These figures
+exclude matrix kernel workspace and transport-library allocations. Explicit
+heads use batched math, whose rounding can differ from individual 2D calls,
+especially with BF16 orthogonalization.
+
 ## Shard groups, replicas and capacity
 
 For each logical region let `D` be the size of its actual replica group
@@ -781,15 +822,16 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–3e have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+**Stages 0–4 have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
 [name selection](validation.md#stage-1-optimizer-selection),
 [field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives),
 [shared transfers](validation.md#stage-3a-whole-owner-transfer),
 [sliced AdamW](validation.md#stage-3b-sliced-adamw),
 [checkpoint recovery](validation.md#stage-3c-sliced-recovery),
-[pipeline execution](validation.md#stage-3d-sliced-pipelines) and
-[optional placement](validation.md#stage-3e-sliced-placement).
-The next milestone is Stage 4, sharded Muon momentum.
+[pipeline execution](validation.md#stage-3d-sliced-pipelines),
+[optional placement](validation.md#stage-3e-sliced-placement) and
+[sharded momentum](validation.md#stage-4-sliced-muon).
+The next milestone is Stage 5a, single-stage FSDP with direct AdamW.
 
 ```mermaid
 flowchart TD

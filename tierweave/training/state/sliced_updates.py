@@ -1,4 +1,4 @@
-"""One local AdamW commit for all valid slices, followed by device publication.
+"""One local optimizer commit for all valid slices, followed by device publication.
 
 Device fields stay in place. A CPU master receives an update direction or a
 gradient and uploads its result through the same pinned slot. When only moments
@@ -13,7 +13,7 @@ from ..optimizers import get_optimizer
 from ..optimizers.adamw import apply_cpu_adamw_
 from ..optimizers.registry import CPU_DIRECT_KIND, builtin_calculation
 from ..optimizers.runtime import resolve_optimizer_config
-from .records import SlicedUpdate
+from .records import SlicedMuonUpdate, SlicedUpdate
 
 
 class _SlicedUpdates:
@@ -38,17 +38,25 @@ class _SlicedUpdates:
             controls.append((resolve_optimizer_config(entry.spec.optimizer, ctx), entry.optimizer_step + 1))
         return tuple(controls)
 
-    def _apply_sliced_device(self, controls, coefficient, inputs, ctx):
+    def _apply_sliced_device(self, controls, coefficient, inputs, ctx, *, muon: SlicedMuonUpdate | None = None):
         """Compute all candidates first, then write only device-resident fields."""
         plan = self.sliced_plan
         parts = plan.slices(self.rank)
         requests = []
         for part, (config, step) in zip(parts, controls, strict=True):
+            if part.key in plan.muon_keys:
+                if muon is None:
+                    raise ValueError("Sliced Muon requires complete matrix directions")
+                continue
             state = self.entries[part.key].optimizer_state
             if inputs:
                 state = {name: value.narrow(0, part.offset, part.numel) for name, value in inputs.items()}
             requests.append((self.optimizer_gradient(part.key), state, config, step))
         results = tuple(self._optimizer_math(("sliced", self.rank), tuple(requests), coefficient=coefficient))
+        if muon is not None:
+            adamw = iter(results)
+            results = tuple((muon.directions[p.key], {"momentum": muon.momentum[p.key]})
+                            if p.key in plan.muon_keys else next(adamw) for p in parts)
         ctx.retain(results)
         # A failed partial write must not look like a checkpointable epoch.
         self._sliced_version = None
@@ -214,3 +222,83 @@ class _SlicedUpdates:
             self._check_sliced_packet(packet, "uploaded")
             packet.discard()
             self._live_cpu_transfers.pop(id(packet), None)
+
+    def begin_sliced_muon(self, coefficient: float, version: int, ctx: TaskContext) -> SlicedMuonUpdate:
+        """Form local momentum candidates before the first matrix-wide reduction."""
+        import torch
+
+        with self.lock, torch.no_grad():
+            self._validate_storage_bindings()
+            controls = self._sliced_controls(version, coefficient, ctx)
+            plan = self.sliced_plan
+            if not plan.muon_keys:
+                raise ValueError("Sliced Muon requires a declared momentum field")
+            packet = SlicedMuonUpdate(version, coefficient, controls, ctx.bindings)._for_target(self, plan)
+            ctx.retain(packet)
+            for part, (config, step) in zip(plan.slices(self.rank), controls, strict=True):
+                key = part.key
+                plan.validate_config(key, config)
+                if key not in plan.muon_keys:
+                    continue
+                algorithm = get_optimizer(config)
+                gradient = algorithm.scale_gradient(self.optimizer_gradient(key), coefficient)
+                value, state = algorithm.execute_phase(
+                    "momentum", gradient, self.entries[key].optimizer_state, config, step)
+                packet.inputs[key] = value
+                packet.momentum[key] = state["momentum"]
+                packet.directions[key] = torch.empty_like(value)
+            return packet
+
+    def _check_muon_packet(self, packet: SlicedMuonUpdate, ctx: TaskContext) -> None:
+        packet._require_target(self, SlicedMuonUpdate, self.sliced_plan)
+        if (packet._target is not self.sliced_plan or packet.consumed or packet.bindings is not ctx.bindings
+                or packet.version != self._sliced_version or packet.version != self._gradient_version):
+            raise RuntimeError("Stale or consumed sliced Muon candidate")
+        ctx.retain(packet)
+
+    def compute_sliced_muon(self, packet: SlicedMuonUpdate, key: str, matrix: Any, ctx: TaskContext) -> Any:
+        """Normalize, orthogonalize and scale only complete units with their original aspect ratio."""
+        import torch
+
+        self._check_muon_packet(packet, ctx)
+        plan = self.sliced_plan
+        if key not in plan.muon_keys or key not in self.entries:
+            raise ValueError(f"Unknown local sliced Muon matrix {key!r}")
+        entry = self.entries[key]
+        layout = plan.unit_layouts.get(key)
+        shape = tuple(entry.backing.shape)
+        count, rows, columns = layout.batch_shape(shape) if layout is not None else (1, *shape)
+        if (not isinstance(matrix, torch.Tensor) or matrix.layout != torch.strided
+                or matrix.ndim != 3 or matrix.dtype != torch.float32
+                or matrix.device != entry.gpu_weight.device or not 0 < matrix.shape[0] <= count
+                or tuple(matrix.shape[1:]) != (rows, columns)):
+            raise ValueError(f"Sliced Muon requires complete FP32 units of shape {(rows, columns)} for {key!r}")
+        config = resolve_optimizer_config(entry.spec.optimizer, ctx)
+        plan.validate_config(key, config)
+        algorithm = get_optimizer(config)
+        # Hosts may own no valid slice. These phases use no state or update counter.
+        with torch.no_grad():
+            # Keep the original 2D matmul for whole matrices. Even a batch
+            # of one can change rounding on the BF16 orthogonalization path.
+            direction = matrix[0] if layout is None else matrix
+            for phase in ("normalize", "orthogonalize", "shape_scale"):
+                direction, _ = algorithm.execute_phase(phase, direction, {}, config, entry.optimizer_step + 1)
+            return direction.unsqueeze(0) if layout is None else direction
+
+    def commit_sliced_muon(self, packet: SlicedMuonUpdate, ctx: TaskContext) -> Any:
+        """Join every local direction and mixed AdamW candidate before any accepted write."""
+        import torch
+
+        with self.lock, torch.no_grad():
+            self._check_muon_packet(packet, ctx)
+            self._validate_storage_bindings()
+            controls = self._sliced_controls(packet.version, packet.coefficient, ctx)
+            if controls != packet.controls:
+                raise RuntimeError("Sliced optimizer controls or steps changed before Muon commit")
+            for part in self.sliced_plan.slices(self.rank):
+                if part.key in self.sliced_plan.muon_keys and packet.received.get(part.key) != part.numel:
+                    raise RuntimeError(f"Incomplete sliced Muon direction for {part.key!r}")
+            self._apply_sliced_device(controls, packet.coefficient, {}, ctx, muon=packet)
+            self._advance_slices(packet.version)
+            packet.consumed = True
+            return self._sliced_master

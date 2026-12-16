@@ -1,4 +1,4 @@
-"""Lower optimizer units to bounded local math or fused TP redistribution.
+"""Lower optimizer units to bounded local math or fused redistribution.
 
 Navigation: collective_schedule/collective_call define the common rank protocol;
 lower_optimizer_tasks emits its pack, exchange, compute, commit and release DAG.
@@ -8,15 +8,21 @@ are created here, and all transport offsets come from the immutable task plan.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from ...core.communication import CommunicationCall
 from ...core.graph import Lane, TaskContext
+from ...core.task_values import TaskValue
 from ...runtime.backends.device import get_device_capabilities
 from ..optimizers.distributed import DistributedOptimizerPlan, OptimizerMicroGroup
 
+if TYPE_CHECKING:
+    from ..state.sliced_optimizer import SlicedOptimizerGroup, SlicedOptimizerPlan
 
-def collective_schedule(plan: DistributedOptimizerPlan | None, window: int) -> tuple[tuple[OptimizerMicroGroup, str], ...]:
+
+def collective_schedule(
+    plan: DistributedOptimizerPlan | SlicedOptimizerPlan | None, window: int,
+) -> tuple[tuple[OptimizerMicroGroup | SlicedOptimizerGroup, str], ...]:
     """Prefetch at most ``window`` groups, with identical order on all ranks."""
     if type(window) is not int or window < 1:
         raise ValueError("Optimizer task window must be a positive integer")
@@ -34,11 +40,13 @@ def collective_schedule(plan: DistributedOptimizerPlan | None, window: int) -> t
     return tuple(result)
 
 
-def collective_token(group: OptimizerMicroGroup, phase: str) -> str:
+def collective_token(group: OptimizerMicroGroup | SlicedOptimizerGroup, phase: str) -> str:
     return f"optimizer_task/{group.id}/{phase}"
 
 
-def collective_call(group: OptimizerMicroGroup, phase: str, rank: int, order: int) -> CommunicationCall:
+def collective_call(
+    group: OptimizerMicroGroup | SlicedOptimizerGroup, phase: str, rank: int, order: int,
+) -> CommunicationCall:
     if group.is_local:
         raise ValueError("Local optimizer units have no transport collective")
     transfer = group.rank_transfers[rank]
@@ -56,6 +64,132 @@ def collective_call(group: OptimizerMicroGroup, phase: str, rank: int, order: in
 class _Transfer:
     send: Any
     receive: Any
+
+
+def _exchange(
+    group: OptimizerMicroGroup | SlicedOptimizerGroup, phase: str, source: str, *, rank: int,
+    communicator: Any, add: Callable[..., str], orders: Mapping[str, int], calls: list[CommunicationCall],
+) -> str:
+    """Use exactly the split vectors and queue that appear in the joint manifest."""
+    token = collective_token(group, phase)
+    call = collective_call(group, phase, rank, orders[token])
+    calls.append(call)
+
+    def exchange(ctx):
+        value = ctx.get(source)
+        communicator.all_to_all(ctx, value.receive, value.send, group=call.group,
+                                input_splits=call.input_splits, output_splits=call.output_splits)
+        return value.receive
+
+    return add(token, Lane.COMM, exchange, (source,),
+               order=call.order, communication_queue=call.communication_queue)
+
+
+def _owner_view(value, piece):
+    """A column head may have gaps between rows in the owner's flat field."""
+    return value.as_strided(piece.extent, (piece.stride, 1), value.storage_offset() + piece.owner_offset)
+
+
+def _copy_unit(matrix, task, field, payload, *, assembling):
+    for piece in task.pieces:
+        row, column = piece.offset
+        rows, columns = piece.extent
+        rectangle = matrix.narrow(0, row, rows).narrow(1, column, columns)
+        source = (_owner_view(field[task.key], piece) if payload is None else
+                  payload.narrow(0, piece.receive_offset, piece.numel).view(piece.extent))
+        (rectangle if assembling else source).copy_(source if assembling else rectangle)
+
+
+def lower_sliced_muon(
+    plan: SlicedOptimizerPlan, *, store: Any, communicator: Any, add: Callable[..., str],
+    orders: Mapping[str, int], window: int, calls: list[CommunicationCall],
+    prefix: str, ready: tuple[str, ...], version: Callable[[TaskContext], int], acceptance_id: str | None,
+) -> str:
+    """Keep candidate momentum on each owner. Exchange only split matrix units."""
+    rank = store.rank
+
+    def prepare(ctx):
+        coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+        return store.begin_sliced_muon(coefficient, version(ctx), ctx)
+
+    staged = add(f"{prefix}/momentum", Lane.AUX_COMPUTE, prepare, ready)
+    slots = {}
+    for index, group in enumerate(plan.microgroups):
+        if rank not in group.group.ranks:
+            continue
+        hosted = {}
+        for task in group.tasks:
+            if task.host_rank == rank:
+                hosted.setdefault(task.key, []).append(task)
+        if group.is_local and not hosted:
+            continue
+        # Use global positions, just like collective_schedule. An absent
+        # participant must not renumber or release another group's slot.
+        slot = index % window
+        deps = (staged, slots[slot]) if slot in slots else (staged,)
+        name = f"optimizer_task/{group.id}"
+        packed = gathered = None
+        if not group.is_local:
+            pieces = tuple((task.key, p) for task in group.tasks for p in task.pieces if p.rank == rank)
+
+            def pack(ctx, pieces=pieces, transfer=group.rank_transfers[rank]):
+                import torch
+
+                inputs = ctx.get(staged).inputs
+                send = torch.empty(transfer.send_numel, dtype=torch.float32, device=store.device)
+                receive = send.new_empty((transfer.receive_numel,))
+                ctx.retain(send, receive)
+                for key, piece in pieces:
+                    target = send.narrow(0, piece.send_offset, piece.numel).view(piece.extent)
+                    target.copy_(_owner_view(inputs[key], piece))
+                return _Transfer(send, receive)
+
+            packed = add(f"{name}/pack", Lane.AUX_COMPUTE, pack, deps)
+            gathered = _exchange(group, "gather", packed, rank=rank, communicator=communicator,
+                                 add=add, orders=orders, calls=calls)
+            deps = (staged, packed, gathered)
+
+        def compute(ctx, hosted=hosted, packed=packed, gathered=gathered):
+            import torch
+
+            packet = ctx.get(staged)
+            payload = ctx.get(gathered) if gathered is not None else None
+            for key, tasks in hosted.items():
+                matrices = torch.empty((len(tasks), *tasks[0].shape), dtype=torch.float32, device=store.device)
+                ctx.retain(matrices)
+                for task, matrix in zip(tasks, matrices, strict=True):
+                    _copy_unit(matrix, task, packet.inputs, payload, assembling=True)
+                directions = store.compute_sliced_muon(packet, key, matrices, ctx)
+                ctx.retain(directions)
+                for task, direction in zip(tasks, directions, strict=True):
+                    _copy_unit(direction, task, packet.directions, payload, assembling=False)
+                    if payload is None:
+                        packet.record_direction(key, task.numel)
+            # Gather has finished reading send. Each direction overwrites
+            # its own disjoint input regions in receive before the inverse.
+            if payload is not None:
+                return _Transfer(payload, ctx.get(packed).send)
+
+        done = add(f"{name}/compute", Lane.AUX_COMPUTE, compute, deps)
+        if not group.is_local:
+            scattered = _exchange(group, "scatter", done, rank=rank, communicator=communicator,
+                                  add=add, orders=orders, calls=calls)
+
+            def unpack(ctx, pieces=pieces, source=scattered):
+                packet = ctx.get(staged)
+                values = ctx.get(source)
+                for key, piece in pieces:
+                    source_view = values.narrow(0, piece.send_offset, piece.numel).view(piece.extent)
+                    _owner_view(packet.directions[key], piece).copy_(source_view)
+                    packet.record_direction(key, piece.numel)
+
+            done = add(f"{name}/unpack", Lane.AUX_COMPUTE, unpack, (staged, scattered))
+        # A device stream wait alone would allow the next allocation before
+        # completion. Use a value-only CPU fence before reusing the window.
+        slots[slot] = add(f"{name}/retire", Lane.CPU, TaskValue(), (done,), priority=20)
+
+    return add(f"{prefix}/apply", Lane.AUX_COMPUTE,
+               lambda ctx: store.commit_sliced_muon(ctx.get(staged), ctx), (staged, *slots.values()))
 
 
 @dataclass
@@ -175,19 +309,8 @@ def lower_optimizer_tasks(
 
             packed = add(f"{prefix}/pack", Lane.H2D, pack, (*base, *slot))
 
-            def exchange(ctx, source=packed, group=group, phase="gather"):
-                value = ctx.get(source)
-                transfer = group.rank_transfers[rank]
-                sends, receives = transfer.send_splits, transfer.receive_splits
-                if phase == "scatter":
-                    sends, receives = receives, sends
-                communicator.all_to_all(ctx, value.receive, value.send, group=group.group.name,
-                                        input_splits=sends, output_splits=receives)
-                return value.receive
-
-            gathered = add(f"{prefix}/gather", Lane.COMM, exchange, (packed,),
-                           order=orders[collective_token(group, "gather")], communication_queue=group.group.name)
-            calls.append(collective_call(group, "gather", rank, orders[collective_token(group, "gather")]))
+            gathered = _exchange(group, "gather", packed, rank=rank, communicator=communicator,
+                                 add=add, orders=orders, calls=calls)
 
             def compute(ctx, source=gathered, group_id=group.id, hosted=hosted, routes=outgoing,
                         shard_index=shard_index):
@@ -219,10 +342,8 @@ def lower_optimizer_tasks(
                 return _Transfer(send, receive)
 
             packed_updates = add(f"{prefix}/pack_updates", Lane.AUX_COMPUTE, pack_updates, (computed,))
-            scattered = add(f"{prefix}/scatter", Lane.COMM,
-                lambda ctx, source=packed_updates, group=group, exchange=exchange: exchange(ctx, source, group, "scatter"),
-                (packed_updates,), order=orders[collective_token(group, "scatter")], communication_queue=group.group.name)
-            calls.append(collective_call(group, "scatter", rank, orders[collective_token(group, "scatter")]))
+            scattered = _exchange(group, "scatter", packed_updates, rank=rank, communicator=communicator,
+                                  add=add, orders=orders, calls=calls)
 
             def copy_outputs(ctx, source=scattered, state_source=computed, routes=incoming, shard_index=shard_index):
                 import torch

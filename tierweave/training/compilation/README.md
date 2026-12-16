@@ -9,7 +9,7 @@ This package lowers explicit training metadata into one task graph. Start at
 | [step.py](step.py) | `StepCompileRequest` and complete step graph assembly |
 | [blocks.py](blocks.py) | Block/chunk forward-backward lowering and staging lifetimes |
 | [updates.py](updates.py) | Reduction, statistics, optimizer and publication tasks |
-| [owner_transfer.py](owner_transfer.py) | Rank-ordered RS and AG for whole owners and sliced AdamW fields |
+| [owner_transfer.py](owner_transfer.py) | Rank-ordered RS and AG for whole owners and sliced fields |
 | [cpu_optimizer.py](cpu_optimizer.py) | Owner-local CPU optimizer work, transform scratch lifetimes and source publication dependencies |
 | [optimizer_tasks.py](optimizer_tasks.py) | Local unit math or fused gradient/update All-to-All, shared commit and bounded lifetimes |
 | [joint.py](joint.py) | Combined PP/block/DP communication order and manifests |
@@ -51,6 +51,11 @@ The internal [whole-owner transfer](../../../docs/training_sharding.md#whole-own
 combines the gradient and publication calls for equal-size device buckets.
 The joint compiler owns their shared ordinals. The per-bucket preparation,
 optimizer settings, resident targets and version commits stay independent.
+[Sliced Muon](../../../docs/training_sharding.md#sliced-muon) reuses the
+optimizer task window and the two all-to-all directions. The transfer holds
+intermediate values before normalization and returns complete-unit directions
+to the owners of the local state intervals.
+
 [Sliced pipelines](../../../docs/training_sharding.md#sliced-pipeline-execution)
 assign ordinals separately per logical stage and replica group. Rank-local
 lowering takes its own valid intervals from each segment.

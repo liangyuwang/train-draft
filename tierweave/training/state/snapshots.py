@@ -26,6 +26,12 @@ def _tensor_fingerprint(tensor: Any) -> tuple[Any, ...]:
     return tuple(value.shape), str(value.dtype), digest.hexdigest()
 
 
+def direct_optimizer_signature(config, shape, unit_layout=None):
+    """A head partition changes the math even when all physical field shapes match."""
+    signature = get_optimizer(config).plan(shape, config).signature
+    return signature if unit_layout is None else ("sliced_units", unit_layout.signature, signature)
+
+
 class _StateSnapshots:
     """Private implementation fragment sharing the authoritative store state."""
 
@@ -48,7 +54,9 @@ class _StateSnapshots:
         if key in self.optimizer_task_keys:
             return ("tasks", tuple((task.id, task.math_plan.signature)
                                    for task in self.optimizer_plan.tasks_by_key[key]))
-        return get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer).signature
+        sliced = self.sliced_plan
+        layout = None if sliced is None else sliced.unit_layouts.get(key)
+        return direct_optimizer_signature(entry.spec.optimizer, tuple(entry.backing.shape), layout)
 
     def _checkpoint_task_states(self) -> dict[str, Any]:
         return {

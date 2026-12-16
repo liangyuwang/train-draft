@@ -36,7 +36,7 @@ from ..policy.step_behavior import StepBehavior
 from ..compilation.contracts import Microbatch
 from ..pipeline.config import PipelineConfig
 from ..engine.engine import TrainingEngine
-from ..optimizers import OptimizerConfig, get_optimizer
+from ..optimizers import OptimizerConfig, OptimizerUnitLayout, get_optimizer
 from ..state.sliced import SlicedPlan, plan_optimizer_partition
 from ..state.store import ParameterSpec
 from ..state.buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
@@ -301,7 +301,9 @@ class TrainingDescription:
         object.__setattr__(self, "parameter_order", order)
 
 
-def _field_metadata(description: TrainingDescription) -> tuple[dict | None, TrainingFieldMap | None]:
+def _field_metadata(
+    description: TrainingDescription, sliced: SlicedPlan | None,
+) -> tuple[dict | None, TrainingFieldMap | None]:
     """Resolve coordinates once for policy checks and optional field inspection."""
     policy = description.optimizer_policy
     declared = {p.placement.key: p.logical_shard for p in description.parameters if p.logical_shard is not None}
@@ -330,6 +332,8 @@ def _field_metadata(description: TrainingDescription) -> tuple[dict | None, Trai
         name, shape = shard.key, shard.global_shape
         managed = tasks.tasks_by_key.get(key, ()) if tasks else ()
         layout = managed[0].unit_layout if managed else None
+        if sliced is not None:
+            layout = sliced.unit_layouts.get(key)
         if not managed and shard.is_sharded:
             previous = direct_optimizers.setdefault(name, parameter.optimizer)
             if previous != parameter.optimizer:
@@ -540,15 +544,22 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int,
                              grad_storage_dtype=parameter.grad_storage_dtype,
                              gradient_reduction_device=parameter.gradient_reduction_device)
         backing = _TensorMetadata(placement.shape, placement.dtype)
+        if sliced_plan is not None:
+            sliced_plan.validate_config(placement.key, parameter.optimizer)
         owns = rank == owner if sliced_plan is None else placement.key in slices
         shape = (slices[placement.key].numel,) if placement.key in slices else placement.shape
         master = _TensorMetadata(shape, "float32") if owns else None
         gradient = _TensorMetadata(placement.shape, parameter.grad_storage_dtype)
         state = {}
         if owns and placement.key not in managed:
-            math_plan = get_optimizer(parameter.optimizer).plan(shape, parameter.optimizer)
+            # A flat owner view is storage. Validate the declared matrix or
+            # batch of heads independently of the interval owned by this rank.
+            units = sliced_plan.unit_layouts.get(placement.key) if sliced_plan is not None else None
+            math_shape = units.batch_shape(placement.shape) if units else placement.shape
+            math_plan = get_optimizer(parameter.optimizer).plan(math_shape, parameter.optimizer)
             math_plan.validate_execution(description.device_type, cpu_offload=cpu_optimizer_inputs(spec))
-            state = {item.name: _TensorMetadata(item.shape, item.dtype) for item in math_plan.states}
+            state = {item.name: _TensorMetadata(shape if sliced_plan else item.shape, item.dtype)
+                     for item in math_plan.states}
         entries[placement.key] = _ParameterMetadata(
             spec, backing, gradient, MappingProxyType(state), master,
         )
@@ -719,7 +730,8 @@ def _resource_metadata(
             ]
         report["copy_policy"] = {
             "gradient_bucket_pack": "pack full local gradients and pad the wire payload",
-            "optimizer_units": "valid flat intervals with per-key AdamW settings",
+            "optimizer_units": ("flat owner state and complete Muon matrices" if plan.muon_keys
+                                else "valid flat intervals with per-key AdamW settings"),
             "resident_publication": "gather padded owner segments and copy valid weights to resident views",
             "device_master_backing_d2h": "refresh host mirrors only at an explicit snapshot boundary",
             "sliced_optimizer_h2d": upload,
@@ -733,6 +745,7 @@ def compile_training_preview(
     max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
     _whole_owner_group: str | None = None,
     optimizer_partition: str = "bucket",
+    sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
 ) -> ExecutionPlanPreview:
     """Compile all ranks through TrainingEngine and return inert inspection data.
 
@@ -741,15 +754,18 @@ def compile_training_preview(
     their actions are discarded. Resource data reports known storage and the
     compiler's admission bound; unknown activation/workspace costs stay unknown.
     Numerical correctness and physical overlap are not certified by a preview.
+    Sliced Muon uses a complete storage matrix unless sliced_unit_layouts
+    declares independent row or column blocks for that key.
     """
     if not isinstance(description, TrainingDescription):
         raise TypeError("description must be a TrainingDescription")
     if not isinstance(config, EngineConfig):
         raise TypeError("config must be an EngineConfig")
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
-    policy, fields = _field_metadata(description)
     backend = default_group_backend(description.device_type)
-    sliced_plan = plan_optimizer_partition(optimizer_partition, description.layout_plan)
+    sliced_plan = plan_optimizer_partition(optimizer_partition, description.layout_plan,
+                                            sliced_unit_layouts=sliced_unit_layouts)
+    policy, fields = _field_metadata(description, sliced_plan)
     if sliced_plan is not None and _whole_owner_group is not None:
         raise ValueError("Select only one of whole-owner and sliced transfers")
     group_names = (() if _whole_owner_group is None else (_whole_owner_group,))
@@ -800,6 +816,7 @@ def compile_training_preview(
     graphs, manifests, resources, coalescing_candidates = {}, {}, [], {}
     update_orders = None
     transfers = ()
+    sliced_optimizer = None
     local_cpu = (mesh.world_size == 1 and description.virtual_chunks == 1
                  and description.layout_plan is None and block_plans is None
                  and any(parameter.effective_gradient_reduction_device == "cpu" for parameter in description.parameters))
@@ -828,6 +845,7 @@ def compile_training_preview(
         if (fields is not None or selections) and update_orders is None and compiled.joint_plan is not None:
             update_orders = dict(compiled.joint_plan.update_orders)
             transfers = compiled.joint_plan.owner_transfers
+            sliced_optimizer = compiled.joint_plan.sliced_optimizer_plan
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
         coalescing_candidates[str(rank.rank)] = compiled.coalescing_candidates
         resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts(),
@@ -950,6 +968,13 @@ def compile_training_preview(
             parameter.update(owner_rank=ranks[0] if len(ranks) == 1 else None, owner_ranks=ranks)
     if fields is not None:
         metadata["field_map"] = {**fields.to_dict(_sliced_plan=sliced_plan), "update_orders": update_orders}
+    if sliced_optimizer is not None:
+        metadata["optimizer_window_unit"] = "sliced_optimizer_microgroups"
+        metadata["sliced_optimizer_plan"] = sliced_optimizer.to_dict()
+        if fields is not None:
+            entries = metadata["field_map"]["parameters"]
+            for task in sliced_optimizer.tasks:
+                entries[task.key].setdefault("sliced_optimizer_tasks", []).append(task.id)
     if policy is not None:
         metadata["optimizer_policy"] = policy
     if description.behavior is not None:

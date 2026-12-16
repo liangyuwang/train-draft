@@ -93,6 +93,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
     joint_plan = None
     distributed_mesh = request.topology
     owner_transfers = ()
+    sliced_optimizer_plan = None
     sliced = getattr(store, "sliced_plan", None)
     if sliced is not None and request.whole_owner_group is not None:
         raise ValueError("Sliced and whole-owner transfers cannot be combined")
@@ -101,6 +102,8 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
                 or not update_parameters):
             raise ValueError("Owner transfer requires a joint layout and an active optimizer step")
         owner_transfers = plan_owner_transfers(request.whole_owner_group, request.layout_plan, store, communicator)
+        if sliced is not None:
+            sliced_optimizer_plan = sliced.optimizer_tasks
     certificate: tuple[Any, ...] = (() if request.layout_plan is None and distributed_mesh is None else (
         distributed_mesh, None if request.layout_plan is None else request.layout_plan.signature,
         request.parameter_order, len(batches),
@@ -144,6 +147,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
                             if request.update_parameters else None),
             optimizer_window=request.config.optimizer_window,
             owner_transfers=owner_transfers,
+            sliced_optimizer_plan=sliced_optimizer_plan,
         )
         graph = TaskGraph(scheduling=request.scheduling,
                           communication_concurrency=request.communication_concurrency)
@@ -162,6 +166,10 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             # Every rank certifies the global wire geometry. Only participants
             # possess a given stage's recipes and agree on their digest.
             certificate += (("sliced", tuple(item.id for item in owner_transfers)),)
+            if sliced_optimizer_plan is not None:
+                # Unit boundaries, compute hosts, rectangle routes and the
+                # window must agree even if the RS and AG shapes are equal.
+                certificate += (("sliced_muon", sliced_optimizer_plan.signature, request.config.optimizer_window),)
         elif owner_transfers:
             whole = owner_transfers[0]
             certificate += ((whole.mode, whole.group, whole.recipe_digest),)
@@ -178,6 +186,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
         request.parameter_groups, version, prefix=prefix, communication_orders=communication_orders, dynamic_step=dynamic_step,
         update_parameters=request.update_parameters, cpu_optimizer_work=request.cpu_optimizer_work,
         owner_transfers=owner_transfers,
+        sliced_optimizer_plan=sliced_optimizer_plan,
     ).build(graph, begin_id=lowerer.begin_id, last_backward=lowerer.last_backward,
             reader_releases=lowerer.reader_releases,
             # Retire all local backward records, including parameterless

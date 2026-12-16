@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import math
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Iterable
 
 from ...core.communication import GroupSpec
 from ...core.parameter_sharding import ParameterShard
@@ -228,6 +228,30 @@ class OptimizerRankTransfer:
         object.__setattr__(self, "receive_numel", sum(receives))
 
 
+def optimizer_routes(
+    group: GroupSpec, pieces: Iterable[tuple[str, str, int, int, int]],
+) -> tuple[dict[int, OptimizerRankTransfer], tuple[OptimizerShardRoute, ...]]:
+    """Pack ordered (task, key, owner, host, elements) by peer, including idle participants."""
+    ranks = group.ranks
+    pieces = tuple(pieces)
+    counts: dict[tuple[int, int], int] = {}
+    for _, _, owner, host, numel in pieces:
+        counts[owner, host] = counts.get((owner, host), 0) + numel
+    transfers = {rank: OptimizerRankTransfer(rank,
+                    tuple(counts.get((rank, peer), 0) for peer in ranks),
+                    tuple(counts.get((peer, rank), 0) for peer in ranks)) for rank in ranks}
+    cursors = dict.fromkeys(counts, 0)
+    positions = {rank: index for index, rank in enumerate(ranks)}
+    routes = []
+    for task_id, key, owner, host, numel in pieces:
+        cursor = cursors[owner, host]
+        routes.append(OptimizerShardRoute(task_id, key, owner, host, numel,
+            transfers[owner].send_offsets[positions[host]] + cursor,
+            transfers[host].receive_offsets[positions[owner]] + cursor))
+        cursors[owner, host] += numel
+    return transfers, tuple(routes)
+
+
 @dataclass(frozen=True)
 class OptimizerMicroGroup:
     id: str
@@ -249,26 +273,11 @@ class OptimizerMicroGroup:
         if self.dtype != "float32":
             raise ValueError("Distributed optimizer transport requires float32")
         ranks = self.group.ranks
-        counts = {(source, target): 0 for source in ranks for target in ranks}
-        for task in tasks:
-            for item in task.shards:
-                counts[item.owner_rank, task.host_rank] += item.numel
-        transfers = {rank: OptimizerRankTransfer(rank,
-                        tuple(counts[rank, peer] for peer in ranks),
-                        tuple(counts[peer, rank] for peer in ranks)) for rank in ranks}
-        cursors = dict.fromkeys(counts, 0)
-        positions = {rank: index for index, rank in enumerate(ranks)}
-        routes = []
-        for task in tasks:
-            for item in task.shards:
-                pair = item.owner_rank, task.host_rank
-                cursor = cursors[pair]
-                routes.append(OptimizerShardRoute(task.id, item.key, *pair, item.numel,
-                    transfers[pair[0]].send_offsets[positions[pair[1]]] + cursor,
-                    transfers[pair[1]].receive_offsets[positions[pair[0]]] + cursor))
-                cursors[pair] += item.numel
+        transfers, routes = optimizer_routes(self.group, (
+            (task.id, item.key, item.owner_rank, task.host_rank, item.numel)
+            for task in tasks for item in task.shards))
         object.__setattr__(self, "tasks", tasks)
-        object.__setattr__(self, "routes", tuple(routes))
+        object.__setattr__(self, "routes", routes)
         object.__setattr__(self, "rank_transfers", MappingProxyType(transfers))
         object.__setattr__(self, "numel", sum(task.numel for task in tasks))
         object.__setattr__(self, "state_residency", tasks[0].state_residency)

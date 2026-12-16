@@ -1,5 +1,27 @@
 # Validation boundaries
 
+## Stage 4 sliced Muon
+
+Four disjoint unittest batches covered all 353 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,209 tests, 3,158 passed and 51 were skipped.
+
+On 2026-12-16, the [Gloo test](../tests/test_sliced_muon_gloo.py)
+compared three updates with complete-unit references in FP32. For row
+pairs of a 6-by-4 weight on two ranks, just four elements per owner entered
+the outbound exchange. After the second step a three-rank DCP restore
+aligned all heads. The third update used no optimizer all-to-all and matched
+the reference, including momentum. Separate cases covered entirely local
+heads, an empty owner, three split column units under a two-group window,
+and a tall whole matrix with AdamW bias. A nonfinite gradient prevented
+optimizer exchange and kept persistent values unchanged.
+
+[State checks](../tests/test_sliced_muon_state.py) exercised whole-matrix
+BF16 orthogonalization and rejected incomplete, stale or repeated commits.
+[Restore checks](../tests/test_sliced_checkpoint_validation.py) rejected
+a different head axis with identical storage shapes. [Preview checks](../tests/test_sliced_muon_preview.py)
+covered workspace declarations, zero splits and VPP. Matrix kernel scratch,
+GPU throughput and overlap are unmeasured.
+
 ## Stage 3e sliced placement
 
 Four disjoint unittest batches covered all 350 test modules on macOS arm64

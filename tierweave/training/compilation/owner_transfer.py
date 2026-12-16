@@ -116,9 +116,12 @@ def _whole_buckets(group: str, plan: BucketLayoutPlan, ranks: tuple[int, ...]) -
 def _recipe_digest(group: str, keys: tuple[str, ...], store: ParameterStore) -> bytes:
     # Only participants have the corresponding optimizer configurations.
     recipes = hashlib.sha256()
+    sliced = getattr(store, "sliced_plan", None)
     for key in keys:
         config = store.entries[key].spec.optimizer
-        if not plain_optimizer_settings(config) or config.kind != "adamw":
+        if sliced is not None:
+            sliced.validate_config(key, config)
+        elif not plain_optimizer_settings(config) or config.kind != "adamw":
             raise ValueError(f"Owner transfer group {group!r} requires direct AdamW for {key!r}")
         recipes.update(json.dumps(asdict(config), sort_keys=True, allow_nan=False).encode())
     return recipes.digest()

@@ -66,7 +66,7 @@ def plan_store_reshard(
     ranked_records = ((r["descriptor"]["layout"]["rank"], r) for r in source_records)
     backings = {marker: field for marker, field, _ in checkpoint_backings(ranked_records, source_ranks)}
     saved_parameters, saved_tasks, source_plans = {}, {}, {}
-    intervals = {}
+    intervals, recipes = {}, {}
     for record in source_records:
         descriptor, state = record["descriptor"], record["state"]
         source_rank = descriptor["layout"]["rank"]
@@ -87,6 +87,7 @@ def plan_store_reshard(
             _counter(saved["optimizer_step"], "optimizer_step")
             optimizer = (source_units[definition["optimizer_unit"]] if "optimizer_unit" in definition
                          else definition["optimizer"])
+            recipes[marker] = optimizer["recipe"]
             if metadata_digest(saved["optimizer"]) != metadata_digest(optimizer["config"]):
                 raise ValueError("Checkpoint source optimizer configuration differs from its logical definition")
             if (saved["master"] is not None) != mapping["master_present"]:
@@ -159,7 +160,8 @@ def plan_store_reshard(
             for name in names:
                 refs = [item["optimizer_state"][name] for item in replicas]
                 if sliced or identity in changed:
-                    values["fields"].append(candidates(*field_coordinates(marker, name, bounds), refs))
+                    values["fields"].append(candidates(*field_coordinates(
+                        marker, name, bounds, recipe=recipes[marker]), refs))
                 else:
                     # Factored or scalar fields occupy their own mathematical tensor.
                     tensor_id = ("parameter_optimizer", identity, repr(region), name)

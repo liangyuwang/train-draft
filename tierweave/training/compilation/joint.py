@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 import math
 import re
 from types import MappingProxyType
-from typing import Literal, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Literal, Mapping, Protocol, Sequence
 
 from ...core.communication import CommunicationCall, ParallelLayout, as_parallel_topology, validate_manifests
 from ..state.ownership import ParameterPlacement
@@ -22,6 +22,9 @@ from .validation import validate_optimizer_ownership
 from .optimizer_tasks import collective_call, collective_schedule, collective_token
 from .owner_transfer import OwnerTransfer
 from ..optimizers.distributed import DistributedOptimizerPlan
+
+if TYPE_CHECKING:
+    from ..state.sliced_optimizer import SlicedOptimizerPlan
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -73,6 +76,7 @@ class JointCommunicationPlan:
     communication_nodes: tuple[str, ...]
     block_orders: Mapping[tuple[int, int, str, str], int] = field(default_factory=dict)
     owner_transfers: tuple[OwnerTransfer, ...] = ()
+    sliced_optimizer_plan: SlicedOptimizerPlan | None = None
 
     @property
     def commit_order(self) -> int:
@@ -140,6 +144,7 @@ def plan_joint_communication(
     optimizer_plan: DistributedOptimizerPlan | None = None,
     optimizer_window: int = 2,
     owner_transfers: tuple[OwnerTransfer, ...] = (),
+    sliced_optimizer_plan: SlicedOptimizerPlan | None = None,
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -271,6 +276,8 @@ def plan_joint_communication(
             ) or placement.optimizer_owners != bucket.optimizer_owners:
                 raise ValueError(f"Bucket {bucket.id} differs from member placement {region.key}")
 
+    if sliced_optimizer_plan is not None and (not owner_transfers or owner_transfers[0].sliced is None):
+        raise ValueError("Sliced optimizer units require sliced owner transfers")
     if owner_transfers:
         if not all(isinstance(item, OwnerTransfer) for item in owner_transfers):
             raise TypeError("owner_transfers must contain OwnerTransfer entries")
@@ -421,13 +428,17 @@ def plan_joint_communication(
         dependencies["statistics"] = tuple(ready_nodes.values())
         priority["statistics"] = (3, 0)
         update_nodes["statistics"] = "statistics"
-    task_schedule = collective_schedule(optimizer_plan, optimizer_window)
+    task_schedule = collective_schedule(sliced_optimizer_plan or optimizer_plan, optimizer_window)
     previous_task = None
     for position, (microgroup, phase) in enumerate(task_schedule):
         if groups.get(microgroup.group.name) != microgroup.group:
             raise ValueError("Optimizer microgroup is not in the declared communication topology")
         token = collective_token(microgroup, phase)
         deps = list(ready_nodes.values()) if phase == "gather" else [collective_token(microgroup, "gather")]
+        if phase == "gather" and sliced_optimizer_plan is not None and virtual_chunks > 1:
+            # The input packet also waits for all readers on this physical rank.
+            deps.extend(last_backward(rank, stage) for rank in microgroup.group.ranks
+                        for stage in layout.stages_for_rank(rank))
         if statistics:
             deps.append("statistics")
         if previous_task is not None:
@@ -517,4 +528,5 @@ def plan_joint_communication(
     return JointCommunicationPlan(
         MappingProxyType(pp_orders), MappingProxyType(update_orders), MappingProxyType(frozen_manifests),
         MappingProxyType(dependencies), order, communication, MappingProxyType(block_orders), owner_transfers,
+        sliced_optimizer_plan,
     )

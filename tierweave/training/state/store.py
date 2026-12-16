@@ -33,7 +33,7 @@ from ...runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, Residency, WeightEntry, WeightLease, WeightStaging, WeightStore,
 )
 from .buffers import BufferSlotPlan, TEMPORARY_DEVICE_SLOT_GROUPS, buffer_plan_metadata, buffer_slot_bytes, plan_buffer_slots
-from ..optimizers import OptimizerConfig, get_optimizer
+from ..optimizers import OptimizerConfig, OptimizerUnitLayout, get_optimizer
 
 # Keep record aliases available to existing state.store callers; the private
 # lifecycle implementations import their records directly from records.py.
@@ -219,11 +219,14 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Opt
         optimizer_compile_options: Mapping[str, Any] | None = None,
         optimizer_matrix_batch_bytes: int = 0,
         optimizer_partition: str = "bucket",
+        sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
         optimizer_partition="bucket" uses whole owners. "sliced" distributes
-        contiguous valid ranges of FP32 AdamW fields across the replica group.
+        contiguous valid ranges of FP32 optimizer fields across the replica group.
+        For Muon, sliced_unit_layouts names independent row or column units by
+        storage key. A missing key uses its entire local matrix.
         Initial FP32 masters are copied from the original CPU values, never
         reconstructed from rounded compute backing. Nonlocal values are ignored.
         The built-in POSIX provider supports single-host memory domains. Other
@@ -305,11 +308,14 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Opt
 
         failure = None
         try:
-            store._sliced_plan = plan_optimizer_partition(optimizer_partition, plan)
+            store._sliced_plan = plan_optimizer_partition(optimizer_partition, plan,
+                                                           sliced_unit_layouts=sliced_unit_layouts)
             sliced = store.sliced_plan
             if sliced is not None:
                 if rank not in sliced.ranks:
                     raise ValueError("The store rank is not in the sliced replica group")
+                if sliced.muon_keys and optimizer_compile_options is not None:
+                    raise ValueError("Sliced Muon requires eager optimizer execution")
                 if optimizer_compile_options is not None and any(
                         sliced.cpu_master(r) and sliced.cpu_moments(r) for r in sliced.ranks):
                     raise ValueError("Sliced CPU master and moments require eager AdamW")
@@ -376,9 +382,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Opt
                 _, region = plan.region(key, "backing")
                 if not isinstance(spec, ParameterSpec) or spec.key != key:
                     raise ValueError("Parameter specification identity differs from its map key")
-                if store.sliced_plan is not None and (
-                        not plain_optimizer_settings(spec.optimizer) or spec.optimizer.kind != "adamw"):
-                    raise ValueError(f"Sliced parameter {key!r} requires direct AdamW")
+                if sliced is not None:
+                    sliced.validate_config(key, spec.optimizer)
                 if (not isinstance(initial, torch.Tensor) or initial.device.type != "cpu"
                         or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
                     raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
@@ -476,11 +481,16 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Opt
             sliced = store.sliced_plan
             if sliced is not None:
                 fields = {}
+                states_by_key = {}
                 for buffer in sliced_buffers:
                     if buffer.id in store.arenas:
                         raise ValueError(f"Sliced buffer id collision: {buffer.id}")
                     allocate(buffer)
-                    fields[buffer.state_name] = store.arenas[buffer.id]
+                    tensor = fields[buffer.state_name] = store.arenas[buffer.id]
+                    if buffer.kind == "state":
+                        for region in buffer.regions:
+                            states_by_key.setdefault(region.key, {})[buffer.state_name] = tensor.narrow(
+                                0, region.offset_elements, region.numel)
                 store._sliced_master = (fields.pop(None) if fields else
                                         torch.empty(0, dtype=torch.float32, device=store.device))
                 store._sliced_moments = fields
@@ -500,7 +510,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Opt
                     if part is not None:
                         master = store._sliced_master.narrow(0, part.offset, part.numel)
                         master.copy_(backing.view(-1).narrow(0, part.start, part.numel))
-                        states = {name: tensor.narrow(0, part.offset, part.numel) for name, tensor in fields.items()}
+                        states = states_by_key[key]
                         store._owner_reduced_gradients[key] = view(key, "gradient").view(-1).narrow(
                             0, part.start, part.numel)
                 elif spec.owner_rank == rank:

@@ -25,7 +25,8 @@ from .bindings import require_step_bindings
 from .cpu_optimizer import lower_cpu_optimizer_work, lower_cpu_update, respect_publication_order
 from .joint import bucket_collective_call
 from .owner_transfer import OwnerTransfer, gather_weights, lower_sliced_update, reduce_gradients
-from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
+from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks, lower_sliced_muon
+from ..state.sliced_optimizer import SlicedOptimizerPlan
 from ..optimizers.norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
 from ..optimizers import get_optimizer
 from ..optimizers.registry import cpu_update_route, independent_optimizer_commit
@@ -166,6 +167,7 @@ class UpdateGraphBuilder:
         update_parameters: bool = True,
         cpu_optimizer_work: tuple[CpuOptimizerBucket, ...] | None = None,
         owner_transfers: tuple[OwnerTransfer, ...] = (),
+        sliced_optimizer_plan: SlicedOptimizerPlan | None = None,
     ) -> None:
         self.store = store
         if isinstance(keys, (str, bytes)) or isinstance(parameter_order, (str, bytes)):
@@ -209,10 +211,12 @@ class UpdateGraphBuilder:
         layout = getattr(store, "layout_plan", None)
         planned_tasks = getattr(layout, "optimizer_plan", None)
         self.optimizer_plan = planned_tasks if update_parameters else None
+        self.sliced_optimizer_plan = sliced_optimizer_plan
         self.managed_keys = frozenset(() if planned_tasks is None else planned_tasks.tasks_by_key)
         if self.optimizer_plan is not None and self.optimizer_plan.groups and communicator is None:
             raise ValueError("Distributed optimizer tasks require a communicator")
-        task_schedule = collective_schedule(self.optimizer_plan, self.settings.optimizer_window)
+        task_schedule = collective_schedule(sliced_optimizer_plan or self.optimizer_plan,
+                                            self.settings.optimizer_window)
         self.host_statistics = any((getattr(bucket, "gradient_reduction_device", None)
                                     or bucket.gradient_residency) == "cpu"
                                    for bucket in (layout.buckets if layout is not None else self.buckets))
@@ -235,6 +239,8 @@ class UpdateGraphBuilder:
         local = tuple(item.sliced for item in self.owner_transfers if item.sliced is not None)
         if len(planned) != len(local) or any(a is not b for a, b in zip(planned, local)):
             raise ValueError("Sliced optimizer storage requires its matching owner transfers")
+        if bool(self.sliced and self.sliced.muon_keys) != (sliced_optimizer_plan is not None):
+            raise ValueError("Sliced Muon requires its matching unit plan")
         if owner_transfers and (communication_orders is None or communicator is None or not update_parameters):
             raise ValueError("Owner transfers require a joint communication plan and an active optimizer")
         transfers = self.owner_transfers or self.buckets
@@ -594,10 +600,16 @@ class UpdateGraphBuilder:
             # One optimizer slot covers all local segments. No bucket can
             # wait for an earlier commit because they share this update.
             update = "sliced" if len(self.sliced.transfers) > 1 else self.owner_transfers[0].id
-            local_update = lower_sliced_update(self.store, add=add, prefix=f"optimizer/{update}",
-                version=self._version, acceptance_id=acceptance_id, cleanup=cleanup,
-                ready=(begin_id, *reductions.values(), *((acceptance_id,) if acceptance_id is not None else ()),
-                       *(task for readers in releases.values() for task in readers), *commit_dependencies))
+            ready = (begin_id, *reductions.values(), *((acceptance_id,) if acceptance_id is not None else ()),
+                     *(task for readers in releases.values() for task in readers), *commit_dependencies)
+            if self.sliced_optimizer_plan is not None and self.sliced.muon_keys.intersection(self.keys):
+                local_update = lower_sliced_muon(self.sliced_optimizer_plan, store=self.store, add=add,
+                    prefix=f"optimizer/{update}", ready=ready, version=self._version, acceptance_id=acceptance_id,
+                    communicator=self.communicator, orders=self.orders, window=self.settings.optimizer_window,
+                    calls=manifest)
+            else:
+                local_update = lower_sliced_update(self.store, add=add, prefix=f"optimizer/{update}",
+                    ready=ready, version=self._version, acceptance_id=acceptance_id, cleanup=cleanup)
         independent_commit = cache(independent_optimizer_commit)
         for position, bucket in enumerate(self.buckets):
             key = bucket.id

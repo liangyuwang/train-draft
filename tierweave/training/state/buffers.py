@@ -23,7 +23,7 @@ TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
     "optimizer_in", "optimizer_out", "component_in", "component_out",
     "optimizer_transform_in", "optimizer_transform_out",
     GROUPED_TRANSFORM_INPUT, f"{GROUPED_TRANSFORM}_out",
-    "optimizer_task_compute",
+    "optimizer_task_compute", "sliced_optimizer_units",
 })
 
 
@@ -81,7 +81,8 @@ def plan_buffer_slots(
     """Choose matching work and scratch layouts inside the hard pinned budget."""
     def estimate(work: tuple[CpuOptimizerBucket, ...]) -> BufferSlotPlan:
         layouts = buffer_slot_layouts(parameters, buckets, rank, prefetch_depth, optimizer_window,
-            invocation_keys, optimizer_configs=optimizer_configs, cpu_optimizer_work=work, **options)
+            invocation_keys, optimizer_configs=optimizer_configs, cpu_optimizer_work=work,
+            optimizer_group_bytes=optimizer_group_bytes, **options)
         return BufferSlotPlan(layouts, work)
 
     if options.get("sliced_plan") is not None:
@@ -345,7 +346,8 @@ def buffer_slot_layouts(
         # One update across local chunks. Copies in opposite directions
         # reuse a pinned slot after the previous transfer has completed.
         cpu_master, cpu_moments = sliced_plan.cpu_master(rank), sliced_plan.cpu_moments(rank)
-        compute = 3 * valid  # candidate direction and two new moments
+        # AdamW direction + two moments, or Muon momentum + input + direction.
+        compute = 3 * valid
         if cpu_master:
             host["sliced_update"] = ({"float32": valid}, 1)
             # CPU AdamW needs only the publication master on device. With
@@ -356,6 +358,15 @@ def buffer_slot_layouts(
             host["sliced_update"] = ({"float32": 2 * valid}, 1)
             compute += 2 * valid  # loaded moments alongside the candidates
         device["optimizer_task_compute"] = ({"float32": compute}, 1)
+    if sliced_plan is not None and sliced_plan.optimizer_tasks is not None:
+        units = sliced_plan.optimizer_tasks
+        peak = units.transient_bytes_by_rank[rank]
+        if peak:
+            # The two transport buffers reverse roles for the return trip.
+            # Complete inputs and directions stay live through group compute.
+            slots = {i % optimizer_window for i, group in enumerate(units.microgroups)
+                     if group.transient_bytes_by_rank.get(rank)}
+            device["sliced_optimizer_units"] = ({"float32": peak // 4}, len(slots))
     if optimizer_task_plan is not None:
         by_key = {key: bucket for bucket in buckets for key in bucket.keys}
         state_elements = state_slots = direction_elements = compute_elements = 0

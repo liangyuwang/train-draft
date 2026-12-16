@@ -66,10 +66,14 @@ class ParameterStoreState:
         optimizer_plan = store.optimizer_plan
         declared = ({} if optimizer_plan is None else
                     optimizer_plan.parameter_shards_by_rank.get(store.rank, {}))
+        sliced = getattr(store, "sliced_plan", None)
         parameters, mappings, units = [], [], {}
         for key, entry in sorted(store.entries.items()):
             binding = declared.get(key)
             explicit = self.parameter_shards.get(key)
+            if (sliced is not None and key in sliced.muon_keys
+                    and explicit is not None and explicit.is_sharded):
+                raise ValueError(f"TP-sharded Muon parameter {key!r} needs an optimizer task")
             if binding is not None:
                 shard, logical_key = binding.shard, binding.logical_key
                 if explicit is not None and (explicit.key != logical_key
@@ -95,6 +99,8 @@ class ParameterStoreState:
                 # The legacy local update optimizes this precise local tensor,
                 # even if its parameter coordinates describe a global TP shard.
                 parameter["optimizer"] = _optimizer(entry.spec.optimizer, shape)
+                if sliced is not None and key in sliced.unit_layouts:
+                    parameter["optimizer"]["unit_layout"] = asdict(sliced.unit_layouts[key])
             parameters.append(parameter)
             mappings.append({"store_key": key,
                 "logical": identity if shard is None else {**identity, **_coordinates(shard)},
@@ -135,7 +141,6 @@ class ParameterStoreState:
                                  "gradient_reduction": item.shard.gradient_reduction,
                                  **_coordinates(item.shard)} for item in task.shards]})
         parameters.sort(key=lambda value: value["id"])
-        sliced = getattr(store, "sliced_plan", None)
         layout_plan = None
         if store.layout_plan is not None:
             raw = store.layout_plan.to_dict()
