@@ -97,6 +97,59 @@ class DenseFFNBenchmarkTests(unittest.TestCase):
                                  ["reference", "passed", "not_applicable", "not_applicable"])
                 self.assertEqual([c.name for c in report.results[1].checks], ["output"])
 
+    def test_unverified_samples_reject_operand_writes_and_weight_replacement(self):
+        import torch
+
+        factory, info = registry._REGISTRY["mlp"]["gelu"]
+
+        def build(config):
+            module = factory(config)
+
+            def after_forward(layer, args, output):
+                if mutation == "input":
+                    args[0].zero_()
+                elif mutation == "cotangent":
+                    output.register_hook(lambda gradient: gradient.zero_())
+                elif mutation == "replace":
+                    layer.up.weight = torch.nn.Parameter(layer.up.weight.clone())
+                else:
+                    layer.up.weight.zero_()
+
+            module.register_forward_hook(after_forward)
+            return module
+
+        with patch.dict(registry._REGISTRY["mlp"], gelu=(build, info)):
+            for mutation in ("input", "cotangent", "weight", "replace"):
+                with self.subTest(mutation=mutation):
+                    mode = "training" if mutation == "cotangent" else "prefill"
+                    case = get_benchmark(gpt, "ffn.dense.gelu").case(shape=(1, 2, 8), mode=mode)
+                    result, = run_benchmark(case, ["gelu"], mode="performance", warmup=0, repeats=1).results
+                    self.assertEqual(result.status, "mismatch")
+                    field = mutation if mutation in ("input", "cotangent") else "up.weight"
+                    self.assertIn(f"Modified module operand {field}", result.reason)
+                    with case.prepare("gelu") as prepared:
+                        sample = prepared.run()
+                        with self.assertRaisesRegex(RuntimeError, "Modified module operand"):
+                            prepared.snapshot(sample)
+
+    def test_warmup_cannot_change_the_inputs_of_a_timed_call(self):
+        factory, info = registry._REGISTRY["mlp"]["gelu"]
+
+        def build(config):
+            module = factory(config)
+
+            def overwrite_input(layer, args, output):
+                args[0].zero_()
+
+            module.register_forward_hook(overwrite_input)
+            return module
+
+        case = get_benchmark(gpt, "ffn.dense.gelu").case(shape=(1, 2, 8), mode="prefill")
+        with (patch.dict(registry._REGISTRY["mlp"], gelu=(build, info)),
+              patch("tierweave.benchmarking.runner.perf_counter", side_effect=AssertionError("Started timer")),
+              self.assertRaisesRegex(RuntimeError, "Modified module operand input")):
+            run_benchmark(case, ["gelu"], mode="performance", warmup=1, repeats=2)
+
     def test_independent_formula_rejects_an_incorrect_functional_baseline(self):
         case = get_benchmark(gpt, "ffn.dense.gelu").case(shape=(1, 3, 8))
         with patch("torch.nn.functional.gelu", side_effect=lambda value: value):

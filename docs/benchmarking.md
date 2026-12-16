@@ -39,6 +39,17 @@ cannot satisfy a request if all candidates are excluded. For interactive command
 `--implementation` with `--min-speedup`, include the speed baseline and
 at least one alternative. Failed checks disqualify timings from ranking.
 
+For each implementation, declare fixed options in `metadata.settings` and
+runtime capabilities in `metadata.environment`. Keep observed counts and
+latencies separate. The runner checks the same [execution fields](../tierweave/benchmarking/evidence.py)
+across accuracy and timing passes and between rounds. A change on any rank
+disqualifies the implementation. The report keeps earlier consistent samples
+and excludes the changed round.
+
+Local module fixtures check operand identity and PyTorch version counters
+outside the timer. Never write through raw storage or `.data` to bypass these
+checks. Workloads that intentionally mutate state must restore it before reuse.
+
 ## Timing profiles
 
 `quick` keeps the default two warmups and five completed samples. For longer

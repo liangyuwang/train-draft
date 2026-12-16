@@ -43,6 +43,28 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(row.to_dict()["variability"]["median_ci95_seconds"], [1, 1])
         self.assertIn("Median 95% CI", format_report(report))
 
+    def test_stable_measurement_stops_when_the_provider_changes(self):
+        @contextmanager
+        def prepare(name):
+            with self.case.prepare(name) as prepared:
+                provider = "first" if len(self.order) == 1 else "replacement"
+                yield replace(prepared, metadata={**prepared.metadata, "provider": provider})
+
+        policy = Measurement("stable", rounds=3, min_seconds=0)
+        with patch("tierweave.benchmarking.runner.perf_counter", side_effect=count()):
+            report = run_benchmark(replace(self.case, prepare=prepare), ["x"], mode="performance",
+                                   repeats=1, measurement=policy)
+        self.assertFalse(report.passed)
+        self.assertEqual(self.order, ["x", "x"])
+        result, = report.results
+        self.assertEqual(result.status, "mismatch")
+        self.assertIn("conditions changed", result.reason)
+        self.assertEqual(result.metadata["provider"], "first")
+        self.assertEqual(result.metadata["times"], [1])
+        self.assertEqual(result.seconds, (1.,))
+        self.assertEqual(len(result.rounds), 1)
+        self.assertTrue(all("x" not in column["ranks"] for column in report.to_dict()["metric_rankings"]))
+
     def test_warmup_has_a_cap_and_small_samples_do_not_claim_confidence(self):
         stream = (x for i in range(22) for x in (0, 1 + i % 2))
         with patch("tierweave.benchmarking.runner.perf_counter", side_effect=stream):

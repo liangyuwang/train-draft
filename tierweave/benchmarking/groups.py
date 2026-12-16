@@ -131,13 +131,14 @@ class _Participants:
         # MoE can have hundreds of parameter checks per participant.
         owner = any(check.name != "completion" for check in result.checks)
         records = self._records((result.status, result.reason, owner, len(result.checks)))
-        failed = [i for i, record in enumerate(records) if record[0] == "mismatch"]
+        drift = [i for i, record in enumerate(records) if record[0] == "inconsistent"]
+        failed = [i for i, record in enumerate(records) if record[0] in ("mismatch", "inconsistent")]
         # A successful timing pass has no new diagnostics. Keep its preflight's
         # checked rank and any failing ranks, including on receiver-only groups.
         if not failed and result.status == "measured":
             return replace(result, seconds=seconds)
         owners = [i for i, record in enumerate(records) if record[2]]
-        selected = (failed or owners or [0])[0]
+        selected = (drift or failed or owners or [0])[0]
         status, reason, _, count = records[selected]
         checks = []
         for offset in range(0, count, 64):

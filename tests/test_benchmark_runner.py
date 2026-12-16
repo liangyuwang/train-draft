@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from tierweave.benchmarking import (
     AccuracyCheck, BenchmarkCase, BenchmarkNotApplicable, BenchmarkReport, BenchmarkUnavailable,
-    PreparedBenchmark, compare_tensors, run_benchmark,
+    Measurement, PreparedBenchmark, compare_tensors, run_benchmark,
 )
 
 
@@ -22,6 +22,40 @@ def workload(prepare, compare=exact):
 
 
 class BenchmarkRunnerTests(unittest.TestCase):
+    def test_failed_event_stop_completes_submitted_work_and_preserves_the_first_error(self):
+        for failure, cleanup in (("stop", None), ("stop", "sync"), ("stop", "close"),
+                                 ("run", None), ("run", "close")):
+            steps = Mock()
+            primary = RuntimeError(failure)
+            secondary = ValueError(cleanup)
+            getattr(steps, failure).side_effect = primary
+            if cleanup == "sync":
+                steps.sync.side_effect = [None, secondary]
+            elif cleanup == "close":
+                steps.close.side_effect = secondary
+
+            @contextmanager
+            def prepare(name):
+                try:
+                    yield PreparedBenchmark(steps.run, synchronize=steps.sync)
+                finally:
+                    steps.close()
+
+            case = replace(workload(prepare), conditions={"device": "cuda:0"})
+            with self.subTest(failure=failure, cleanup=cleanup), \
+                    patch("tierweave.benchmarking.runner.prepare_events", return_value=steps):
+                with self.assertRaises(RuntimeError) as caught:
+                    run_benchmark(case, ["candidate"], mode="performance", warmup=0, repeats=2,
+                                  measurement=Measurement(cuda_events=True))
+                self.assertIs(caught.exception, primary)
+                if cleanup:
+                    self.assertIs(primary.__cause__, secondary)
+                # A failed run may be a transport error. Only a returned call needs the completion wait.
+                expected = ["sync", "start", "run"]
+                if failure == "stop":
+                    expected += ["stop", "sync"]
+                self.assertEqual([name for name, _, _ in steps.method_calls], [*expected, "close"])
+
     def test_suppressed_timing_error_cannot_trigger_an_extra_call(self):
         run = Mock(side_effect=RuntimeError("incomplete"))
 

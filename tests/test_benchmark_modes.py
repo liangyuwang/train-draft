@@ -1,5 +1,5 @@
 """Ensure independent numerical observations and completed timing runs."""
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
 import importlib.util
 import io
@@ -57,6 +57,46 @@ class BenchmarkModes(unittest.TestCase):
         self.assertTrue(report.passed)
         self.assertEqual(self.calls[:3], [("check", "slow"), ("check", "fast"), ("time", "slow")])
         self.assertTrue(all(row.checks and len(row.seconds) == 1 for row in report.results))
+
+    def test_timing_cannot_inherit_checks_from_a_different_execution(self):
+        for first, current in (
+            ({"implementation": "checked"}, {"implementation": "replacement"}),
+            ({"settings": {"enabled": False}}, {"settings": {"enabled": 0}}),
+            ({"environment": {"runtime": "v1"}}, {}),
+            ({}, {"cuda_version": None}),
+        ):
+            with self.subTest(first=first, current=current):
+                def prepare(name):
+                    return nullcontext(PreparedBenchmark(lambda: 2, metadata=first if name == "fast" else {}))
+
+                def timing(name):
+                    return nullcontext(PreparedBenchmark(lambda: 0 if name == "fast" else 2,
+                                                         metadata=current if name == "fast" else {}))
+
+                case = replace(self.case, prepare=prepare, prepare_timing=timing)
+                report = run_benchmark(case, ["fast"], mode="both", warmup=0, repeats=1)
+                baseline, fast = report.results
+                self.assertFalse(report.passed)
+                self.assertEqual((baseline.status, fast.status), ("reference", "mismatch"))
+                self.assertIn("conditions changed", fast.reason)
+                self.assertEqual(fast.metadata, first)
+                self.assertTrue(fast.checks[0].passed)
+                self.assertEqual(fast.seconds, ())
+                self.assertTrue(all("fast" not in column["ranks"] for column in report.to_dict()["metric_rankings"]))
+
+    def test_timing_can_add_observations_and_reorder_settings(self):
+        def prepare(name):
+            return nullcontext(PreparedBenchmark(lambda: 2, metadata={
+                "settings": {"tile": 4, "cache": True}, "cache_hits": 0, "tasks": 2}))
+
+        def timing(name):
+            return nullcontext(PreparedBenchmark(lambda: 2, metadata={
+                "settings": {"cache": True, "tile": 4}, "cache_hits": 3, "ttft_seconds": [.1]}))
+
+        report = run_benchmark(replace(self.case, prepare=prepare, prepare_timing=timing), ["fast"], mode="both")
+        self.assertTrue(report.passed)
+        metadata = report.results[-1].metadata
+        self.assertEqual((metadata["tasks"], metadata["cache_hits"], metadata["ttft_seconds"]), (2, 3, [.1]))
 
     def test_preflight_samples_cannot_fill_a_missing_timing_metric(self):
         @contextmanager

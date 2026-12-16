@@ -308,7 +308,8 @@ def local_module_case(
             if describe_operands is not None:
                 metadata.update(describe_operands(fixture, weights))
             kwargs = prepare_kwargs(torch, target) if prepare_kwargs is not None else None
-            if functional is not None and name == reference:
+            use_functional = functional is not None and name == reference
+            if use_functional:
                 parameters = {key: value.to(target, copy=True).requires_grad_(training)
                               for key, value in weights.items()}
                 parameter_bytes = sum(p.nbytes for p in parameters.values())
@@ -328,6 +329,30 @@ def local_module_case(
                 "cotangent": cotangent.nbytes if training else 0,
             }
 
+            def bound_operands():
+                yield "input", inputs
+                if training:
+                    yield "cotangent", cotangent
+                if kwargs:
+                    yield from ((k, v) for k, v in kwargs.items() if torch.is_tensor(v))
+                if use_functional:
+                    yield from parameters.items()
+                else:
+                    yield from forward.named_parameters()
+                    yield from ((k, v) for k, v in forward.named_buffers() if k in weights)
+
+            # Check both replacement and in-place writes without copying operands or reading device data.
+            versions = tuple((key, value, value._version) for key, value in bound_operands())
+
+            def check_operands():
+                current = bound_operands()
+                for key, value, version in versions:
+                    field, tensor = next(current, (None, None))
+                    if field != key or tensor is not value or value._version != version:
+                        raise RuntimeError(f"Modified module operand {key}")
+                if next(current, None) is not None:
+                    raise RuntimeError("Modified module operand bindings")
+
             def run():
                 output = forward(inputs) if kwargs is None else forward(inputs, **kwargs)
                 if training:
@@ -336,6 +361,7 @@ def local_module_case(
                 return (output,)
 
             def validate_sample(values):
+                check_operands()
                 if not isinstance(values, tuple) or len(values) != len(expected_shapes):
                     raise ValueError(f"Expected {len(expected_shapes)} tensors for {mode}")
                 for (field, size), value in zip(expected_shapes.items(), values):
@@ -353,10 +379,12 @@ def local_module_case(
                                                      for key, value in zip(expected_shapes, values, strict=True)})
 
             def snapshot(values):
+                check_operands()
                 return tuple(value.detach().to("cpu", copy=True) for value in values)
 
             with torch.set_grad_enabled(training), torch.autocast(device_type, enabled=False):
-                yield PreparedBenchmark(run=run, synchronize=sync, validate_sample=validate_sample,
+                yield PreparedBenchmark(run=run, synchronize=sync, before_each=check_operands,
+                                        validate_sample=validate_sample,
                                         snapshot=snapshot, metadata=metadata)
 
     def compare(reference_output, actual, *, prefix="", validating_reference=False):

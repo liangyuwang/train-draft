@@ -11,10 +11,11 @@ from statistics import median
 from time import perf_counter
 from typing import Any, ContextManager, Protocol
 
+from .backends.torch import prepare_events
 from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
+from .evidence import changed_conditions
 from .measurement import Measurement, variability, warm_up
 from .metrics import Metric, metric_values, rank_metrics
-from .backends.torch import prepare_events
 
 
 def _text(value: str, field_name: str) -> None:
@@ -313,6 +314,13 @@ def _observe_reference(case: BenchmarkCase, prepared: PreparedBenchmark) -> tupl
                            checks=checks, metadata=_record(prepared.metadata), reason=reason), anchor
 
 
+def _cleanup_after_failure(primary, cleanup, *args):
+    try:
+        cleanup(*args)
+    except BaseException as secondary:
+        raise primary from secondary
+
+
 def _sample(
     prepared: PreparedBenchmark, repeats: int, reference: Any, compare: _Compare | None,
     measurement: Measurement, case: BenchmarkCase,
@@ -350,7 +358,12 @@ def _sample(
             events.start()
         value = prepared.run()
         if events is not None:
-            events.stop()
+            try:
+                events.stop()
+            except BaseException as exc:
+                # The owner returned work. Drain it even if recording the event failed.
+                _cleanup_after_failure(exc, prepared.synchronize)
+                raise
         prepared.synchronize()
         duration = perf_counter() - start
         if events is not None:
@@ -450,7 +463,7 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
     except BaseException as exc:
         # Let owners retire resources on failure. Even a suppressing context
         # cannot turn a failed execution or invalid observation into a sample.
-        resources.__exit__(type(exc), exc, exc.__traceback__)
+        _cleanup_after_failure(exc, resources.__exit__, type(exc), exc, exc.__traceback__)
         raise
     resources.__exit__(None, None, None)
 
@@ -515,8 +528,6 @@ def _combine(accuracy, measured):
 
 
 def _append_round(previous, current):
-    if previous.metrics != current.metrics:
-        raise ValueError("Metric declarations changed between rounds")
     metadata = dict(current.metadata)
     for key in {metric.source for metric in current.metrics if metric.source is not None}:
         if key in previous.metadata:
@@ -593,9 +604,17 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
     if mode == "accuracy":
         warmup = repeats = 0
 
-    def execute(name, reference, phase):
+    def execute(name, reference, phase, expected=None):
         result, anchor = _measure_candidate(case, name, warmup, repeats, reference,
                                             verify_timed=verify_timed, phase=phase, measurement=measurement)
+        if expected is not None and result.seconds:
+            changed = changed_conditions(expected.metadata, result.metadata)
+            if expected.seconds and expected.metrics != result.metrics:
+                changed += ("metrics",)
+            if changed:
+                # Vote before dropping samples so all ranks reduce the same number of durations.
+                result = replace(result, status="inconsistent", checks=(),
+                                 reason=f"Benchmark conditions changed: {', '.join(changed)}")
         if case.participants is not None:
             result = case.participants.summarize(result)
         return result, anchor
@@ -620,8 +639,14 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
                 prior = measured.get(name)
                 if prior is not None and prior.status != "measured":
                     continue
-                result, _ = execute(name, reference, "performance")
-                if prior is not None:
+                expected = prior or results.get(name)
+                result, _ = execute(name, reference, "performance", expected)
+                if result.status == "inconsistent":
+                    diagnostics = {k: result.metadata[k] for k in ("checked_rank", "failed_ranks")
+                                   if k in result.metadata}
+                    result = replace(expected, status="mismatch", reason=result.reason,
+                                     metadata={**expected.metadata, **diagnostics})
+                elif prior is not None:
                     if result.status in ("unavailable", "not_applicable"):
                         result = replace(result, status="mismatch", metrics=prior.metrics)
                     result = _append_round(prior, result)

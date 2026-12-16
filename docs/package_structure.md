@@ -150,6 +150,7 @@ tierweave/
     suite.py               Run comparisons over seeds and report results
     runner.py              Comparison contracts, correctness checks and timed measurements
     errors.py              Shared preparation exclusions for unavailable or inapplicable trials
+    evidence.py            Fixed execution conditions for live trials and saved reports
     measurement.py         Sampling policies, warmup and timing statistics
     resources.py           Independent resource observations outside timed samples
     metrics.py             Comparable rates, observations and rankings

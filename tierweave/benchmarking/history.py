@@ -8,19 +8,12 @@ import math
 from pathlib import Path
 from statistics import median
 
+from .evidence import CONDITION_FIELDS, DEVICE_FIELDS, same_json
 from .measurement import Measurement
 from .schema import _object
 
 
 _EXCLUDED = ("not_applicable", "unavailable")
-_DEVICE = ("device", "device_name", "platform", "torch_version", "cuda_version",
-           "torch_num_threads", "float32_matmul_precision")
-# Execution evidence such as observed cache usage, graph size and serving
-# latency distributions can legitimately change between revisions.
-_ENVIRONMENT = (*_DEVICE, "dependency_versions", "environment", "hardware", "software", "driver_version",
-                "python_version", "compute_capability", "backend", "provider", "adapter", "contract", "contracts",
-                "implementation", "precision", "completion", "semantics", "output_dtype", "dtype",
-                "parallel_signature", "cache_dtype", "gradient_dtype", "settings", "recipe")
 
 
 @dataclass(frozen=True)
@@ -93,11 +86,6 @@ def _number(value, field):
     return number
 
 
-def _same(left, right):
-    # JSON equality distinguishes booleans from integers and ignores object key order.
-    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
-
-
 def _upgrade_v1_metadata(metadata):
     # Early v1 reports stored these fields at the top level. Other flat
     # observations can vary between runs and must not become settings.
@@ -109,16 +97,16 @@ def _upgrade_v1_metadata(metadata):
         if type(declared) is not dict:
             raise ValueError(f"Expected a metadata.{section} object")
         for key in legacy.keys() & declared.keys():
-            if not _same(legacy[key], declared[key]):
+            if not same_json(legacy[key], declared[key]):
                 raise ValueError(f"Conflicting legacy metadata for {section}.{key}")
         metadata = {**metadata, section: {**legacy, **declared}}
     return metadata
 
 
 def _environment(metadata, conditions):
-    env = {key: metadata[key] for key in _ENVIRONMENT if key in metadata}
+    env = {key: metadata[key] for key in CONDITION_FIELDS if key in metadata}
     # Some workloads share the measured environment in report conditions.
-    for key in _DEVICE:
+    for key in DEVICE_FIELDS:
         env.setdefault(key, conditions.get(key))
         if key == "torch_num_threads":
             if type(env[key]) is not int or env[key] < 1:
@@ -326,7 +314,7 @@ def _index(source):
 
 def _match(left, right, key, part):
     for field in sorted(left.keys() | right.keys()):
-        if field not in left or field not in right or not _same(left[field], right[field]):
+        if field not in left or field not in right or not same_json(left[field], right[field]):
             raise ValueError(f"Incompatible {part} field {field!r} for {key!r}")
 
 

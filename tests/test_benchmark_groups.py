@@ -80,6 +80,24 @@ def _worker(rank, rendezvous):
         test.assertEqual(other.metadata["checked_rank"], 1)
         test.assertEqual(other.checks[0].name, "output")
 
+        # Local settings may vary by rank, but a change on just one rank
+        # must disqualify the timed candidate on every participant.
+        def switch_on_peer(name, *args):
+            trial = prepare(name, *args)
+            changed = name == "other" and rank == 1 and "other" in started
+            trial.metadata = {"settings": {"rank": rank, "switched": changed}}
+            return trial
+
+        started.clear()
+        switched = run_benchmark(_case(switch_on_peer), ["other"], warmup=0, repeats=1, mode="both")
+        test.assertFalse(switched.passed)
+        other = switched.results[-1]
+        test.assertEqual(other.status, "mismatch")
+        test.assertIn("conditions changed", other.reason)
+        test.assertEqual(other.seconds, ())
+        test.assertEqual(other.metadata["failed_ranks"], [1])
+        test.assertEqual(other.metadata["settings"], {"rank": rank, "switched": False})
+
         # Rank 1 fails preflight, then rank 0 produces an invalid timed sample.
         def fail_on_timing(name, *args):
             trial = prepare(name, *args)
