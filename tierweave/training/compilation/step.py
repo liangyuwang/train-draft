@@ -179,6 +179,9 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             if sharded is not None:
                 certificate += (("sharded", tuple((call.id, call.activation_policy, tuple(call.block.parameter_keys))
                                                  for call in request.invocations)),)
+                hybrid = sliced.transfers[0].hybrid
+                if hybrid is not None:
+                    certificate += (("hybrid", hybrid.shards, hybrid.replicas),)
             if sliced_optimizer_plan is not None:
                 # Unit boundaries, compute hosts, rectangle routes and the
                 # window must agree even if the RS and AG shapes are equal.

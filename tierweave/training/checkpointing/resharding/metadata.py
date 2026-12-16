@@ -29,7 +29,7 @@ from ...optimizers.units import OptimizerUnitLayout
 from ...optimizers.registry import get_optimizer
 from ...optimizers.runtime import RuntimeOptimizerConfig
 from ...state.layout import BucketLayout, ParameterRegion
-from ...state.sliced import plan_sliced_transfers, validate_sharded_buckets
+from ...state.sliced import HybridShardGroups, plan_sliced_transfers, validate_sharded_buckets
 from ...state.snapshots import direct_optimizer_signature, validate_sharded_fields
 from ..contracts import metadata_digest
 from ..tensor_references import TensorReference
@@ -137,6 +137,18 @@ def validate_partitions(parameters: Mapping[tuple[str, TensorRegion], Any]) -> N
             raise ValueError(f"Checkpoint parameter {identity!r} has missing TP/EP shard regions")
 
 
+def _hybrid_groups(slices):
+    if "hybrid_groups" not in slices:
+        return None
+    try:
+        return {name: HybridShardGroups(
+                    shards=tuple(GroupSpec(**row) for row in grid["shards"]),
+                    replicas=tuple(GroupSpec(**column) for column in grid["replicas"]))
+                for name, grid in slices["hybrid_groups"].items()}
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError("Invalid checkpoint hybrid group declaration") from error
+
+
 def sliced_layouts(ranks):
     """Reconstruct the rank cuts from the ordered, unpadded parameters on each side."""
     layouts = {rank: descriptor["layout"] for rank, (_, _, descriptor) in ranks.items()
@@ -179,7 +191,7 @@ def sliced_layouts(ranks):
         packed = bool(plan.get("parameter_layouts")) or any(layout.get("packs") for layout in layouts.values())
         validate_sharded_buckets(buckets, packed=packed)
     sliced = plan_sliced_transfers(buckets, groups, state_names=state_names, unit_layouts=unit_layouts,
-                                   weight_partition=partition)
+                                   weight_partition=partition, hybrid_groups=_hybrid_groups(first["optimizer_slices"]))
     if set(sliced.ranks) != ranks.keys():
         raise ValueError("Checkpoint sliced layout differs from its participants")
     fields, buffers = plan["buffers"], sliced.persistent_buffers

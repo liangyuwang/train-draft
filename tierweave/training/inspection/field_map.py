@@ -146,7 +146,9 @@ class TrainingFieldMap:
             for transfer in transfers:
                 owners = sorted({part["rank"] for key in transfer["keys"]
                                  for part in entries[key]["owner_slices"]})
-                transfer.update(owners=owners, norm_owner=None, norm_owners=owners, device_publication=not sharded)
+                hybrid = _sliced_plan.for_key(transfer["keys"][0]).hybrid if sharded else None
+                norm_owners = [r for r in owners if hybrid is None or hybrid.canonical(r) == r]
+                transfer.update(owners=owners, norm_owner=None, norm_owners=norm_owners, device_publication=not sharded)
         for arena in buffers:
             arenas[arena.id] = {
                 "kind": arena.kind, "state_name": arena.state_name, "dtype": arena.dtype,

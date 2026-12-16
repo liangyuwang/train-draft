@@ -238,7 +238,7 @@ def validate_joint_graphs(
                     raise ValueError("Joint ordinals must identify one global communication operation")
             else:
                 for other_group, other in simultaneous.items():
-                    shardable = call.operation in {"reduce", "broadcast", *SHARD_COLLECTIVES} or (
+                    shardable = call.operation in {"reduce", "broadcast", "all_reduce_sum", *SHARD_COLLECTIVES} or (
                         call.operation == "coalesced" and all(
                             member.operation in {"reduce", "broadcast"} for member in call.coalesced))
                     if (not shardable or other[1] != call.operation

@@ -5,6 +5,7 @@ This package owns training state over the runtime weight store. Start with
 
 | File | Responsibility |
 | --- | --- |
+| [hybrid.py](hybrid.py) | Explicit row and column membership and canonical coordinates for [HSDP](../../../docs/training_sharding.md#hybrid-shard-groups) |
 | [sharded.py](sharded.py) | Transient gathered leases, reduced shard accumulation and weight versions for [FSDP](../../../docs/training_sharding.md#single-stage-fsdp) |
 | [ownership.py](ownership.py) | Parameter identities, replica groups and optimizer subgroup owners |
 | [layout.py](layout.py) | Buckets, optimizer copies, persistent regions and CPU routes |

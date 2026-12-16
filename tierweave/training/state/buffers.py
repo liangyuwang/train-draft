@@ -348,7 +348,7 @@ def buffer_slot_layouts(
     if sliced_plan is not None and sliced_plan.weight_partition == "sharded":
         # A retained invocation owns its forward lease through backward.
         # Count repeated keys once per lease, including their wire padding.
-        sizes = tuple(sum(item.width * len(item.ranks) for item in map(sliced_plan.for_key, keys))
+        sizes = tuple(sum(item.width * item.shard_degree for item in map(sliced_plan.for_key, keys))
                       for keys in calls)
         retained = sum(sizes[i] for i in retained_invocations)
         transient = max((n for i, n in enumerate(sizes) if i not in retained_invocations), default=0)

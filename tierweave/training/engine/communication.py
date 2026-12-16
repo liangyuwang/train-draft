@@ -262,6 +262,14 @@ class _CommunicationOperations:
                     if shard_calls:
                         self.communicator.validate_shard_collectives(
                             shard_calls, execution_device=getattr(self.executor.backend, "device", self.store.device))
+                    # A one-rank shard group has no AG/RS, but its column
+                    # still needs a compatible device SUM route.
+                    sliced = getattr(self.store, "sliced_plan", None)
+                    hybrid = sliced.transfers[0].hybrid if sliced is not None else None
+                    if hybrid is not None and hybrid.copies > 1:
+                        self.communicator.validate_all_reduce(
+                            hybrid.replica_for(self.store.rank), dtype="float32", reduction="sum",
+                            execution_device=getattr(self.executor.backend, "device", self.store.device))
                     coalescing_offer = self._coalescing_offer(settings)
                     if (self._communication_offer_snapshot is not None
                             and offer != self._communication_offer_snapshot):

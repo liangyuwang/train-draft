@@ -37,7 +37,7 @@ from ..compilation.contracts import Microbatch
 from ..pipeline.config import PipelineConfig
 from ..engine.engine import TrainingEngine
 from ..optimizers import OptimizerConfig, OptimizerUnitLayout, get_optimizer
-from ..state.sliced import SlicedPlan, plan_optimizer_partition
+from ..state.sliced import HybridShardGroups, SlicedPlan, plan_optimizer_partition
 from ..state.store import ParameterSpec
 from ..state.buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
 from ..policy.precision import resolve_invocation_precision
@@ -773,6 +773,7 @@ def compile_training_preview(
     _whole_owner_group: str | None = None,
     optimizer_partition: str = "bucket",
     weight_partition: str = "replicated",
+    hybrid_groups: Mapping[str, HybridShardGroups] | None = None,
     sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
 ) -> ExecutionPlanPreview:
     """Compile all ranks through TrainingEngine and return inert inspection data.
@@ -784,7 +785,8 @@ def compile_training_preview(
     Numerical correctness and physical overlap are not certified by a preview.
     Sliced Muon uses a complete storage matrix unless sliced_unit_layouts
     declares independent row or column blocks for that key.
-    Sharded weights use sliced AdamW and materialize each key for its readers.
+    Sharded weights materialize each key for its readers. hybrid_groups maps
+    the parent replica group to shard rows and matching replica columns.
     """
     if not isinstance(description, TrainingDescription):
         raise TypeError("description must be a TrainingDescription")
@@ -793,7 +795,7 @@ def compile_training_preview(
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
     backend = default_group_backend(description.device_type)
     sliced_plan = plan_optimizer_partition(optimizer_partition, description.layout_plan,
-                                            weight_partition=weight_partition,
+                                            weight_partition=weight_partition, hybrid_groups=hybrid_groups,
                                             sliced_unit_layouts=sliced_unit_layouts)
     sharded = weight_partition == "sharded"
     policy, fields = _field_metadata(description, sliced_plan)
@@ -801,7 +803,9 @@ def compile_training_preview(
         raise ValueError("Select only one of whole-owner and sliced transfers")
     group_names = (() if _whole_owner_group is None else (_whole_owner_group,))
     if sliced_plan is not None:
-        group_names = tuple(dict.fromkeys(t.group for t in sliced_plan.transfers))
+        group_names = tuple(dict.fromkeys(
+            name for t in sliced_plan.transfers for name in
+            ((t.group,) if t.hybrid is None else tuple(g.name for g in t.hybrid.shards if g.size > 1))))
     selections = {}
     for group_name in group_names:
         # Preview the explicit reference or native pair without probing a device.
@@ -981,10 +985,15 @@ def compile_training_preview(
             "keys": {t.keys[0]: {
                 "group": t.group, "rank_order": t.ranks, "elements_per_owner": t.width,
                 "valid_elements_per_owner": tuple(t.sliced.valid_numel(rank) for rank in t.ranks),
-                "padding_elements": t.numel - t.sliced.numel,
+                "padding_elements": t.width * t.sliced.shard_degree - t.sliced.numel,
                 "gather_temporary_bytes": t.staging_bytes,
                 "reduce_temporary_bytes": t.staging_bytes + t.clone_bytes,
-                "implementations": selections[t.group],
+                **({"implementations": selections[t.group]} if t.sliced.hybrid is None else {
+                    "shard_degree": t.sliced.shard_degree, "copies": t.sliced.hybrid.copies,
+                    "shard_groups": tuple(g.ranks for g in t.sliced.hybrid.shards),
+                    "replica_groups": tuple(g.ranks for g in t.sliced.hybrid.replicas),
+                    "implementations": {g.name: selections[g.name] for g in t.sliced.hybrid.shards if g.size > 1},
+                }),
             } for t in transfers},
         }
     elif transfers:
@@ -1008,8 +1017,11 @@ def compile_training_preview(
             str(location): size for location, size in sliced_plan.cpu_bytes_by_location(layout).items()}
         metadata["sliced_cpu_bytes_by_domain"] = (
             sliced_plan.cpu_bytes_by_domain(layout) if layout.topology is not None else None)
+        hybrid = sliced_plan.transfers[0].hybrid
+        replicated = hybrid is not None and hybrid.copies > 1
         metadata["gradient_statistics"].update(
-            parameter_counting="valid_owner_slices", norm_parameter_counting="valid_owner_slices",
+            parameter_counting="valid_owner_slices",
+            norm_parameter_counting="canonical_valid_owner_slices" if replicated else "valid_owner_slices",
             finite_parameter_counting="valid_owner_slices",
             local_granularity="valid_transfer_interval" if len(transfers) > 1 else "valid_rank_interval",
         )

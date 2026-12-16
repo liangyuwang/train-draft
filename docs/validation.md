@@ -1,5 +1,24 @@
 # Validation boundaries
 
+## Stage 6 hybrid sharding
+
+Four disjoint unittest batches covered all 362 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,249 tests, 3,198 passed and 51 were skipped.
+
+The two batches affected by statistics binding were rerun after review.
+An additional column-route admission test passed in the focused runtime suite.
+
+On 2026-12-16, [four CPU/Gloo ranks](../tests/test_hsdp_gloo.py)
+checked two AdamW updates with shard degrees 1, 2 and 4. The degree-2
+case used rows (0, 1) and (2, 3) for AG/RS and columns (0, 2) and (1, 3)
+for summed gradients. The dense reference supplied the unclipped norm,
+loss, gradient slices, updated masters and moments. Initialization
+disagreement, replica drift, nonfinite gradients and empty owners have
+separate checks. [Preview](../tests/test_hsdp_preview.py) checks singleton
+elision and per-rank capacities. The [restore audit](../tests/test_hsdp_layout.py)
+detected a changed master or moment on a redundant DCP source before
+applying any state. No native async or throughput claim.
+
 ## Stage 5b sharded recovery
 
 Four disjoint unittest batches covered all 359 test modules on macOS arm64

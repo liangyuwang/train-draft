@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping
 
-from ...core.communication import CommunicationCall
+from ...core.communication import CommunicationCall, GroupSpec
 from ...core.graph import Lane, TaskContext, TaskGraph
 from .owner_transfer import OwnerTransfer
 
@@ -36,9 +36,20 @@ class WeightUse:
     task_id: str
     transfer: OwnerTransfer
     backward: str | None = None
+    replica_sum: bool = False
 
-    def call(self, order: int) -> CommunicationCall:
-        return self.transfer.call(order, gather=self.backward is None)
+    @property
+    def groups(self) -> tuple[GroupSpec | None, ...]:
+        hybrid = self.transfer.sliced.hybrid
+        if hybrid is None:
+            return (None,)
+        return hybrid.replicas if self.replica_sum else hybrid.shards
+
+    def call(self, order: int, group: GroupSpec | None) -> CommunicationCall:
+        if self.replica_sum:
+            return CommunicationCall(order, group.name, "all_reduce_sum", (self.transfer.width,), "float32",
+                                     communication_queue=group.name)
+        return self.transfer.call(order, gather=self.backward is None, row=group)
 
 
 def _unbound(ctx: TaskContext):
@@ -55,8 +66,15 @@ class ShardedWeights:
     def acquire(self, add, name, keys, dependencies, store, version, retain_until):
         gathers = {}
         for key in keys:
-            task = add(f"{name}/gather/{key}", Lane.AUX_COMPUTE, _unbound, dependencies)
-            self.uses.append(WeightUse(task, self.transfers[key]))
+            transfer = self.transfers[key]
+            def local(ctx, key=key, shape=transfer.buckets[0].regions[0].shape):
+                # Even a one-member row must not lend out its persistent master.
+                return store.sharded_source(key, version(ctx), ctx).clone().view(shape)
+
+            task = add(f"{name}/gather/{key}", Lane.AUX_COMPUTE,
+                       local if transfer.shard_degree == 1 else _unbound, dependencies)
+            if transfer.shard_degree > 1:
+                self.uses.append(WeightUse(task, transfer))
             gathers[key] = task
 
         def acquire(ctx):
@@ -68,8 +86,17 @@ class ShardedWeights:
     def reduce(self, add, name, keys, backward):
         reductions = {}
         for key in keys:
-            task = add(f"{name}/reduce/{key}", Lane.AUX_COMPUTE, _unbound, (backward,))
-            self.uses.append(WeightUse(task, self.transfers[key], backward))
+            transfer = self.transfers[key]
+            if transfer.shard_degree == 1:
+                task = add(f"{name}/reduce/{key}", Lane.AUX_COMPUTE,
+                           lambda ctx, key=key: ctx.get(backward)[1].pop(key), (backward,))
+            else:
+                task = add(f"{name}/reduce/{key}", Lane.AUX_COMPUTE, _unbound, (backward,))
+                self.uses.append(WeightUse(task, transfer, backward))
+            if transfer.shard_degree < len(transfer.ranks):
+                reduced = task
+                task = add(f"{name}/replicate/{key}", Lane.AUX_COMPUTE, _unbound, (reduced,))
+                self.uses.append(WeightUse(task, transfer, reduced, replica_sum=True))
             reductions[key] = task
         return reductions
 
@@ -78,29 +105,41 @@ class ShardedWeights:
     ) -> tuple[CommunicationCall, ...]:
         calls = []
         for use in self.uses:
-            call = use.call(orders[use.task_id])
+            hybrid = use.transfer.sliced.hybrid
+            route = None if hybrid is None else (
+                hybrid.replica_for(store.rank) if use.replica_sum else hybrid.shard_for(store.rank))
+            call = use.call(orders[use.task_id], route)
             calls.append(call)
             key = use.transfer.keys[0]
             region = use.transfer.buckets[0].regions[0]
 
-            def run(ctx, key=key, region=region, call=call, backward=use.backward):
+            def run(ctx, key=key, region=region, call=call, use=use):
                 current = version(ctx)
-                if backward is None:
+                if use.replica_sum:
+                    output = ctx.get(use.backward)
+                    communicator.all_reduce(ctx, output, group=call.group, operation="sum")
+                elif use.backward is None:
                     valid = store.sharded_source(key, current, ctx)
                     source = valid.new_zeros(call.shape)
                     source[:valid.numel()].copy_(valid)
+                    output = source.new_empty(call.output_shape)
+                    communicator.shard_collective(ctx, call, output, source)
+                    return output[:region.numel].view(region.shape)
                 else:
                     # The input-gradient consumer must not prolong this
                     # buffer's lifetime. The collective retains its own input.
-                    source = ctx.get(backward)[1].pop(key)
-                output = source.new_empty(call.output_shape)
-                communicator.shard_collective(ctx, call, output, source)
-                if backward is None:
-                    return output[:region.numel].view(region.shape)
+                    source = ctx.get(use.backward)[1].pop(key)
+                    output = source.new_empty(call.output_shape)
+                    communicator.shard_collective(ctx, call, output, source)
+                    if use.transfer.shard_degree < len(use.transfer.ranks):
+                        # The smaller shard replaces the full gradient in its
+                        # invocation slot until an in-place column SUM finishes.
+                        return output
                 ctx.join_works()
                 store.accumulate_sharded_gradient(key, output, current, ctx)
 
+            scratch = use.transfer.staging_bytes + call.temporary_bytes
             graph.tasks[use.task_id] = replace(graph.tasks[use.task_id], lane=Lane.COMM, action=run,
                 communication_order=call.order, communication_queue=call.communication_queue,
-                resources={"communication_temporary_bytes": use.transfer.staging_bytes + call.temporary_bytes})
+                resources={} if use.replica_sum else {"communication_temporary_bytes": scratch})
         return tuple(calls)

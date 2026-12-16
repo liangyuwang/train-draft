@@ -8,6 +8,7 @@ from typing import Any, Mapping
 from ...core.communication import GroupSpec
 from ..optimizers import OptimizerConfig, OptimizerUnitLayout
 from ..optimizers.runtime import plain_optimizer_settings
+from .hybrid import HybridShardGroups
 from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from .sliced_optimizer import SlicedOptimizerPlan, plan_sliced_optimizer_tasks
 
@@ -41,6 +42,11 @@ class SlicedTransfer:
     width: int
     _regions: Mapping[int, tuple[SlicedRegion, ...]] = field(repr=False, compare=False)
     _offsets: Mapping[int, int] = field(repr=False, compare=False)
+    hybrid: HybridShardGroups | None = None
+
+    @property
+    def shard_degree(self) -> int:
+        return self.hybrid.width if self.hybrid else len(self.ranks)
 
     def slices(self, rank: int) -> tuple[SlicedRegion, ...]:
         return self._regions[rank]
@@ -115,6 +121,9 @@ class SlicedPlan:
         result = {"regions": regions}
         if self.weight_partition == "sharded":
             result["weight_partition"] = "sharded"
+            first = self.transfers[0]
+            if first.hybrid is not None:
+                result["hybrid_groups"] = {first.group: first.hybrid.to_dict()}
         if units:
             result["unit_layouts"] = units
         if len(self.transfers) == 1:
@@ -186,12 +195,30 @@ def plan_sliced_transfers(
     buckets: tuple[BucketLayout, ...], groups: tuple[GroupSpec, ...], *,
     state_names: Mapping[str, tuple[str, ...]], unit_layouts: Mapping[str, OptimizerUnitLayout],
     weight_partition: str = "replicated",
+    hybrid_groups: Mapping[str, HybridShardGroups] | None = None,
 ) -> SlicedPlan:
     """Cut each stage and group independently in first-bucket order, including on restore."""
     shapes = {p.key: p.shape for bucket in buckets for p in bucket.regions}
     if state_names.keys() != shapes.keys():
         raise ValueError("Sliced optimizer fields must cover the declared parameter keys")
     muon = frozenset(key for key, names in state_names.items() if names == ("momentum",))
+    hybrid = None
+    if hybrid_groups is not None:
+        if weight_partition != "sharded" or muon:
+            raise ValueError("Hybrid groups require sharded weights and direct AdamW")
+        if (not isinstance(hybrid_groups, Mapping) or len(hybrid_groups) != 1
+                or hybrid_groups.keys() != {bucket.group for bucket in buckets}):
+            raise ValueError("hybrid_groups must declare exactly one full parent group for all buckets")
+        name, hybrid = next(iter(hybrid_groups.items()))
+        if not isinstance(hybrid, HybridShardGroups):
+            raise TypeError("hybrid_groups must map parent names to HybridShardGroups")
+        registered = {group.name: group for group in groups}
+        if name not in registered:
+            raise ValueError(f"Unknown hybrid parent group {name!r}")
+        hybrid.validate(registered[name])
+        for group in (*hybrid.shards, *hybrid.replicas):
+            if registered.get(group.name, group) != group:
+                raise ValueError(f"Hybrid group {group.name!r} differs from its registered declaration")
     if not isinstance(unit_layouts, Mapping) or set(unit_layouts) - muon:
         raise ValueError("sliced_unit_layouts must map sliced Muon keys to OptimizerUnitLayout values")
     for key, shape in shapes.items():
@@ -239,7 +266,8 @@ def plan_sliced_transfers(
         if len(fields) != 1 or any(placements.setdefault(rank, fields) != fields for rank in members):
             raise ValueError("Sliced master and moment placement must each be uniform across all buckets on a rank")
         numel = sum(bucket.numel for bucket in items)
-        width = (numel + len(members) - 1) // len(members)
+        degree = hybrid.width if hybrid else len(members)
+        width = (numel + degree - 1) // degree
         parts: dict[int, list[SlicedRegion]] = {rank: [] for rank in members}
         offsets = {rank: totals[rank] for rank in members}
         cursor = 0
@@ -249,15 +277,16 @@ def plan_sliced_transfers(
                 while start < region.numel:
                     index, offset = divmod(cursor + start, width)
                     stop = min(region.numel, start + width - offset)
-                    rank = members[index]
                     part = SlicedRegion(region.key, start, stop, offset)
-                    parts[rank].append(part)
-                    packed[rank].append(replace(part, offset=totals[rank]) if offsets[rank] else part)
-                    totals[rank] += part.numel
+                    owners = hybrid.replicas[index].ranks if hybrid else (members[index],)
+                    for rank in owners:
+                        parts[rank].append(part)
+                        packed[rank].append(replace(part, offset=totals[rank]) if offsets[rank] else part)
+                        totals[rank] += part.numel
                     start = stop
                 cursor += region.numel
         transfer = SlicedTransfer(stage, group, members, tuple(items), numel, width,
-            MappingProxyType({rank: tuple(values) for rank, values in parts.items()}), MappingProxyType(offsets))
+            MappingProxyType({rank: tuple(values) for rank, values in parts.items()}), MappingProxyType(offsets), hybrid)
         transfers.append(transfer)
         if key is not None:
             by_key[key] = transfer
@@ -277,6 +306,7 @@ def plan_optimizer_partition(
     optimizer_partition: str, plan: BucketLayoutPlan | None, *,
     sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
     weight_partition: str = "replicated",
+    hybrid_groups: Mapping[str, HybridShardGroups] | None = None,
 ) -> SlicedPlan | None:
     """Walk the keys and the rank cuts once, without materializing padded elements."""
     if type(optimizer_partition) is not str or optimizer_partition not in {"bucket", "sliced"}:
@@ -285,6 +315,8 @@ def plan_optimizer_partition(
         raise ValueError("weight_partition must be 'replicated' or 'sharded'")
     if weight_partition == "sharded" and optimizer_partition != "sliced":
         raise ValueError("weight_partition='sharded' requires optimizer_partition='sliced'")
+    if hybrid_groups is not None and weight_partition != "sharded":
+        raise ValueError("hybrid_groups require weight_partition='sharded'")
     if optimizer_partition == "bucket":
         if sliced_unit_layouts is not None:
             raise ValueError("sliced_unit_layouts require optimizer_partition='sliced'")
@@ -298,7 +330,7 @@ def plan_optimizer_partition(
     sliced = plan_sliced_transfers(plan.buckets, plan.groups,
         state_names={p.key: p.state_names for p in plan.parameters},
         unit_layouts={} if sliced_unit_layouts is None else sliced_unit_layouts,
-        weight_partition=weight_partition)
+        weight_partition=weight_partition, hybrid_groups=hybrid_groups)
     if sliced.muon_keys:
         tasks = plan_sliced_optimizer_tasks(sliced, plan.groups, group_bytes=plan.optimizer_group_bytes)
         sliced = replace(sliced, optimizer_tasks=tasks)

@@ -447,6 +447,17 @@ class UpdateGraphBuilder:
 
             clipping = self.settings.max_grad_norm is not None
             calculation = squared_norm_statistics if clipping else finite_statistics
+
+            def statistics_for_copy(gradients, device, canonical):
+                if not clipping or canonical:
+                    return calculation(gradients, device=device)
+                import torch
+
+                # Replicated optimizer owners must not multiply the squared norm.
+                result = torch.zeros(2, dtype=torch.float32, device=device)
+                result[1:].copy_(finite_statistics(gradients, device=device))
+                return result
+
             operation, size = ("sum", 2) if clipping else ("max", 1)
             partials: dict[str, list[str]] = {"cpu": [], "device": []}
             # Each chunk can scan its valid intersections as soon as its RS
@@ -454,9 +465,10 @@ class UpdateGraphBuilder:
             for index, part in enumerate(self.sliced.for_rank(self.store.rank) if self.sliced else ()):
                 sliced_keys = tuple(region.key for region in part.slices(self.store.rank))
                 source = part.buckets[0].keys[0] if self.sharded else part.buckets[0].id
+                canonical = part.hybrid is None or part.hybrid.canonical(self.store.rank) == self.store.rank
                 partial = add(f"gradient_statistics/part{index}", Lane.AUX_COMPUTE,
-                    lambda ctx, members=sliced_keys: calculation(
-                        (self.store.optimizer_gradient(key) for key in members), device=self.store.device),
+                    lambda ctx, members=sliced_keys, canonical=canonical: statistics_for_copy(
+                        (self.store.optimizer_gradient(key) for key in members), self.store.device, canonical),
                     (reductions[source],), priority=10)
                 partials["device"].append(partial)
                 local_statistics_ids.update(dict.fromkeys(sliced_keys, partial))
@@ -481,15 +493,7 @@ class UpdateGraphBuilder:
                                    host_keys: tuple[str, ...] = tuple(keys) if bucket.host_gradient_reduction else ()) -> Any:
                         gradients = ((self.store.optimizer_gradient(key) for key in host_keys) if host_keys
                                      else (entry.gradient for entry in entries))
-                        if not clipping or canonical:
-                            return calculation(gradients, device=device)
-                        import torch
-
-                        # Replicated optimizer owners must not multiply the
-                        # squared norm, but each still reports nonfinite data.
-                        result = torch.zeros(2, dtype=torch.float32, device=device)
-                        result[1:].copy_(finite_statistics(gradients, device=device))
-                        return result
+                        return statistics_for_copy(gradients, device, canonical)
 
                     partial = add(f"gradient_statistics/part{sum(map(len, partials.values()))}",
                         Lane.CPU if cpu else Lane.AUX_COMPUTE,

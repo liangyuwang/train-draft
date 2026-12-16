@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Any, Callable, Mapping
 
-from ...core.communication import CommunicationCall, SHARD_COLLECTIVES
+from ...core.communication import CommunicationCall, GroupSpec, SHARD_COLLECTIVES
 from ...core.graph import Lane, TaskContext
 from ...runtime.distributed import Communicator
 from ..optimizers.runtime import plain_optimizer_settings
@@ -55,26 +55,31 @@ class OwnerTransfer:
         return self.sliced.width if self.sliced is not None else self.buckets[0].numel
 
     @property
+    def shard_degree(self) -> int:
+        return self.sliced.shard_degree if self.sliced is not None else len(self.ranks)
+
+    @property
     def numel(self) -> int:
-        return self.width * len(self.ranks)
+        return self.width * self.shard_degree
 
     @property
     def staging_bytes(self) -> int:
         if self.sharded:
             # The full field is already charged to its invocation slot.
-            return self.width * 4
+            return self.width * 4 if self.shard_degree > 1 else 0
         # Whole owners receive/send directly from a complete bucket. Sliced
         # owners need a contiguous local segment, including any wire padding.
         return (self.numel + (self.width if self.sliced is not None else 0)) * 4
 
-    def call(self, order: int, *, gather: bool) -> CommunicationCall:
+    def call(self, order: int, *, gather: bool, row: GroupSpec | None = None) -> CommunicationCall:
         full, local = (self.numel,), (self.width,)
+        name, ranks = (row.name, row.ranks) if row is not None else (self.group, self.ranks)
         if gather:
-            return CommunicationCall(order, self.group, "all_gather_into_tensor", local, "float32",
-                                     output_shape=full, rank_order=self.ranks, communication_queue=self.group)
-        return CommunicationCall(order, self.group, "reduce_scatter", full, "float32",
-                                 output_shape=local, rank_order=self.ranks, reduction="sum",
-                                 temporary_bytes=self.clone_bytes, communication_queue=self.group)
+            return CommunicationCall(order, name, "all_gather_into_tensor", local, "float32",
+                                     output_shape=full, rank_order=ranks, communication_queue=name)
+        return CommunicationCall(order, name, "reduce_scatter", full, "float32",
+                                 output_shape=local, rank_order=ranks, reduction="sum",
+                                 temporary_bytes=self.clone_bytes, communication_queue=name)
 
     def calls(self, orders: Mapping[str, int]) -> tuple[CommunicationCall, CommunicationCall]:
         return (self.call(orders[f"reduce/{self.id}"], gather=False),
@@ -156,10 +161,16 @@ def plan_owner_transfers(
         else:
             buckets, width = part.buckets, part.width
             keys = tuple(key for bucket in buckets for key in bucket.keys)
-        selections = communicator.implementations.get(group, {})
-        if not SHARD_COLLECTIVES.issubset(selections):
-            raise ValueError(f"Explicitly select reduce_scatter and all_gather_into_tensor for {group!r}")
-        clone = replica.size * width * 4 if selections["reduce_scatter"] == "torch_all_reduce_slice" else 0
+        rows = (replica,) if part is None or part.hybrid is None else part.hybrid.shards
+        clone = 0
+        for row in rows:
+            if row.size == 1:
+                continue
+            selections = communicator.implementations.get(row.name, {})
+            if not SHARD_COLLECTIVES.issubset(selections):
+                raise ValueError(f"Explicitly select reduce_scatter and all_gather_into_tensor for {row.name!r}")
+            if selections["reduce_scatter"] == "torch_all_reduce_slice":
+                clone = row.size * width * 4
         digest = _recipe_digest(group, keys, store) if store.rank in replica.ranks else b""
         result.append(OwnerTransfer(group, replica.ranks, buckets, clone, digest, part,
                                     sliced is not None and len(sliced.transfers) > 1,

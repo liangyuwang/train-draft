@@ -296,6 +296,13 @@ def plan_joint_communication(
             if (not weight_uses or any(not item.sharded for item in owner_transfers)
                     or tuple(item.keys[0] for item in owner_transfers) != tuple(k for b in buckets for k in b.keys)):
                 raise ValueError("Sharded weight transfers must cover every key")
+            hybrid = owner_transfers[0].sliced.hybrid
+            if hybrid is not None:
+                if sliced_optimizer_plan is not None or any(item.sliced.hybrid != hybrid for item in owner_transfers):
+                    raise ValueError("Hybrid shards require one group layout and direct AdamW")
+                for group in (*hybrid.shards, *hybrid.replicas):
+                    if groups.get(group.name) != group:
+                        raise ValueError(f"Hybrid group {group.name!r} differs from the communication topology")
         elif owner_transfers[0].sliced is not None:
             segments = {}
             for bucket in buckets:
@@ -517,9 +524,12 @@ def plan_joint_communication(
             assigned[node], contract.group, "fused", (), "fused", fused=contract,
         ))
     for site in weight_uses:
-        call = site.call(assigned[site.task_id])
-        for rank in site.transfer.ranks:
-            manifests[rank].append(call)
+        # Disjoint rows (or columns) share an ordinal, with one exact
+        # declaration per subgroup rather than a parent-sized collective.
+        for group in site.groups:
+            call = site.call(assigned[site.task_id], group)
+            for rank in group.ranks if group is not None else site.transfer.ranks:
+                manifests[rank].append(call)
     for bucket in transfers:
         if isinstance(bucket, OwnerTransfer):
             calls = bucket.calls(update_orders)

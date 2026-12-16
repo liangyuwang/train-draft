@@ -47,9 +47,9 @@ from .optimizer_compilation import _OptimizerCompilation
 from .optimizer_tasks import _OptimizerTasks
 from .publication import _PublicationLifecycle
 from .sharded import _ShardedWeights
-from .sliced import SlicedPlan, plan_optimizer_partition
+from .sliced import HybridShardGroups, SlicedPlan, plan_optimizer_partition
 from .sliced_updates import _SlicedUpdates
-from .snapshots import _StateSnapshots, _tensor_fingerprint
+from .snapshots import _StateSnapshots, _tensor_fingerprint, hybrid_initialization
 
 
 class _TransferRetirement(Protocol):
@@ -223,6 +223,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
         weight_partition: str = "replicated",
         initial_value_layout: str = "full",
+        hybrid_groups: Mapping[str, HybridShardGroups] | None = None,
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
@@ -232,6 +233,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         master is also its committed compute shard, without a full mirror.
         initial_value_layout="owned" accepts just the valid flat CPU elements
         per sharded key, including a zero-length vector for an empty owner.
+        hybrid_groups maps the parent group to shard rows and replica columns.
+        Register the groups on the communicator before collective setup.
         For Muon, sliced_unit_layouts names independent row or column units by
         storage key. A missing key uses its entire local matrix.
         Initial FP32 masters are copied from the original CPU values, never
@@ -298,7 +301,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
 
         def finish_setup(failure: Exception | None, phase: str) -> None:
             try:
-                if cpu_setup and communicator is not None:
+                if (cpu_setup or weight_partition == "sharded") and communicator is not None:
                     errors = communicator.groups.exchange_cpu_metadata(
                         None if failure is None else f"{type(failure).__name__}: {failure}")
                     if any(error is not None for error in errors):
@@ -316,7 +319,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         failure = None
         try:
             store._sliced_plan = plan_optimizer_partition(optimizer_partition, plan,
-                sliced_unit_layouts=sliced_unit_layouts, weight_partition=weight_partition)
+                sliced_unit_layouts=sliced_unit_layouts, weight_partition=weight_partition,
+                hybrid_groups=hybrid_groups)
             sharded = weight_partition == "sharded"
             owned = initial_value_layout == "owned"
             if initial_value_layout not in ("full", "owned") or (owned and not sharded):
@@ -418,6 +422,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
                 if set(declared.state_names) != expected_states:
                     raise ValueError(f"Optimizer state schema differs from the layout: {key}")
                 specs[key] = replace(spec, owner_rank=bucket.owner_for(rank))
+            if sharded:
+                fingerprints = hybrid_initialization(sliced, mesh, rank, specs, initial_values, owned)
             # Keep warning-as-error failures inside the collective setup error
             # exchange before any rank starts allocating shared storage.
             store._warn_bf16_gradients(key for key, spec in specs.items()
@@ -425,6 +431,21 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         except Exception as error:
             failure = error
         finish_setup(failure, "setup")
+
+        if sharded and communicator is not None:
+            # All sharded stores join, even when one rank forgot the hybrid declaration.
+            try:
+                packet = (plan.signature, None if fingerprints is None else fingerprints[:2])
+                packets = communicator.groups.exchange_cpu_metadata((packet, fingerprints and fingerprints[2]))
+                if any(record != packet for record, _ in packets):
+                    raise ValueError("Sharded layouts, hybrid groups or optimizer recipes disagree across ranks")
+                if fingerprints is not None:
+                    for group in sliced.transfers[0].hybrid.replicas:
+                        if len({packets[r][1] for r in group.ranks}) != 1:
+                            raise ValueError(f"Sharded replicas disagree on initial values in {group.name!r}")
+            except BaseException:
+                store.close()
+                raise
 
         if optimizer_plan is not None and communicator is not None:
             signatures = communicator.groups.exchange_cpu_metadata(optimizer_plan.signature)
@@ -598,12 +619,13 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         with torch.no_grad():
             # All ranks follow the same certified buffer order. A subgroup or
             # private allocation failure cannot strand a later overlapping group.
-            for buffer in plan.buffers if cpu_setup and communicator is not None else local_buffers:
+            buffers = plan.buffers if cpu_setup and communicator is not None else local_buffers
+            for buffer in () if sharded else buffers:
                 if store.sliced_plan is not None and buffer.kind in {"master", "state"}:
                     continue
                 failure = None
                 try:
-                    if rank in buffer.ranks and not sharded:
+                    if rank in buffer.ranks:
                         allocate(buffer)
                 except Exception as error:
                     failure = error

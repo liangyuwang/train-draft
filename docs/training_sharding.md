@@ -246,7 +246,7 @@ The labels describe data flow. Configuration names remain open.
 | [Sliced ZeRO-1](#sliced-adamw) | Full replica | Full accumulation | Regions per owner | RS to update regions, AG updated weights |
 | Optional ZeRO-2 layout | Full replica | Retained shards | Sharded | RS as gradients become ready, AG updated weights |
 | [FSDP](#single-stage-fsdp) | Persistent shard | Retained shards | Sharded | AG before use, optionally again for backward, RS gradients |
-| Proposed HSDP | Shard replicated across groups | Shards synchronized across copies | Corresponding copies of shards | AG and RS inside each shard group, AR across matching replicas |
+| [HSDP](#hybrid-shard-groups) | Shard replicated across groups | Shards synchronized across copies | Corresponding copies of shards | AG and RS inside each shard group, AR across matching replicas |
 
 A whole bucket can remain the preferred assignment. Separate the transfer
 group from the region-to-owner map so a large field may split and many
@@ -486,6 +486,37 @@ preview. Supply a zero-length tensor for an empty interval. For recovery
 allocate those same local shapes with zeroes and restore [format 5](checkpointing.md#sliced-optimizer-recovery)
 before constructing the engine. At a drained boundary, [live weight handoff](../tierweave/orchestration/README.md)
 exports the committed shards directly into another inference layout.
+
+### Hybrid shard groups
+
+For direct device AdamW on one stage with one parent replica group, pass
+the same `hybrid_groups` declaration to `ParameterStore.from_plan` and
+`compile_training_preview` alongside the two FSDP partition options.
+
+```python
+from tierweave.core import GroupSpec
+from tierweave.training import HybridShardGroups
+
+rows = (GroupSpec("s0", "replica", (0, 1)), GroupSpec("s1", "replica", (2, 3)))
+columns = (GroupSpec("r0", "replica", (0, 2)), GroupSpec("r1", "replica", (1, 3)))
+hybrid_groups = {"copies": HybridShardGroups(rows, columns)}
+```
+
+Keep the parent `copies` in the bucket layout. Register the parent, rows
+and columns in the communication mesh. Select the two shard collectives
+on every nonsingleton row. The compiler adds a column sum after the row
+RS at each use. A singleton row needs only the column sum. A singleton
+column needs only the row collectives. Neither case sends a singleton call.
+
+Only the first row contributes to the global squared norm. Every copy
+participates in the finite check. Inspect `metadata.fsdp.keys` for the
+degree, copy count, ordered groups, valid lengths and per-row padding.
+[Field inspection](bucket_layout.md#inspect-field-coordinates) separates
+physical owners from norm owners. Setup compares initial interval
+fingerprints before allocation. Run `store.check_replicas()` at a drained
+boundary to check masters and optimizer state after updates. Format 5
+records the group rectangle. A changed-layout restore audits the copies
+of each source interval before selecting a reader.
 
 ## Shard groups, replicas and capacity
 
@@ -881,7 +912,8 @@ lifetime choices, with its own validation before exposure.
 [sharded momentum](validation.md#stage-4-sliced-muon),
 [the FSDP lifecycle](validation.md#stage-5a-single-stage-fsdp) and
 [recovery and reuse](validation.md#stage-5b-sharded-recovery).
-The next target is single-stage HSDP.
+[Stage 6 HSDP](validation.md#stage-6-hybrid-sharding) covers direct AdamW.
+The next target is combining FSDP with TP and SP.
 
 ```mermaid
 flowchart TD

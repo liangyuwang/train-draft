@@ -150,11 +150,12 @@ def plan_store_reshard(
         names = _equal([tuple(sorted(item["optimizer_state"])) for item in owners], f"optimizer state names {identity}")
         # Only owners of the same interval are replicas. Whole source fields
         # use a single flat interval when the target splits them.
-        if source_slices:
-            parts = [(intervals[item["master"]], (item,)) for item in owners]
-        else:
-            parts = [((0, prod(region.local_shape)) if sliced else None, owners)]
-        for bounds, replicas in parts:
+        whole = (0, prod(region.local_shape)) if sliced else None
+        parts = {}
+        for item in owners:
+            bounds = intervals[item["master"]] if source_slices else whole
+            parts.setdefault(bounds, []).append(item)
+        for bounds, replicas in parts.items():
             values["fields"].append(candidates(*field_coordinates(marker, "master", bounds),
                                                [item["master"] for item in replicas]))
             for name in names:

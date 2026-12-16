@@ -456,11 +456,11 @@ def _check_clone_budget(temporary_bytes: int, required: int) -> None:
         raise ValueError(f"torch_all_reduce_slice requires {required} temporary bytes for its input clone")
 
 
-def _check_shard_device(binding: Any, device: Any) -> None:
+def _check_collective_device(binding: Any, device: Any) -> None:
     # A device-stream wait cannot make a host read safe. CPU payloads on an
     # accelerator executor must use the host communication lane.
     if device.type not in GROUP_BACKENDS[binding.backend].devices:
-        raise ValueError(f"Shard collective on {binding.backend} cannot run on execution device {device}")
+        raise ValueError(f"Collective on {binding.backend} cannot run on execution device {device}")
     transport_device(binding.group, binding.backend, device)
 
 
@@ -603,6 +603,20 @@ class Communicator:
         self._prepared_routes_token = token
         return self._prepared_routes
 
+    def validate_all_reduce(
+        self, group: GroupSpec, *, execution_device: Any, dtype: str, reduction: str,
+    ) -> None:
+        """Check a device all-reduce against its live route before plan agreement."""
+        self.prepare_communication()
+        route = self._bindings.get((False, group.name))
+        if route is None or route[0] != group:
+            raise ValueError(f"All-reduce route differs from declared group {group.name!r}")
+        binding = route[2]
+        _check_collective_device(binding, execution_device)
+        info = get_communication_implementation(binding.implementations["all_reduce"])
+        info.require(backend=binding.backend, device=execution_device.type, dtype=dtype,
+                     topology=binding.topology, group_size=group.size, reduction=reduction, async_op=True)
+
     def validate_shard_collectives(
         self, calls: Sequence[CommunicationCall], *, execution_device: Any = None,
     ) -> None:
@@ -621,7 +635,7 @@ class Communicator:
             if call.rank_order != spec.ranks:
                 raise ValueError(f"Shard collective rank order differs from group {call.group!r}")
             if not cpu and execution_device is not None:
-                _check_shard_device(binding, execution_device)
+                _check_collective_device(binding, execution_device)
             # CommunicationCall checks the tensor geometry and reduction. The
             # selected implementation can further constrain dtype and transport.
             name = _shard_implementation(binding, call.operation)
@@ -891,7 +905,7 @@ class Communicator:
         name = _shard_implementation(binding, operation)
         if context.lane is Lane.COMM:
             device = getattr(context.backend, "device", None)
-            _check_shard_device(binding, input.device)
+            _check_collective_device(binding, input.device)
             if device is not None and (device.type != input.device.type
                                        or (device.type != "cpu" and device != input.device)):
                 raise ValueError("Shard collective tensors must match the execution device")

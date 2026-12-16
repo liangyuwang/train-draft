@@ -66,6 +66,18 @@ class ShardCollectiveRuntimeTests(unittest.TestCase):
         handles = {g.name: SimpleNamespace(backend=backend, ranks=g.ranks) for g in layout.groups()}
         return ProcessGroups(layout, 2, handles, backend)
 
+    def test_column_sum_route_is_checked_before_submission(self):
+        groups = self.groups("gloo")
+        communicator = Communicator(groups)
+        column = groups.specs["shards"]
+        cpu = _Tensor(100, (2,), device="cpu").device
+        for _ in range(2):
+            communicator.validate_all_reduce(column, execution_device=cpu, dtype="float32", reduction="sum")
+        for group, device in ((replace(column, ranks=(1, 2)), cpu), (column, self.shard.device)):
+            with self.assertRaises(ValueError):
+                communicator.validate_all_reduce(group, execution_device=device, dtype="float32", reduction="sum")
+        self.dist.all_reduce.assert_not_called()
+
     def test_only_selected_operations_extend_the_original_routes(self):
         groups = self.groups("gloo")
         plain = Communicator(groups)

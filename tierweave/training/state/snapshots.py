@@ -27,6 +27,34 @@ def _tensor_fingerprint(tensor: Any) -> tuple[Any, ...]:
     return tuple(value.shape), str(value.dtype), digest.hexdigest()
 
 
+def _hybrid_signature(hybrid):
+    return hashlib.sha256(json.dumps(hybrid.to_dict(), sort_keys=True).encode()).digest()
+
+
+def hybrid_initialization(sliced, mesh, rank, specs, initial_values, owned):
+    """Fingerprint only the coordinates that will become committed on this rank."""
+    hybrid = sliced.transfers[0].hybrid
+    if hybrid is None:
+        return None
+    if mesh is None:
+        raise ValueError("Hybrid shard groups require a communicator during store setup")
+    registered = {group.name: group for group in mesh.groups()}
+    parent = sliced.transfers[0]
+    if (parent.group not in registered or registered[parent.group].ranks != parent.ranks
+            or len(parent.ranks) != mesh.world_size):
+        raise ValueError("Hybrid sharding requires one full parent replica group in the mesh")
+    if any(registered.get(g.name) != g for g in (*hybrid.shards, *hybrid.replicas)):
+        raise ValueError("Hybrid shard and replica groups must match the registered mesh")
+    recipe, values = hashlib.sha256(), hashlib.sha256()
+    for key in sorted(specs):
+        recipe.update(json.dumps([key, asdict(specs[key].optimizer)], sort_keys=True, allow_nan=False).encode())
+        part = sliced.local_region(rank, key)
+        if part is not None and hybrid.copies > 1:
+            source = initial_values[key].reshape(-1).narrow(0, 0 if owned else part.start, part.numel)
+            values.update(json.dumps([key, part.start, part.stop, _tensor_fingerprint(source.float())]).encode())
+    return _hybrid_signature(hybrid), recipe.digest(), values.digest()
+
+
 def direct_optimizer_signature(config, shape, unit_layout=None):
     """A head partition changes the math even when all physical field shapes match."""
     signature = get_optimizer(config).plan(shape, config).signature
@@ -228,8 +256,7 @@ class _StateSnapshots:
     ) -> Mapping[str, Any]:
         """Validate snapshot schema and replica agreement without restoring it."""
         parameters, failure, fingerprints, optimizer_records, policy = {}, None, {}, {}, None
-        # Shard owners still agree on recipes, versions and valid steps,
-        # but their disjoint tensor payloads have no replicas to fingerprint.
+        # Full backings and matching shard columns require separate checks.
         replicas = {} if self.weight_partition == "sharded" else self._checkpoint_replicas
         sliced = self.sliced_plan
         plan_signature = None
@@ -243,7 +270,15 @@ class _StateSnapshots:
             if collective and sliced is not None:
                 # The physical plan is global. Optimizer settings are local
                 # to a transfer and can differ across PP stages.
-                plan_signature = ("sliced", sliced.weight_partition, self.layout_plan.signature)
+                hybrid = sliced.transfers[0].hybrid
+                topology = None if hybrid is None else _hybrid_signature(hybrid)
+                plan_signature = ("sliced", sliced.weight_partition, self.layout_plan.signature, topology)
+                if hybrid is not None and hybrid.copies > 1 and replica_validation == "exact":
+                    for key, saved in parameters.items():
+                        if saved["master"] is not None:
+                            fingerprints[key] = (_tensor_fingerprint(saved["master"]), tuple(
+                                (name, _tensor_fingerprint(value))
+                                for name, value in sorted(saved["optimizer_state"].items())))
                 for transfer in sliced.for_rank(self.rank):
                     fields = [(key, parameters[key]["optimizer_plan_signature"], parameters[key]["optimizer"])
                               for bucket in transfer.buckets for key in bucket.keys]
@@ -299,6 +334,12 @@ class _StateSnapshots:
                     recipes = [packets[rank][3].get(marker) for rank in transfer.ranks]
                     if recipes[0] is None or any(recipe != recipes[0] for recipe in recipes[1:]):
                         raise ValueError(f"Snapshot sliced optimizer recipes disagree for {marker}")
+                if hybrid is not None and hybrid.copies > 1 and replica_validation == "exact":
+                    for group in hybrid.replicas:
+                        first = packets[group.ranks[0]][2]
+                        for rank in group.ranks[1:]:
+                            if packets[rank][2] != first:
+                                raise ValueError(f"Sharded optimizer replicas disagree in {group.name!r}")
                 steps_by_key = {}
                 for rank in sliced.ranks:
                     for part in sliced.slices(rank):

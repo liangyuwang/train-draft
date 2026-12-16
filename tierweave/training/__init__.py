@@ -12,6 +12,7 @@ from .checkpointing import (CheckpointManager, CheckpointSave, CheckpointError, 
 
 from .adapters.contracts import Block, BlockCommunication, BlockPlan, ForwardState, GradientSink, Invocation
 from .state.ownership import OptimizerOwnership, ParameterPlacement
+from .state.hybrid import HybridShardGroups
 from .optimizers.contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
 from .optimizers.units import OptimizerUnitLayout
 from .pipeline.schedule_contracts import PipelineScheduleView, ScheduledOperation, VirtualPipelineScheduleView
@@ -60,6 +61,7 @@ __all__ = [
     "GradientSink",
     "Invocation",
     "ParameterPlacement",
+    "HybridShardGroups",
     "OptimizerOwnership",
     "OptimizerPhaseSpec",
     "OptimizerPlan",
