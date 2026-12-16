@@ -27,6 +27,13 @@ uses that same compilation path with metadata-only inputs.
 The [training sharding proposal](training_sharding.md) describes how a
 bucket could span several update owners and how to schedule sharded weights.
 
+The [change impact proposal](development/change_impact.md) follows a change
+through the same owners. It connects [training and recovery](integrated_training.md#proposed-changes-across-the-training-lifecycle),
+[serving and rollout](inference_design.md#proposed-inference-development-stages)
+and [independent evaluation](benchmarking.md#benchmark-native-development-plan).
+An application can compare two alternatives offline while each engine retains
+control of admission, execution and state publication.
+
 ## Inference boundary
 
 Inference reuses `modeling`. Attention/Model own cache representation,

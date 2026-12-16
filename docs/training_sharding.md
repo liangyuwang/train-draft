@@ -35,6 +35,7 @@ the baseline, before introducing new collectives.
 - [Migration plan](#migration-plan)
 - [Development sequence and acceptance cases](#development-sequence-and-acceptance-cases)
   - [Scalability work and test matrix](#scalability-work-and-test-matrix)
+  - [Change impact cases](#change-impact-cases)
 - [Inspection and performance evidence](#inspection-and-performance-evidence)
 - [Design references](#design-references)
 
@@ -838,6 +839,27 @@ Pair those with per-rank field bytes, optimizer work and estimated exposed
 waits. Include the equal-byte [Muon example](#separate-persistent-state-from-temporary-compute)
 and an unknown-time case. Use structural checks for regression tests.
 Keep measured latency and throughput in benchmark reports.
+
+### Change impact cases
+
+Use the stages above to exercise the [framework-wide change analysis](development/change_impact.md).
+Start with paired regression inputs and explicit expected differences. Add
+each comparison to the relevant stage as its metadata becomes available.
+The [training lifecycle plan](integrated_training.md#proposed-changes-across-the-training-lifecycle)
+also covers components, replay, placement and recovery outside this refactor.
+
+| Stage and proposed change | Expected finding | Counterexample to catch |
+| --- | --- | --- |
+| 0–1. Change a named group's learning rate | The next accepted step uses the new control with the same update units and moments. | Two equal-shaped parameters both pick up a rule meant for one. |
+| 1–2. Replace AdamW with Muon for one projection | Report an algorithm change and its state requirements. Require an explicit initialization or conversion decision before continuing. | An unchanged storage extent silently authorizes reuse of incompatible moments. |
+| 3. Change DP degree during restore | Match the logical fields and counters, recompute owners and transfer order, and certify the new participants. Compare the next update on the same global batch. | A matching local offset identifies a different logical slice after redistribution. |
+| 5. Change sliced ZeRO-1 to FSDP on one stage | Derive which field cuts can survive. Trace new gather windows, last readers, publication and memory peaks. Check the actual checkpoint descriptors for compatibility. | An old full view is reused after its slot was reassigned, or a gather overwrites a view still needed for backward. |
+| 6. Change the HSDP shard subgroup at fixed world size | Compare shard and replica memberships, norm accounting and replica reductions independently. | Matching group sizes hide a different rank order or mismatched copy of a logical region. |
+
+Keep these checks off the step path. Repeat the changed-layout cases from a
+clean restore with an independent reference. A change in algorithm needs a
+new reference for the requested update. Record its throughput separately
+from optimizations that preserve the original rule.
 
 ## Inspection and performance evidence
 

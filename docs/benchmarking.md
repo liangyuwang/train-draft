@@ -338,6 +338,72 @@ return a failing exit status when the requested device or runtime is unavailable
 4. Add resharding and checkpoint I/O costs before using estimates to predict
    deployment transitions.
 
+## Benchmark Native development plan
+
+Today the runner checks [execution settings and completed samples](#execution-modes),
+opens fresh fixtures for [timing rounds](#timing-profiles) and can
+[compare saved reports](#compare-saved-reports). A fresh fixture can still
+share a process, allocator and compiled artifacts with an earlier trial.
+The following steps propose an independent evaluation workflow for changes
+by contributors or agents. They add no requirements to ordinary execution.
+
+### Build and verify the evaluation workflow
+
+1. **Freeze the comparison.** Before tuning, have the evaluator record the
+   numerical reference, speed baseline, workload, precision, resource limits,
+   checks, tolerances and acceptance criteria. Keep the evaluator, baseline
+   and raw baseline report read-only for candidates. For a claim about
+   generalization, split inputs by source identity before deriving samples.
+   Keep all windows from a session or document on one side. Keep the holdout
+   inaccessible to the search. Test that overlapping source IDs, relabeled
+   duplicate inputs and changed baseline artifacts fail validation. A fixed
+   microbenchmark can support a claim limited to its declared cases.
+2. **Explore on warm workers.** Use the [change impact analysis](development/change_impact.md)
+   to select local checks and affected callers. Reuse prepared state only
+   where reset and completion are verified. Record each trial's parent,
+   change, workload and outcome, including regressions and failed attempts.
+   Warm results guide the next experiment. Freeze a finalist before independent
+   evaluation. Further tuning after holdout disclosure requires a fresh holdout.
+3. **Rebuild in independent processes.** Pin source contents including local
+   edits, dependency locks, build artifacts, effective settings, resolved
+   backends, topology, hardware, input and checkpoint hashes, and RNG state.
+   Give the evaluator a read-only candidate archive. Start the frozen baseline
+   and candidate separately on equivalent resources. Verify their identities,
+   restore the declared starting state and check the first call before warmup.
+   Measure startup separately from completed steady work. A candidate that
+   relies on a populated cache or silently falls back must fail the relevant
+   execution check even when its outputs agree.
+4. **Keep an evaluation history.** Link each decision to the frozen comparison,
+   candidate and parent identities, evaluator revision, cold runs, raw samples,
+   resource scopes and rejection reasons. Replay the decision from those
+   records. Missing required evidence, changed inputs or an unavailable target
+   leave the claim unverified. Preserve the previous accepted baseline until
+   the candidate passes the declared checks on the evaluation workload.
+
+### Check the claim at the affected boundary
+
+Start with the smallest affected operation and repeat the check at the
+boundary named in the performance claim. Extend the existing cases below
+with the proposed independent checks.
+
+| Scope and starting point | Acceptance example |
+| --- | --- |
+| [Operator](#compare-attention-training-implementations) | Compare attention outputs and named gradients against a logical reference. Verify that ignoring the causal mask fails the check. Confirm the requested kernel ran on held-out shapes and measure its caller at the same precision. |
+| [Collective](#compare-communication-primitives) | Reconstruct each participant's expected output from rank-distinct inputs. Test an incorrect split or rank order. Time the slowest completed participant and recheck the dependent computation under contention. |
+| [Completed training step](#compare-completed-training-steps) | Restore weights, moments, counters and batches. Check reduced gradients, clipping, publication and the next update after checkpoint restore. Time through completion on the slowest rank and account for staging peaks. |
+| [Inference](#compare-explicit-prefix-reuse) | Replay fixed arrivals and token IDs. Check cached decode against full-prefix replay, inspect actual cache hits and graph replays, and report throughput with tail latency under the same memory budget. |
+| [Online rollout](../examples/grpo/README.md#scheduling) | Fix prompts, sampling policy and RNG streams. Check complete groups, behavior log-probabilities and one weight version per trajectory. Report accepted groups per second through the trainer update alongside lag and discards. Different schedules can produce different trajectories. |
+
+### Test the evaluator
+
+- Run a candidate that reads a buffer populated only by an earlier trial.
+  Verify that the first call in a fresh process exposes the missing
+  initialization, even if repeated warm calls agree with the reference.
+- Give tuning and evaluation two different windows from the same session.
+  Change their sample IDs and shuffle the order. The evaluator must detect
+  the shared source and reject the split before scoring. Save the split
+  manifest with the decision so the check can be repeated.
+
 ## Maintenance
 
 Update a row when its owner adds a case, changes a comparison boundary or records new backend evidence.

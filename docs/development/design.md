@@ -10,8 +10,9 @@ interface has already been migrated.
 Six principles guide TierWeave. Apply them together when choosing a public
 contract, a storage layout or an execution strategy. The feature guides and
 [validation record](../validation.md) describe how far each implementation goes.
-The [training sharding proposal](../training_sharding.md) illustrates how
-the principles apply to a refactor.
+The [change impact proposal](change_impact.md) applies them across training,
+inference and rollout. The [training sharding proposal](../training_sharding.md)
+illustrates how they guide a specific refactor.
 
 ### Full-stack LLM support
 
@@ -61,6 +62,20 @@ environment, completion boundary and exclusions so a comparison can be repeated.
 Keep estimates, measured results and untested cases distinct in the
 [coverage inventory](../benchmarking.md).
 
+Separate the freedom to explore from the evidence needed to adopt a change.
+A warm process can rank candidates cheaply. Before promoting a candidate,
+reconstruct it independently from recorded inputs and initial state, check
+the actual execution path, then measure the completed workload it claims to
+improve. Freeze the reference, evaluation cases and acceptance criteria
+outside the candidate's control. Keep rejected results and the baseline
+that each decision used. Report time to try a change separately from time
+to serve a request or complete a training step.
+
+Apply this principle at each scale, from a kernel or collective to a training
+step, a serving trace or a policy rollout. A local improvement earns a local
+claim. See the [Benchmark Native development plan](../benchmarking.md#benchmark-native-development-plan)
+for proposed checks and evidence.
+
 ### Agent Native
 
 Make both development and optimization navigable by people and software agents.
@@ -82,6 +97,22 @@ baseline and record enough context to reproduce a decision or revert a
 configuration. Mark unknown costs and unverified capabilities explicitly.
 The [proposed gradient diagnostic](../distributed_tensor_semantics.md#feedback-for-contributors-and-agents)
 shows how to trace a missing reduction to a component, parameter and group.
+
+Design for four tasks an agent or contributor should be able to complete.
+
+| Task | What the framework should make explicit |
+| --- | --- |
+| Understand | Trace a named operation or state through its owner, callers, dependencies, tests and source map. |
+| Extend | Register a sibling implementation and discover any companion changes to groups, state, adapters or benchmarks. |
+| Plan | Compare resolved alternatives before allocation. Identify the affected ranks, resources, reusable state and reasons to rebuild or reject. |
+| Optimize | Reproduce a baseline, propose a bounded experiment and follow the evidence from a candidate to an independently verified decision. |
+
+Keep policy proposals separate from execution authority. A policy can rank
+placements or propose a batch from a read-only view. The owner checks that
+the proposal is still applicable, admits resources and enforces completion
+and publication. Preserve direct registration and ordinary execution without
+an agent present. The [proposed change analysis](change_impact.md) extends
+these rules to changes in code, configuration and state.
 
 ## One framework, explicit owners
 

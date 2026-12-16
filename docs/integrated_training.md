@@ -244,3 +244,90 @@ retain their fixed-manifest path and do not support named phase switching.
 No performance claim follows from static checks. Numerical comparisons,
 multi-process deadlock checks, CUDA lifetime checks and overlap profiling still
 need an existing CPU/Gloo or CUDA/NCCL execution environment.
+
+## Proposed changes across the training lifecycle
+
+**Proposal.** Apply the [change impact analysis](development/change_impact.md)
+to training from model construction through recovery and delivery of weights
+to inference. The [sharding plan](training_sharding.md) remains the main
+development sequence. The checks below can grow alongside it, starting with
+today's layouts. They require no live replacement of training code.
+
+### Ordinary steps, candidate selection and recovery
+
+**Ordinary steps today.** The caller supplies fresh batches and declared
+[step controls](step_behavior.md). The engine selects a registered phase,
+checks distributed agreement as described above and binds the selected
+template to version `v`. Every microbatch reads that version. A successful
+step publishes `v+1`, including a no-update step that leaves optimizer
+counts unchanged. Keep this path free of candidate searches, new control
+collectives and per-step checkpoint writes.
+
+**Evaluating a change.** Compare the baseline and candidate outside
+`train_step`. Record the model and adapter revisions, effective settings,
+layout, resource limits and backend selections that justify the comparison.
+At construction, map each changed module to its invocations and canonical
+parameter keys. Follow shared keys to every use, including uses outside
+the changed module. Have [training preview](../tierweave/training/inspection/README.md)
+trace affected readers, transfers and rank dependencies. Identify which
+compiled calculations and graph certificates need fresh validation. A graph
+comparison cannot establish that a replacement kernel computes the same
+gradients. Require separate numerical evidence for that claim.
+
+Choose when to apply a change. A declared learning rate can change
+through the next step's controls. A prefetch change can use a
+[registered phase](scheduling.md#phase-compatibility) if it fits the existing
+reservations. Moving optimizer state to another tier requires a new layout,
+store and engine. Restore a compatible checkpoint before using that layout.
+Recheck the baseline assumptions at selection and discard a stale proposal.
+
+**Rebuilding the engine.** Stop admitting steps at a completed
+version. Finish outstanding readers and transfers, including any weight
+handoff. Record the checkpoint generation and the proposed configuration
+separately. A completed checkpoint establishes the recovery point. Before
+the first new step, use the existing restore and distributed preflight checks
+to confirm that every participating rank has restored the intended version
+and admitted its plan.
+
+**Failure and recovery.** Rejecting an isolated preview leaves the running
+engine untouched. An exception escaping [step execution](../tierweave/training/engine/engine.py)
+marks the engine failed, even if some ranks have already written state.
+Preserve the first failure and hold buffers whose completion is uncertain.
+Rebuild collectively with healthy groups and restore a completed
+[checkpoint](checkpointing.md), including the application's saved data
+position and RNG state. Selecting the old configuration cannot undo an update.
+Keep [inference publication](../tierweave/orchestration/README.md#completion-and-ownership)
+separate. A failed delivery can leave inference serving an older committed
+version while training has already advanced.
+
+### Development sequence and acceptance cases
+
+1. **Establish a baseline.** Extend [preview tests](../tests/test_training_preview.py)
+   with an unchanged plan, a changed scalar and a change that exceeds a slot
+   limit. Compare the resolved settings and affected tasks. Verify a warm
+   step still reuses its template and performs only the existing rank checks.
+2. **Check modules and replay.** Have the adapter report which parameter
+   aliases, precision rules and communication protocols a change affects.
+   Compare a stochastic block under [retain and recompute](activation_policy.md)
+   with identical inputs and RNG state. Check outputs, each shared gradient
+   and the next random draw. Reject an expired lease or a changed replay
+   implementation. Test kernel-owned generators under their own contracts.
+3. **Check placement and scheduling.** Compare an all-device run with one
+   offloaded field, then vary prefetch depth at fixed placement. Verify
+   [reader and slot lifetimes](../tests/test_activation_schedule.py), peak
+   live bytes by tier and the absence of offload transfers on the device path.
+   On existing whole-bucket ZeRO-1, exercise PP and virtual chunks with a
+   delayed backward. Check matching sends and receives, collective order,
+   shared physical-rank budgets and publication after the last reader.
+4. **Exercise failures and recovery.** Inject a rank disagreement before
+   launch and a [cleanup failure](../tests/test_training_cleanup.py) after
+   submission. Check that no rank starts another step on a failed engine.
+   Compare the first restored update with uninterrupted execution, including
+   moments, counters and batch identity. Interrupt a [weight transfer](../tests/test_weight_handoff_distributed.py)
+   and verify that no receiver exposes a partial generation.
+5. **Evaluate optional reuse between experiments.** After the
+   [independent checks](benchmarking.md#benchmark-native-development-plan),
+   compare isolated trials with repeated trials on a long-lived worker.
+   Restore identical state and inputs between trials. Measure preparation
+   cost, completed step time and memory peaks separately. Reject reuse if
+   a prior trial alters results or leaves readers or communication in flight.

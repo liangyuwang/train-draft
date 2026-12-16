@@ -9,6 +9,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Need | Read |
 | --- | --- |
 | Understand TierWeave's six design principles | [Design philosophy](development/design.md#design-philosophy) |
+| Follow a proposed change across the framework | [Agent Native change analysis](development/change_impact.md), [reuse conditions](development/change_impact.md#what-makes-reuse-valid) and [failure cases](development/change_impact.md#development-order-and-failure-cases) |
 | Understand execution, ownership and data flow | [Architecture](architecture.md) |
 | Locate a layer or check allowed dependencies | [Package structure](package_structure.md) |
 | Locate CUDA/NCCL assumptions and checkpoint migration boundaries | [CUDA dependency map](cuda_dependencies.md) |
@@ -18,6 +19,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Find executor, memory and communication files | [Runtime source map](../tierweave/runtime/README.md) |
 | Find training lifecycle, state, planner and adapter files | [Training source map](../tierweave/training/README.md) |
 | Load compute weights, run cached inference, serving or agent turns | [Inference and KV ownership](inference_design.md) |
+| Plan inference policy, cache, routing and rollout work | [Proposed inference development stages](inference_design.md#proposed-inference-development-stages) |
 | Run LLM training, inference or GRPO | [LLM examples](../examples/README.md) |
 
 ## Models and backend integration
@@ -39,6 +41,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Topic | Contract or guide |
 | --- | --- |
 | Complete training step and integration boundaries | [Integrated training](integrated_training.md) |
+| Plan changes to modules, scheduling, recovery and weight delivery | [Training lifecycle proposal](integrated_training.md#proposed-changes-across-the-training-lifecycle) and [sharding cases](training_sharding.md#change-impact-cases) |
 | Plan tensor copies across layouts | [Resharding](../tierweave/resharding/README.md) |
 | Durable checkpoints, named-state resume and optimizer-aware resharding | [Checkpointing](checkpointing.md) |
 | Phase admission and reusable execution templates | [Scheduling](scheduling.md) |
@@ -68,6 +71,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Change experiment settings or inspect reference calculations | [Benchmark examples](../examples/benchmarking/README.md) |
 | Run comparisons, score results or supply measured graph costs | [Benchmarking](../tierweave/benchmarking/README.md) |
 | Inspect benchmark coverage, evidence types and remaining gaps | [Benchmark coverage](benchmarking.md) |
+| Separate exploratory results from independent acceptance | [Benchmark Native development plan](benchmarking.md#benchmark-native-development-plan) |
 | Executed checks, numerical coverage and performance limits | [Validation record](validation.md) |
 
 Capability declarations describe supported contracts; validation records describe

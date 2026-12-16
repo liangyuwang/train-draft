@@ -24,6 +24,10 @@ These are accepted development rules, not a list of implemented features or a
 request to implement future designs. The detailed contracts below complement
 them; feature support and measurements remain in their owning documents.
 
+For work that spans owners, the [change impact proposal](change_impact.md)
+connects these rules to the training, inference and benchmark development
+plans. It includes a [worked attention example](change_impact.md#example-across-training-and-serving).
+
 ## Contents
 
 - [Working rules](#working-rules)

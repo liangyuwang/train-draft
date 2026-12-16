@@ -1058,6 +1058,95 @@ For mixed batches measure time to first token and p95 inter-token latency
 alongside throughput. For rollout measure generated tokens per second and time
 until the last sample in a group finishes.
 
+## Proposed inference development stages
+
+Today the [serving worker](../tierweave/inference/serving/scheduler.py) both
+chooses and admits work. The [engine](../tierweave/inference/engine/execution.py)
+already owns each call's weight lease, cache reservation and completion.
+The following stages extend those owners. Each should ship independently
+with the current scheduling behavior available as a reference.
+
+### 1. Separate policy decisions from admission
+
+Start with two local functions. One proposes the order in which to try
+waiting requests. The other proposes request IDs and token
+counts for the next call. Give both a read-only snapshot of ready work,
+remaining lengths, free rows and token budget. Keep the current decode
+priority, equal-length prefill chunks and ability to pass a blocked request.
+
+The leader checks that each ID is live, eligible and unique, that lengths
+fit the phase and that rows, tokens and command size fit their limits.
+Recheck cancellations and capacity before reserving state or issuing commands.
+Replay the same arrivals and cancellations against the current scheduler.
+Inject duplicate IDs, stale decisions and excessive lengths. Rejected proposals
+must leave queues, page counts and follower command order unchanged.
+
+### 2. Account for state and route by reusable prefix
+
+Start with the existing [paged KV allocator](../tierweave/inference/state/cache.py).
+Index only committed prefixes under the [reuse conditions above](#multi-agent-inference-large-batches-and-rollout).
+Track the position actually computed. A pending sampled token stays with its
+branch. A prefix hit must still produce the scores needed for the first new
+token. Recompute the last input from a valid earlier boundary if necessary.
+
+When a model needs several kinds of state, reserve them together at admission.
+Modeling declares each kind's layout and valid restore points. Paged KV
+and a recurrent checkpoint must resume at the same valid position. Count
+shared physical pages once, reserve private tails and charge checkpoint slots
+separately. Check capacity on every participating rank. If any pool falls
+short, release all provisional reservations and leave committed history intact.
+Test a free KV pool with no free checkpoint slot and the reverse.
+
+For new requests, let the [DP router](../tierweave/inference/serving/routing.py)
+weigh each replica's reusable prefix length against queued work and free
+capacity. Treat a match as a hint. Revalidate locally at admission and
+allow a cache miss if the entry has disappeared.
+Keep accepted jobs and retained sessions on their replica. Compare outputs
+with independent prefill after stale hints, partial-page forks and eviction.
+
+### 3. Retire work safely across transfers and changes
+
+Keep a device-resident reference throughout the [offload work](ssd_offload.md#implementation-priorities)
+and subsequent packed batching, device sampling and overlap experiments.
+Preserve the [retirement boundary](#in-process-concurrent-serving) on both
+resident and offloaded paths. Batching and sampling must work with offload
+disabled.
+Track planned and committed lengths separately when calls overlap. Publish
+only a contiguous completed prefix. Cancelling a result can stop new work.
+Keep pages, staging buffers and weight leases until the last submitted
+compute and transfer operations finish on all affected ranks. Extend the
+[session tests](../tests/test_inference_sessions.py) with
+delayed copies, out-of-order completion and cancellation. Unconfirmed completion
+must keep affected resources unavailable for reuse.
+
+Apply the [change impact proposal](development/change_impact.md) independently
+to model contents, prepared computation and derived state. A scheduling
+change within the same execution contract should preserve valid KV. Recheck
+captured bindings after a kernel or address change and recapture affected
+[graphs](native_graphs.md#flashinfer-decode-and-prepared-computation) before replay.
+New weight contents require fresh KV and invalidation of affected derived
+packs and scales even at the same address. Keep old readers on their published
+weights until retirement. Compare the first resumed step with a fresh engine.
+When compatibility is uncertain, rebuild the adapter and fixed-version engine.
+
+### 4. Validate serving and rollout separately
+
+The [GRPO example](../examples/grpo/rollout.py) already uses
+[explicit forks and sampled log probabilities](../examples/inference/sampling.py).
+Serving returns IDs and the model version. If serving gains a rollout path,
+record selected-token log probabilities under the actual sampling distribution,
+including temperature and filtering. Keep trajectory IDs, policy assignment,
+masks and rewards in the rollout coordinator. Check version isolation across
+tool waits and compare probabilities with an independent reference.
+
+Extend the [prefix benchmark](../examples/benchmarking/workloads/inference.py)
+and [serving benchmark](../examples/benchmarking/workloads/online.py) with the
+same arrival trace for each policy, including unrelated prompts and long tool
+waits. Report physical pages, repeated prefill work, throughput and tail
+latencies [as described above](#multi-agent-inference-large-batches-and-rollout).
+Measure rollout group completion separately from interactive latency.
+Rebuild the selected candidate for [independent evaluation](benchmarking.md#benchmark-native-development-plan).
+
 ## Current limits and future coordination
 
 The fixed engine version, fixed-capacity KV allocation, one prepared adapter per
