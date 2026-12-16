@@ -9,12 +9,12 @@ import math
 import re
 from typing import Any, Protocol
 
-from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
-from .runner import BenchmarkCase, PreparedBenchmark, compare_tensors
+from ..core.parameter_layout import get_parameter_layout_contract
 from .backends.torch import (
     TORCH_DEVICES, device_metadata, device_scope, module_rng, require_bfloat16, target_device, validate_device,
 )
-from ..core.parameter_layout import get_parameter_layout_contract
+from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
+from .runner import BenchmarkCase, PreparedBenchmark, compare_tensors
 
 
 class ModuleSource(Protocol):
@@ -58,7 +58,7 @@ def _logical_operands(values, shape, parameters, output_shape, *, dtype, index_d
             raise ValueError(f"{name} must be finite")
         return value
 
-    inputs = copy_tensor("inputs", inputs, shape[:2] if index_dtype else shape, indices=index_dtype is not None)
+    inputs = copy_tensor("inputs", inputs, shape, indices=index_dtype is not None)
     state = {key: copy_tensor(key, weights[key], size) for key, size in parameters.items()}
     cotangent = copy_tensor("output_gradient", gradient, output_shape) if training else None
     return inputs, state, cotangent
@@ -69,9 +69,9 @@ def operation_candidates(source: ModuleSource, kind: str, operation: str, *, mod
                  if info.operation == operation and (mode is None or mode in info.modes))
 
 
-def activation_shape(shape: tuple[int, int, int]) -> tuple[int, int, int]:
-    if not isinstance(shape, (tuple, list)) or len(shape) != 3 or any(type(n) is not int or n < 1 for n in shape):
-        raise ValueError("shape must contain three positive integers (batch, query, hidden)")
+def activation_shape(shape: tuple[int, ...], *, rank: int = 3) -> tuple[int, ...]:
+    if not isinstance(shape, (tuple, list)) or len(shape) != rank or any(type(n) is not int or n < 1 for n in shape):
+        raise ValueError(f"shape must contain {rank} positive integers")
     return tuple(shape)
 
 
@@ -108,7 +108,7 @@ def _metadata(info: Any, contract: Any, torch: Any, target: Any) -> dict[str, An
 
 def local_module_case(
     source: ModuleSource, *, kind: str, operation: str, reference: str, config: Any,
-    shape: tuple[int, int, int],
+    shape: tuple[int, ...],
     dtype: str, device: str, mode: str, seed: int, rtol: float | None, atol: float | None,
     parameter_schema: str, state_shapes: _StateShapes | Callable[[], _StateShapes], timing_scope: str,
     formula: Callable[[Any, Mapping[str, Any]], Any],
@@ -116,7 +116,7 @@ def local_module_case(
     parameter_layout_kind: str = "direct",
     weight_scale: float | Callable[[str], float] = 1.0,
     index_dtype: str | None = None, index_limit: int | None = None,
-    output_shape: tuple[int, ...] | None = None,
+    input_shape: tuple[int, ...] | None = None, output_shape: tuple[int, ...] | None = None,
     functional: Callable[[Any, Any, Mapping[str, Any]], Any] | None = None,
     prepare_kwargs: Callable[[Any, Any], Mapping[str, Any]] | None = None,
     local_modules: Mapping[str, Callable[[Any, Callable[[str, str], Any]], Any]] | None = None,
@@ -133,8 +133,10 @@ def local_module_case(
     Optional implementation checks run on the selected device before allocating operands.
     A composite builder returns the measured module and the varied component.
     """
-    if mode not in source.COMPONENT_MODES or (mode == "decode" and shape[1] != 1):
-        raise ValueError("mode must be training, prefill or decode; decode requires query length one")
+    if mode not in source.COMPONENT_MODES:
+        raise ValueError(f"Expected one of the declared component modes {source.COMPONENT_MODES}")
+    if input_shape is None:
+        input_shape = shape
     local_modules = dict(local_modules or {})
     local_names = set(local_modules)
     if functional is not None:
@@ -175,7 +177,7 @@ def local_module_case(
         results = {"output": output_shape or shape}
         if training:
             if index_dtype is None:
-                results["input_gradient"] = shape
+                results["input_gradient"] = input_shape
             results.update((f"{key}_gradient", size) for key, size in parameters.items())
         return parameters, results
 
@@ -188,7 +190,7 @@ def local_module_case(
 
         parameters, expected_shapes = geometry()
         if logical_operands is not None:
-            return _logical_operands(logical_operands, shape, parameters, expected_shapes["output"],
+            return _logical_operands(logical_operands, input_shape, parameters, expected_shapes["output"],
                                      dtype=dtype, index_dtype=index_dtype, index_limit=index_limit, training=training)
         generator = torch.Generator(device="cpu").manual_seed(seed)
 
@@ -196,8 +198,8 @@ def local_module_case(
             value = torch.randn(size, device="cpu", dtype=torch.float32, generator=generator)
             return value.mul_(scale).to(getattr(torch, dtype))
 
-        inputs = (draw(shape) if index_dtype is None else
-                  torch.randint(index_limit, shape[:2], generator=generator, device="cpu",
+        inputs = (draw(input_shape) if index_dtype is None else
+                  torch.randint(index_limit, input_shape, generator=generator, device="cpu",
                                 dtype=getattr(torch, index_dtype)))
         weights = {key: draw(size, weight_scale(key) if callable(weight_scale) else weight_scale)
                    for key, size in parameters.items()}

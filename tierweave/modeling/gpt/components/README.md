@@ -126,8 +126,9 @@ Declare `benchmark=ComponentBenchmark(...)` once on a factory in the family.
 Additional backends sharing its kind and operation inherit that declaration
 in either registration order. Conflicting declarations are rejected.
 [Discovery](../../../benchmarking/README.md#compare-registered-modules)
-needs a reference and at least one candidate. An operation ID by itself
-does not create a built-in comparison.
+needs a reference and at least one candidate for a standalone comparison.
+A prepared comparison can still use a family's sole registered reference.
+An operation ID by itself does not create a built-in comparison.
 
 Choose a numerical reference that covers the operation's logical modes and
 layouts. It has no performance target. It may participate in timing at the
@@ -207,6 +208,11 @@ checks device, schema, requested layout and a matching local precision contract.
 For a distributed comparison, supply complete logical tensors to
 [`reference_outputs`](../../../benchmarking/README.md#use-complete-logical-operands)
 and project the results to the local module's declared shards.
+`ComponentBenchmark.validate_shape` checks GPT query lengths.
+`ComponentBenchmark.logical_reference` interprets token IDs, chooses the
+default mode and maps a complete decode prefix to its last causal output.
+Keep those conventions with GPT so other module families can use their
+own dimensions and reference modes.
 Declare stateful or parallel module calls through `comparisons` on each
 participating implementation. See the [distributed attention](attention/README.md#distributed-comparison)
 and [distributed FFN](ffn/README.md#distributed-comparisons) examples.

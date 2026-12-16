@@ -41,6 +41,12 @@ inference and communication.
   synchronization. Test CPU behavior and unavailable targets when adding a
   backend. Record remaining exceptions and migration work in this map.
 
+For `tierweave/benchmarking`, [the structure check](../scripts/check_structure.py)
+flags direct access to `torch.cuda` and `torch.distributed` outside
+[backends/](../tierweave/benchmarking/backends/README.md). This includes
+imports inside functions. Reading a version string such as `torch.version.cuda`
+is allowed. Review indirect calls and initialization behavior separately.
+
 ## Runtime execution and memory
 
 The [benchmark device adapter](../tierweave/benchmarking/backends/torch.py)

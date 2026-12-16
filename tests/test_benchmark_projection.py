@@ -1,14 +1,37 @@
 """Rank-local checks from complete logical tensor observations, without communication."""
 import importlib.util
+from types import SimpleNamespace
 import unittest
 
-from tierweave.benchmarking import project_parameters, project_reference
+from tierweave.benchmarking import ModuleBenchmark, project_parameters, project_reference
 from tierweave.core import GroupSpec
 from tierweave.core.parameter_sharding import ParameterShard, ParameterShardingContract, declare_parameter_sharding
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")
 class ReferenceProjectionTests(unittest.TestCase):
+    def test_logical_matrix_uses_the_owners_dimensions_and_mode(self):
+        import torch
+
+        def inputs(shape):
+            return dict(config=None, parameter_schema="empty", state_shapes={}, timing_scope="square",
+                        conditions={}, functional=lambda torch, x, weights: torch.square(x),
+                        formula=lambda x, weights: x * x)
+
+        source = SimpleNamespace(COMPONENT_MODES=("evaluate",), list_components=lambda kind: ())
+        declaration = SimpleNamespace(
+            name="square", workload="matrix.square", reference="functional", reference_kind="functional",
+            modes=("evaluate",), reference_modes=("evaluate",), local_candidates=(), inputs=inputs,
+            shape_fields=("rows", "columns"), defaults={"rows": 2, "columns": 3, "dtype": "float32"},
+        )
+        item = ModuleBenchmark(source, "matrix", "square", declaration, ())
+        matrix = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        result = item.reference_outputs(matrix, {})
+        torch.testing.assert_close(result["output"], matrix.square())
+        self.assertEqual(item.case().conditions["shape"], [2, 3])
+        with self.assertRaises(ValueError):
+            item.case(shape=(1, 2, 3))
+
     def test_disjoint_shards_and_token_order_preserve_global_gradients_and_storage(self):
         import torch
 

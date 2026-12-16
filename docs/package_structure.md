@@ -156,7 +156,6 @@ tierweave/
     metrics.py             Comparable rates, observations and rankings
     history.py             Validate and compare saved reports
     report.py              Format timing and accuracy results as plain text
-    torch_support.py       Compatibility imports for existing workloads
     backends/
       torch.py             Torch device binding, RNG, completion, event timing and allocator probes
       torch_distributed.py Borrowed group placement, control packets and maximum durations

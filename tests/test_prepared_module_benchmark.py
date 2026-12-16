@@ -81,6 +81,19 @@ assert optimizers.list_tensor_benchmarks()
         registered = gpt.register_component("norm", "untouched", comparisons=(SPEC,))(factory)
         self.assertIs(registered, factory)
 
+    def test_sole_local_reference_still_supports_a_prepared_comparison(self):
+        entries = registry._REGISTRY["norm"]
+        reference = entries["rms_norm"]
+        entries.clear()
+        entries["rms_norm"] = reference
+        gpt.register_component("norm", "prepared_only", comparisons=(SPEC,))(self.fail)
+        with patch.dict(sys.modules, {"torch": None}):
+            items = {item.workload: item for item in list_benchmarks(gpt)}
+            self.assertNotIn(SPEC.logical, items)
+            self.assertEqual(items[SPEC.workload].logical.reference, "rms_norm")
+            self.assertEqual(items[SPEC.workload].candidates, ("prepared_only",))
+            items[SPEC.workload].case()
+
     def test_exemptions_are_data_and_cannot_also_select_an_implementation(self):
         info = gpt.get_component_info("attention", "auto")
         self.assertEqual(info.benchmark_status, "covered")

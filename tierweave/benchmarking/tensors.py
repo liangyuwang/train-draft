@@ -6,11 +6,11 @@ from contextlib import contextmanager
 from functools import cache
 import math
 
-from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
-from .runner import BenchmarkCase, PreparedBenchmark, compare_tensors
 from .backends.torch import (
     TORCH_DEVICES, device_metadata, device_scope, require_bfloat16, target_device, validate_device,
 )
+from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
+from .runner import BenchmarkCase, PreparedBenchmark, compare_tensors
 
 
 def _tolerances(values, outputs):

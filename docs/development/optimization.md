@@ -119,6 +119,11 @@ Only lightweight declarations belong in registration. Load comparison-only
 helpers, construct inputs and references, and acquire measurement resources
 on explicit demand. The runner owns measurement and cleanup. Check import
 isolation and normal execution when extending the benchmark framework.
+Bind device and transport operations under the owning package's
+[`backends/` directory](../cuda_dependencies.md#backend-ownership-rule).
+Keep model-specific shapes, mode selection and reference output slicing
+in the component declaration. A runner can validate a declared shape
+without knowing which dimensions represent tokens or hidden features.
 
 Callers own experiment settings and the composition of workflows.
 The [benchmark examples](../../examples/benchmarking/README.md) demonstrate

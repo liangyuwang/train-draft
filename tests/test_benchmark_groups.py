@@ -272,7 +272,8 @@ class GroupBenchmarkTests(unittest.TestCase):
         import torch
 
         tensor = torch.tensor([2**60], dtype=torch.int64)
-        trial = _trial(lambda: {"payload": tensor}, formula=lambda: {"payload": tensor + 1})
+        shared = tensor.clone()
+        trial = _trial(lambda: {"payload": shared}, formula=lambda: {"payload": shared.add_(1)})
         with self.assertRaisesRegex(ValueError, "payload"):
             logical_group_outputs(trial, "float64")
         actual = logical_group_outputs(_trial(lambda: {"payload": tensor}), "float64")

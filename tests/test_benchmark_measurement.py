@@ -43,6 +43,23 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(row.to_dict()["variability"]["median_ci95_seconds"], [1, 1])
         self.assertIn("Median 95% CI", format_report(report))
 
+    def test_late_exclusion_keeps_the_environment_of_completed_rounds(self):
+        @contextmanager
+        def prepare(name):
+            if self.order:
+                raise BenchmarkUnavailable("provider unavailable")
+            with self.case.prepare(name) as prepared:
+                yield replace(prepared, metadata={**prepared.metadata, "device": "cpu", "provider": "first"})
+
+        policy = Measurement("stable", rounds=2, min_seconds=0)
+        with patch("tierweave.benchmarking.runner.perf_counter", side_effect=count()):
+            report = run_benchmark(replace(self.case, prepare=prepare), ["x"], mode="performance",
+                                   repeats=1, measurement=policy)
+        result, = report.results
+        self.assertEqual((result.status, result.reason), ("mismatch", "provider unavailable"))
+        self.assertEqual(result.seconds, (1.,))
+        self.assertEqual(result.metadata, {"times": [1], "device": "cpu", "provider": "first"})
+
     def test_stable_measurement_stops_when_the_provider_changes(self):
         @contextmanager
         def prepare(name):

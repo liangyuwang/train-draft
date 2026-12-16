@@ -645,14 +645,13 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
                     continue
                 expected = prior or results.get(name)
                 result, _ = execute(name, reference, "performance", expected)
-                if result.status == "inconsistent":
+                if result.status == "inconsistent" or (
+                        prior is not None and result.status in ("unavailable", "not_applicable")):
                     diagnostics = {k: result.metadata[k] for k in ("checked_rank", "failed_ranks")
                                    if k in result.metadata}
                     result = replace(expected, status="mismatch", reason=result.reason,
                                      metadata={**expected.metadata, **diagnostics})
                 elif prior is not None:
-                    if result.status in ("unavailable", "not_applicable"):
-                        result = replace(result, status="mismatch", metrics=prior.metrics)
                     result = _append_round(prior, result)
                 measured[name] = result
         for name, result in measured.items():

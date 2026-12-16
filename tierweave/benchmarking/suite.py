@@ -1,4 +1,4 @@
-"""Run caller-defined experiments without importing examples or a device backend."""
+"""Run caller-defined experiments without loading examples or native libraries."""
 from __future__ import annotations
 
 from contextlib import ExitStack

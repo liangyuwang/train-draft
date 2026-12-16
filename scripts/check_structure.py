@@ -383,10 +383,15 @@ def check_repository(root: Path) -> Report:
     def check_import_root(source: Source, target: str | None, line: int) -> bool:
         # Repository tools are external callers. They have no nodes in the
         # package dependency graph, so check this boundary before filtering.
-        root_name = target.partition(".")[0] if target else None
+        root_name, _, child = (target or "").partition(".")
         if source.module is not None and root_name in {"benchmarks", "examples", "scripts"}:
             error(source.relative_path, line, "layer",
                   f"{source.module} cannot depend on repository tools: {target}")
+        if (root_name == "torch" and child.partition(".")[0] in {"cuda", "distributed"}
+                and source.relative_path.startswith("tierweave/benchmarking/")
+                and not source.relative_path.startswith("tierweave/benchmarking/backends/")):
+            error(source.relative_path, line, "benchmark-backend",
+                  f"Keep native {target} access in tierweave/benchmarking/backends/")
         return root_name == PACKAGE
 
     def dependency(source: Source, target: str, line: int) -> None:
@@ -442,6 +447,7 @@ def check_repository(root: Path) -> Report:
         loader_names = {"__import__": "__import__"}
         importlib_names = {"importlib"}
         builtin_names = {"builtins"}
+        torch_names = {"torch"}
         production = source.module is not None and _layer(source.module) != "benchmarking"
         for node in ast.walk(source.tree):
             if production:
@@ -458,6 +464,8 @@ def check_repository(root: Path) -> Report:
                         importlib_names.add(alias.asname or alias.name)
                     elif alias.name == "builtins":
                         builtin_names.add(alias.asname or alias.name)
+                    elif alias.name == "torch":
+                        torch_names.add(alias.asname or alias.name)
                     if check_import_root(source, alias.name, node.lineno):
                         report.project_imports += 1
                         if alias.name not in modules:
@@ -474,6 +482,9 @@ def check_repository(root: Path) -> Report:
                 except ValueError as exc:
                     error(source.relative_path, node.lineno, "import", str(exc))
                     continue
+                if base == "torch":
+                    for alias in node.names:
+                        check_import_root(source, f"torch.{alias.name}", node.lineno)
                 if not check_import_root(source, base, node.lineno):
                     continue
                 report.project_imports += 1
@@ -532,13 +543,24 @@ def check_repository(root: Path) -> Report:
             except (ImportError, ValueError) as failure:
                 return None, f"invalid relative dynamic import: {failure}"
 
-        # Dynamic imports obey the same layer rules as ordinary imports.
+        # Check direct namespace access after collecting aliases. Only the
+        # immediate owner matters: torch.version.cuda is ordinary metadata.
         for node in ast.walk(source.tree):
+            if (isinstance(node, ast.Attribute) and node.attr in {"cuda", "distributed"}
+                    and isinstance(node.value, ast.Name) and node.value.id in torch_names):
+                check_import_root(source, f"torch.{node.attr}", node.lineno)
+            # Dynamic imports obey the same layer rules as ordinary imports.
             if not isinstance(node, ast.Call) or not (loader := loader_kind(node.func)):
                 continue
             target, resolution_error = resolved_import(node, loader)
             if source.module is not None and resolution_error is not None:
                 error(source.relative_path, node.lineno, "dynamic-import", resolution_error)
+            if target == "torch" and loader == "__import__":
+                names = call_argument(node, 3, "fromlist")
+                if isinstance(names, (ast.List, ast.Tuple)):
+                    for item in names.elts:
+                        if isinstance(item, ast.Constant):
+                            check_import_root(source, f"torch.{item.value}", node.lineno)
             if not check_import_root(source, target, node.lineno):
                 continue
             if target not in modules:

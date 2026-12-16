@@ -109,7 +109,7 @@ class _Participants(TorchGroup):
                        checks=tuple(AccuracyCheck(**c) for c in checks))
 
 
-def _validate(values, device, precision):
+def _validate(values, device, precision=None):
     import torch
 
     if not isinstance(values, Mapping):
@@ -137,12 +137,9 @@ def _snapshot(values):
     return {name: value.to("cpu", copy=True) for name, value in values.items()}
 
 
-def _observe(trial, sample, device, precision):
-    observed = _validate(trial.observe(sample), device, precision)
-    if precision is None:
-        return observed
+def _reference_outputs(trial, sample, device, precision):
     # Preserve the logical result before the independent formula can reuse its storage.
-    actual = _snapshot(observed)
+    actual = _snapshot(_validate(trial.observe(sample), device, precision))
     return actual, _snapshot(_validate(trial.formula(), device, precision))
 
 
@@ -175,7 +172,7 @@ def logical_group_outputs(trial, precision):
     try:
         with torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
             trial.reset()
-            actual, independent = _observe(trial, trial.run(), cpu, precision)
+            actual, independent = _reference_outputs(trial, trial.run(), cpu, precision)
             for check in _compare(independent, actual):
                 if not check.passed:
                     raise ValueError(f"Logical reference failed independent check {check.name!r}")
@@ -268,7 +265,8 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
             def validate(sample):
                 nonlocal checked
                 try:
-                    observed = _observe(trial, sample, target, precision)
+                    observed = (_reference_outputs(trial, sample, target, precision) if high
+                                else _validate(trial.observe(sample), target))
                 except Exception as error:
                     # Keep local inspection failures on the runner's validation path
                     # so all ranks finish the same samples before reporting them.

@@ -1,5 +1,31 @@
 # Validation boundaries
 
+## Benchmark backend isolation
+
+On 2026-12-15, the full suite ran 3,057 tests on macOS arm64 with
+Python 3.11.10 and PyTorch 2.5.1 CPU. It passed 3,006 and skipped 51.
+After removing the obsolete device import path and preserving earlier
+rounds' metadata on late exclusions, all 357 benchmark tests and all 41
+structure and layer tests passed.
+
+- Compared with `7b2d9b0`, all 38 built-in comparisons retained identical
+  default manifests, candidate names, case conditions and timing scopes for
+  both `cpu` and `cuda:0`. All 76 configurations were constructed without
+  importing PyTorch. With site packages disabled, 174 benchmark tests
+  passed and 183 were skipped.
+- Eleven local CPU module and optimizer comparisons ran accuracy, timing
+  and resource observation. Python call tracing saw no entries into
+  `torch.cuda`. CUDA was uninitialized before and after the runs.
+- The seven ordinary execution tests described [below](#operation-ownership-and-execution-paths)
+  produced the same 6,411 project calls under the selected entry points as
+  `7b2d9b0`. Per-function counts matched and no benchmark code ran within
+  those calls. This checks call paths only and provides no latency guarantee.
+- [Group regressions](../tests/test_benchmark_groups.py) exercised two real
+  Gloo ranks, including a one-rank exclusion, a changed implementation setting
+  and a failed result copy. [Device timing](../tests/test_benchmark_measurement.py),
+  [allocator](../tests/test_benchmark_resources.py) and NCCL placement checks
+  used CPU substitutes. Native GPU execution and performance remain unverified.
+
 ## Operation ownership and execution paths
 
 On 2026-12-15, macOS arm64, Python 3.11.10 and PyTorch 2.5.1 CPU, the

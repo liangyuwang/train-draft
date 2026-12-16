@@ -182,11 +182,24 @@ print([(r.candidate, r.status) for r in report.results])
 computes a CPU reference with caller-supplied tensors. Pass the matching
 family options and a complete module-relative state dictionary. The result
 maps `output`, optional `input_gradient` and each `<parameter>_gradient` to
-detached tensors. Integer inputs have no gradient. Providing a cotangent
-selects training. Otherwise the default is prefill. For a supported
-`mode="decode"` pass the complete prefix through the current query to
-obtain the last output. Use FP32 or FP64. The reference validates the
-logical keys, shapes, index ranges, finite values and independent equation.
+detached tensors. Integer inputs have no gradient. Use FP32 or FP64.
+The reference validates logical keys, shapes, index ranges, finite values
+and the independent equation.
+
+The module declaration supplies `shape_fields` and supported modes. For
+plain tensors the input dimensions define the logical shape. Owners can
+validate additional constraints in `validate_shape` and adapt inputs or
+select outputs in `logical_reference`. For example, the
+[GPT declaration](../modeling/gpt/components/registry.py) selects training
+when given an output gradient and prefill otherwise. For supported GPT
+`mode="decode"` calls, pass the complete prefix to obtain the final output.
+Prepared comparisons can use a sole registered reference even when its
+family has no standalone comparison.
+
+For `local_module_case`, `input_shape` and `output_shape` default to the
+declared shape. Supply each differing extent in the owner's input factory.
+For example, [learned embeddings](../modeling/gpt/components/embedding/learned.py)
+declare two-dimensional token IDs and produce three-dimensional activations.
 
 Use `project_parameters(module, weights)` to prepare an individual shard.
 Then `project_reference(module, results, tokens=...)` selects local

@@ -89,6 +89,34 @@ class StructureCheckerTests(unittest.TestCase):
         })
         self.assertTrue(report.ok, report.diagnostics)
 
+    def test_benchmark_cuda_and_distributed_access_belongs_in_backends(self):
+        path = "tierweave/benchmarking/runner.py"
+        native = (
+            "def prepare(torch):\n"
+            "    import torch as t\n"
+            "    from importlib import import_module as load\n"
+            "    import torch.distributed as dist\n"
+            "    from torch import cuda as gpu\n"
+            "    from torch.cuda.memory import memory_allocated\n"
+            "    torch.cuda.synchronize()\n"
+            "    t.distributed.barrier()\n"
+            "    load('torch.distributed.nn')\n"
+            "    __import__('torch', fromlist=['cuda'])\n"
+        )
+        report = self.check({
+            "tierweave/benchmarking/__init__.py": "",
+            path: native,
+            "tierweave/benchmarking/backends/__init__.py": "",
+            "tierweave/benchmarking/backends/torch.py": native,
+            "tierweave/benchmarking/measurement.py": (
+                "def measure(case, value):\n"
+                "    import torch as t\n"
+                "    return t.version.cuda, case.distributed, t.sum(value)\n"
+            ),
+        })
+        self.assertEqual([(item.path, item.line, item.code) for item in report.diagnostics],
+                         [(path, line, "benchmark-backend") for line in range(4, 11)])
+
     def test_production_packages_exclude_benchmark_code_and_manifests(self):
         paths = {
             "tierweave/inference/benchmark.py",

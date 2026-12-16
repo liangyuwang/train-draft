@@ -111,6 +111,31 @@ class ComponentBenchmark:
             raise ValueError("Default mode must be one of the declared benchmark modes")
         object.__setattr__(self, "defaults", MappingProxyType(defaults))
 
+    @staticmethod
+    def validate_shape(shape, mode):
+        if mode == "decode" and shape[1] != 1:
+            raise ValueError("decode requires query length one")
+
+    def logical_reference(self, evaluate, inputs, *, mode, output_gradient, options):
+        """Use complete token indices or activations and replay the full prefix for decode."""
+        import torch
+
+        if mode is None:
+            mode = "training" if output_gradient is not None else "prefill"
+        if mode not in self.reference_modes:
+            raise ValueError(f"{self.workload} reference requires one of {self.reference_modes}")
+        shape = tuple(inputs.shape)
+        if inputs.ndim == 2 and inputs.dtype in (torch.int32, torch.int64):
+            shape = (*shape, options.pop("hidden_size", self.defaults["hidden_size"]))
+            options.setdefault("index_dtype", "int32" if inputs.dtype == torch.int32 else "int64")
+        elif inputs.ndim != 3:
+            raise ValueError("Expected complete [B, T, H] activations or [B, T] token indices")
+        execution = "prefill" if mode == "decode" and shape[1] > 1 else mode
+        result = evaluate(shape, execution, options)
+        if mode == "decode":
+            result["output"] = result["output"][:, -1:].clone()
+        return result
+
     def __reduce__(self):
         # Rebuild the immutable mapping when copying or exchanging a component.
         return type(self), (self.name, self.workload, self.reference, self.modes, dict(self.defaults), self.inputs,

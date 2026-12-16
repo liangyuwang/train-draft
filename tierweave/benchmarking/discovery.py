@@ -1,10 +1,11 @@
-"""Bind owner-declared comparisons to the runner without importing a model or backend."""
+"""Bind owner-declared comparisons to the runner without loading models or native libraries."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
 from typing import Any, Callable, Mapping, Protocol
 
+from .backends.torch import validate_device
 from .groups import group_case, logical_group_outputs
 from .modules import ModuleSource, activation_shape, local_module_case
 from .projection import project_parameters, project_reference
@@ -12,11 +13,10 @@ from .registry import BenchmarkPoint, BenchmarkRegistry
 from .runner import BenchmarkCase
 from .schema import Scalar, _identifier
 from .tensors import tensor_case
-from .backends.torch import validate_device
 
 
 class _Declaration(Protocol):
-    """Configuration supplied by the operation owner. Only inputs contains code."""
+    """Configuration and input factory supplied by the operation owner."""
 
     name: str
     workload: str
@@ -100,7 +100,7 @@ class ModuleBenchmark(_Comparison):
         shape = tuple(parameters.pop(key) for key in self.declaration.shape_fields)
         return self.case(shape=shape, **parameters, **settings)
 
-    def case(self, *, shape: tuple[int, int, int] | None = None, dtype: str | None = None,
+    def case(self, *, shape: tuple[int, ...] | None = None, dtype: str | None = None,
              mode: str | None = None, seed: int = 2026, device: str = "cpu",
              rtol: float | None = None, atol: float | None = None, reference_dtype: str | None = None,
              performance_baseline: str | None = None, **options) -> BenchmarkCase:
@@ -114,46 +114,38 @@ class ModuleBenchmark(_Comparison):
                           dtype: str = "float32", mode: str | None = None, **options) -> dict[str, Any]:
         """Evaluate complete logical operands on CPU, independently of a candidate's physical layout.
 
-        Pass the full history for causal decode. Only the final token is returned.
         For training pass the full output gradient before any rank-local slicing.
         """
         import torch
 
         if dtype not in ("float32", "float64"):
             raise ValueError("Logical reference dtype must be float32 or float64")
-        if type(inputs) not in (torch.Tensor, torch.nn.Parameter) or inputs.ndim not in (2, 3):
-            raise ValueError("Expected complete [B, T, H] activations or [B, T] token indices")
-        if mode is None:
-            mode = "training" if output_gradient is not None else "prefill"
-        if mode not in self.declaration.reference_modes:
-            raise ValueError(f"{self.workload} reference requires one of {self.declaration.reference_modes}")
-        shape = tuple(inputs.shape)
-        if inputs.ndim == 2:
-            shape = (*shape, options.pop("hidden_size", self.declaration.defaults["hidden_size"]))
-            if inputs.dtype in (torch.int32, torch.int64):
-                options.setdefault("index_dtype", "int32" if inputs.dtype == torch.int32 else "int64")
-        # A full-prefix forward supplies the last causal output without mutating a cache.
-        execution = "prefill" if mode == "decode" and shape[1] > 1 else mode
-        case = self._configure(shape, dtype, execution, options, seed=0, device="cpu", rtol=None, atol=None,
-                               logical_operands=(inputs, weights, output_gradient))
-        with case.prepare(self.reference) as prepared:
-            values = prepared.run()
-            prepared.validate_sample(values)
-            snapshot = prepared.snapshot(values)
-            checks = case.compare_reference(snapshot, snapshot)
-            for check in checks:
-                if not check.passed:
-                    raise ValueError(f"Logical reference failed independent check {check.name!r}")
-        result = {check.name: value for check, value in zip(checks, snapshot, strict=True)}
-        if mode == "decode":
-            result["output"] = result["output"][:, -1:].clone()
-        return result
+        if type(inputs) not in (torch.Tensor, torch.nn.Parameter):
+            raise ValueError("Expected a complete input tensor")
+
+        def evaluate(shape, execution, settings):
+            case = self._configure(shape, dtype, execution, settings, seed=0, device="cpu", rtol=None, atol=None,
+                                   logical_operands=(inputs, weights, output_gradient))
+            with case.prepare(self.reference) as prepared:
+                values = prepared.run()
+                prepared.validate_sample(values)
+                snapshot = prepared.snapshot(values)
+                checks = case.compare_reference(snapshot, snapshot)
+                for check in checks:
+                    if not check.passed:
+                        raise ValueError(f"Logical reference failed independent check {check.name!r}")
+            return {check.name: value for check, value in zip(checks, snapshot, strict=True)}
+
+        adapt = getattr(self.declaration, "logical_reference", None)
+        if adapt is not None:
+            return adapt(evaluate, inputs, mode=mode, output_gradient=output_gradient, options=options)
+        return evaluate(tuple(inputs.shape), mode, options)
 
     def _configure(self, shape, dtype, mode, options, *, logical_operands=None, reference_dtype=None, **settings):
         declaration = self.declaration
         defaults = dict(declaration.defaults)
         dimensions = tuple(defaults.pop(key) for key in declaration.shape_fields)
-        shape = activation_shape(dimensions if shape is None else shape)
+        shape = activation_shape(dimensions if shape is None else shape, rank=len(dimensions))
         default_dtype = defaults.pop("dtype")
         dtype = default_dtype if dtype is None else dtype
         if reference_dtype is None and dtype in ("float16", "bfloat16"):
@@ -163,6 +155,9 @@ class ModuleBenchmark(_Comparison):
         modes = declaration.modes if logical_operands is None else declaration.reference_modes
         if mode not in modes:
             raise ValueError(f"{self.workload} requires one of {modes}")
+        validate_shape = getattr(declaration, "validate_shape", None)
+        if validate_shape is not None:
+            validate_shape(shape, mode)
         defaults.update(options)
         operands = dict(declaration.inputs(shape, **defaults))
         functional = operands.get("functional")
@@ -370,16 +365,17 @@ def _module_benchmarks(source: ModuleSource):
         if declaration.reference_kind == "registered":
             if reference not in members or not set(declaration.reference_modes).issubset(members[reference].modes):
                 raise ValueError(f"Incompatible reference {reference!r} for {declaration.workload}")
-            if len(candidates) == 1:
-                continue
         elif declaration.reference_kind != "functional" or reference in members:
             raise ValueError(f"Invalid functional reference {reference!r} for {declaration.workload}")
         workload = declaration.workload
+        if workload in logical:
+            raise ValueError(f"Duplicate workload {workload!r}")
         if not {"dtype", *declaration.shape_fields}.issubset(declaration.defaults):
             raise ValueError(f"{workload} requires shape and dtype defaults")
         entry = ModuleBenchmark(source, kind, operation, declaration, candidates)
         logical[entry.workload] = entry
-        yield entry
+        if candidates != (reference,):
+            yield entry
     for spec, members in comparisons.values():
         base = logical.get(spec.logical)
         if base is None or any(member.kind != base.kind for member in members.values()):
