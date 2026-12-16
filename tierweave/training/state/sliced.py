@@ -48,6 +48,10 @@ class SlicedTransfer:
     def shard_degree(self) -> int:
         return self.hybrid.width if self.hybrid else len(self.ranks)
 
+    @property
+    def padded_numel(self) -> int:
+        return self.width * self.shard_degree
+
     def slices(self, rank: int) -> tuple[SlicedRegion, ...]:
         return self._regions[rank]
 

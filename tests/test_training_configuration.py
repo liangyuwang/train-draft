@@ -56,6 +56,7 @@ class TrainingConfigurationTests(unittest.TestCase):
             "engine.grad_transfer_window",
             "engine.coalescing_mode", "engine.coalescing_max_ops", "engine.coalescing_max_bytes",
             "engine.max_grad_norm", "engine.max_retained_bytes", "runtime.max_pinned_bytes",
+            "engine.max_sharded_weight_bytes",
         })
 
     def test_options_describe_all_effects_and_collective_reconfiguration(self):

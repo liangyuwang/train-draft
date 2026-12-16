@@ -348,7 +348,7 @@ def buffer_slot_layouts(
     if sliced_plan is not None and sliced_plan.weight_partition == "sharded":
         # A retained invocation owns its forward lease through backward.
         # Count repeated keys once per lease, including their wire padding.
-        sizes = tuple(sum(item.width * item.shard_degree for item in map(sliced_plan.for_key, keys))
+        sizes = tuple(sum(item.padded_numel for item in map(sliced_plan.for_key, keys))
                       for keys in calls)
         retained = sum(sizes[i] for i in retained_invocations)
         transient = max((n for i, n in enumerate(sizes) if i not in retained_invocations), default=0)
@@ -447,3 +447,9 @@ def buffer_slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> i
     widths = {"float32": 4, "bfloat16": 2, "float16": 2}
     return sum(count * sum(widths[dtype] * numel for dtype, numel in capacities.items())
                for capacities, count in layouts.values())
+
+
+def sharded_weight_bytes(device: Mapping[str, tuple[Mapping[str, int], int]]) -> int:
+    """Full views in the transient slot and all retained leases, including wire padding."""
+    return buffer_slot_bytes({key: device[key] for key in ("sharded_weights", "sharded_retained_weights")
+                              if key in device})

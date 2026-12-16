@@ -11,6 +11,7 @@ from .placement import (
     search_pipeline_plans,
 )
 from .buckets import DEFAULT_BUCKET_TARGET_BYTES, DEFAULT_OPTIMIZER_GROUP_BYTES, plan_bucket_layout
+from .sharded_windows import ShardedWeightPlan, ShardedWeightPlanner, ShardedWeightWindow
 from .virtual_pipeline import (
     PipelineRankMemory, PipelineSearchLimitError, VirtualPipelineConfig, VirtualPipelinePlan,
     evaluate_virtual_pipeline, partition_virtual_pipeline, search_virtual_pipeline_plans,
@@ -26,6 +27,9 @@ __all__ = [
     "ParameterProfile",
     "PlacementConfig",
     "PlacementPlan",
+    "ShardedWeightPlan",
+    "ShardedWeightPlanner",
+    "ShardedWeightWindow",
     "StagePlacement",
     "assign_optimizer_owners",
     "partition_pipeline",

@@ -21,6 +21,7 @@ parallelism and other feature contracts.
 | Allocate or mutate parameters, gradients and optimizer state | [state](state/README.md) | `ParameterStore`, `BucketLayoutPlan` |
 | Compare FP32 and BF16 persistent gradient accumulation | [gradient storage comparison](state/README.md#compare-gradient-storage) | `ParameterStore.accumulate` |
 | Choose placement, optimizer owners or buckets | [planning](planning/README.md) | `partition_pipeline`, `plan_bucket_layout` |
+| Compare forward gather windows and full-view budgets | [sharded windows](../../docs/training_sharding.md#unequal-blocks-and-scheduling-costs) | `ShardedWeightPlanner` |
 | Turn a selected training plan into one task graph | [compilation](compilation/README.md) | `compile_training_step` |
 | Change ordinary/VPP scheduling or boundary transfers | [pipeline](pipeline/README.md) | `PipelineGraphBuilder` |
 | Declare or resolve precision, offload and engine options | [policy](policy/README.md) | `EngineConfig`, `OffloadPolicy`, `apply_block_config` |

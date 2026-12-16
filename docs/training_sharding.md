@@ -1,6 +1,6 @@
 # Data parallelism, optimizer placement and sharded training
 
-**Design proposal and migration plan.** The current contracts are
+**Supported paths and migration plan.** The current contracts are
 [whole-parameter buckets](bucket_layout.md), [ZeRO-1 ownership](optimizer_sharding.md)
 and [optimizer tasks](optimizers.md#tp-task-execution). The
 [name resolver](optimizers.md#select-optimizers-by-logical-name) is available
@@ -11,8 +11,11 @@ are available independently. AdamW can combine transfers across
 [Sliced Muon](#sliced-muon) separates momentum ownership from the device
 that temporarily processes a complete matrix.
 [Single-stage FSDP](#single-stage-fsdp) gathers weights for individual
-uses. Default optimizer assignments and checkpoint formats remain unchanged. The [migration plan](#migration-plan)
-defines what to demonstrate before enabling each new path.
+uses. [Hybrid groups](#hybrid-shard-groups) separate shard degree from
+replication. [Weight windows](#unequal-blocks-and-scheduling-costs) compare
+candidate gather schedules. Default optimizer assignments and checkpoint
+formats remain unchanged. The [migration plan](#migration-plan) records
+the acceptance cases for each path.
 
 **Proposed direction.** Keep one training compiler and one execution graph
 per rank. Authors compose Blocks. The planner can split storage inside a
@@ -57,7 +60,7 @@ same logical region. It can differ between dense weights and individual
 experts on the same pipeline stage. Data parallelism (DP) works over those
 declared replicas.
 
-| Existing mechanism | What it enables | Constraint to remove |
+| Whole-bucket baseline | What it enables | Constraint on this path |
 | --- | --- | --- |
 | [Bucket planning](../tierweave/training/planning/buckets.py) | Deterministic order, whole-parameter views, load and capacity checks | One owner per bucket per optimizer subgroup. Master/state residency and managed optimizer unit identity can separate otherwise compatible gradient transfers. |
 | [Persistent layout](../tierweave/training/state/layout.py) | Contiguous views with matched weight and gradient offsets | A registered region has the full local shape. A field cannot span multiple persistent regions for that key. |
@@ -148,12 +151,12 @@ offload. Version checks, communication completion and reader retirement apply
 in either case. Enabling offload adds the required transfers and budgets to
 the same graph.
 
-Account for two existing host costs separately. The [store](../tierweave/training/state/store.py)
-still allocates CPU backing for resident weights, and the [example](../examples/training/README.md)
-initializes a full CPU model per worker. For large sharded runs, plan bounded
-initialization or direct loading of owned regions. A full host model or a
-permanent full mirror must not be required to run FSDP. Include initialization,
-checkpoint staging and steady-state peaks separately in the memory report.
+Account for two host costs separately. The [store](../tierweave/training/state/store.py)
+allocates CPU backing for replicated resident weights. The
+[example](../examples/training/README.md) initializes a CPU model per
+worker. [Sharded storage](#single-stage-fsdp) omits the full backing and
+can accept owned intervals directly. Include initialization, checkpoint
+staging and steady-state peaks separately in the memory report.
 
 ## Layouts and communication
 
@@ -473,6 +476,16 @@ each outstanding use of a tied weight in `sharded_retained_weights`.
 Only its backward retirement may release that lease. A failed execution
 must drain before reclaiming those slots. Both schedules omit prefetch.
 
+Set `EngineConfig(max_sharded_weight_bytes=...)` to bound the sum of
+the largest transient weight slot and all retained leases on that rank,
+including padding. Preview reports `required_sharded_weight_bytes` in the
+per-rank resources when the limit is supplied. Phase registration checks
+its selected slots and rolls back on failure. Distributed step admission
+exchanges failures before any rank starts the payload. The default
+`None` leaves this check off. A supplied limit requires sharded weights.
+See [activation admission](activation_policy.md) for the separate limit
+on retained weights and saved forward state.
+
 Independent slots bound the full weights and gradients of one invocation.
 Include any padding, the communication lane's temporary buffers, transport
 fallbacks, optimizer work, activations and backend workspace when budgeting
@@ -638,13 +651,49 @@ still executes its local model. Unequal Blocks alone do not imply uneven
 rank work. PP stage boundaries, uneven token routing and optimizer assignment
 can make execution asymmetric.
 
-Start with one materialization group per compatible set of keys in an
-invocation. Keep the existing [prefetch window](../tierweave/training/compilation/blocks.py)
-and add a live-byte limit. Consider earlier prefetch, separate Attention and
-FFN uses, or a shared transfer for small adjacent uses independently. Require
-compatible participants, wire formats, readiness and release times. Charge
-any extra wait for the last producer and retention through the last reader.
-Keep a conservative unmerged schedule available for comparison.
+The [weight planner](../tierweave/training/planning/sharded_windows.py)
+builds the same per-key cuts as the store once for a `BucketLayoutPlan`.
+Pass the same `hybrid_groups` at construction for HSDP. Reuse it across
+ranks and candidate orders. For the [three-key example](../tests/test_sharded_windows.py)
+above, let `layout` hold the FP32 keys `w0`, `w1` and `w2` in one group.
+
+```python
+from tierweave.training.planning import InvocationProfile, ShardedWeightPlanner
+
+planner = ShardedWeightPlanner(layout)
+calls = (
+    InvocationProfile("A", ("w0",), .001, 0),
+    InvocationProfile("B", ("w1",), .008, 0),
+    InvocationProfile("C", ("w2",), .001, 0),
+)
+times = {"A": .002, "B": .004, "C": .002}
+control = planner.plan(calls, rank=0, gather_seconds=times)
+candidate = planner.plan(calls, rank=0, gather_seconds=times, prefetch=True,
+                         max_sharded_weight_bytes=1152 << 20)
+```
+
+The control sums the forward gathers and needs 1,024 MiB of views.
+The candidate can start B while A computes. C must wait until B releases
+its view because their combined size is 1,280 MiB. In this example
+`wait_seconds` falls from 8 to 7 ms. The result assumes independent
+compute and communication. Supply a complete forward order for each rank.
+Missing gather durations leave the affected and total waits unknown.
+A local key issues no gather. For tied keys, `shard_bytes` counts each
+valid master interval once. `persistent_bytes` also includes the gradient
+and optimizer fields. The view estimate reserves all retained leases
+throughout the sweep, matching the engine's conservative slot bound.
+
+An optional `max_gather_bytes` limits the padded output of one estimated
+collective round. A round needs at least one FP32 element per participant.
+`windows` reports each use's total rounds and largest local input in
+`max_gather_input_bytes`. Supply gather times for those round sizes.
+Splitting B into 16 rounds of 64 MiB still requires a full 1,024 MiB
+consumer view. An infeasible overlap falls back to serial acquisition.
+An infeasible serial use raises `InfeasiblePlacementError`.
+
+These are forward estimates only. The engine still issues one gather
+per remote key per acquisition, without prefetch. Compare backward replay,
+queue contention and coalescing separately before changing that schedule.
 
 The [current profiles](../tierweave/training/planning/profiles.py) distinguish
 invocations from unique parameters. [PP estimates](../tierweave/training/planning/placement.py)
@@ -957,7 +1006,7 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–5b have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+**Stages 0–6 have CPU or metadata coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
 [name selection](validation.md#stage-1-optimizer-selection),
 [field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives),
 [shared transfers](validation.md#stage-3a-whole-owner-transfer),
@@ -974,7 +1023,8 @@ uses the model's existing communication and contribution contracts.
 [Context parallelism](validation.md#stage-6-context-parallelism) also has
 CPU coverage. [Expert parallelism](validation.md#stage-6-expert-parallelism)
 covers separate replica groups and single-owner experts.
-The next target is the unequal Block schedule comparison.
+[Unequal Block cases](validation.md#stage-6-unequal-blocks) compare
+forward windows and enforce the executable full-view budget.
 
 ```mermaid
 flowchart TD
@@ -1083,12 +1133,12 @@ update, excluding statistics, control traffic and diagnostic reads.
 For 3b, also compile the [large embedding case](#current-behavior-and-constraints)
 without allocating tensors. Expect 384 MiB of FP32 master and moment payload
 per rank at DP eight. Report padding, staging and the full gradient separately.
-Update the [benchmark observer](../examples/benchmarking/workloads/parallel_training.py)
-to compare each field at its own coordinates. It currently assumes one
-`entry.spec.owner_rank` and a full local master. Check coverage independently
-so a missing slice cannot disappear from both the result and its reference.
-Keep the new execution internal until 3c passes. Expose it as an explicit
-choice alongside whole-bucket ZeRO-1.
+The [benchmark observer](../examples/benchmarking/workloads/parallel_training.py)
+compares sliced ZeRO-1 fields at their own coordinates.
+[Independent coverage checks](../tests/test_parallel_training_observer.py)
+prevent a missing slice from disappearing from both the result and its
+reference. Stage 3c exposes the explicit partition choice alongside
+whole-bucket ZeRO-1.
 
 **3d. Sliced ZeRO-1 with PP, then VPP.** Start with two stages and two DP
 ranks per stage. Compare the next update with a single-stage reference.

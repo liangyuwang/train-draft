@@ -88,7 +88,7 @@ _ENGINE_OPTIONS = (
     ),
     OptionSpec(
         "engine.max_retained_bytes", int, None,
-        description="Optional admission limit for saved forward state plus the streamed weight cache used by retain blocks.",
+        description="Optional limit for saved forward state plus cached streamed weights or retained sharded views.",
         unit="bytes", minimum=0, nullable=True, scope="rank", change_timing="rebuild_engine_collectively",
         effects=(
             EffectSpec("update_semantics", "unchanged", "Rejects over-budget plans before execution."),
@@ -96,6 +96,19 @@ _ENGINE_OPTIONS = (
             EffectSpec("reproducibility", "unchanged", "Does not change accepted task ordering."),
             EffectSpec("memory", "conditional", "Requires explicit per-invocation activation byte bounds; excludes persistent weights, gradients and workspace."),
             EffectSpec("performance", "unchanged", "Admission only; does not select a policy or run measurements."),
+        ),
+    ),
+    OptionSpec(
+        "engine.max_sharded_weight_bytes", int, None,
+        description="Optional per-rank limit for padded full weight views held during FSDP or HSDP execution.",
+        unit="bytes", minimum=0, nullable=True, scope="rank", change_timing="rebuild_engine_collectively",
+        effects=(
+            EffectSpec("update_semantics", "unchanged", "Rejects over-budget plans before execution."),
+            EffectSpec("numerics", "unchanged", "Does not change accepted arithmetic."),
+            EffectSpec("reproducibility", "unchanged", "Does not change accepted task ordering."),
+            EffectSpec("memory", "conditional", "Counts transient and retained weight slots including wire padding. "
+                       "Excludes persistent shards, gradients and communication scratch."),
+            EffectSpec("performance", "unchanged", "Checks admission without modifying the schedule."),
         ),
     ),
     OptionSpec(

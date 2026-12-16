@@ -27,11 +27,13 @@ def _worker(rank, rendezvous):
         for shape, explicit, mismatch in cases:
             with closing(ProcessGroups.create(mesh, backend="gloo", warmup=False)) as groups:
                 _compare(rank, group, groups, shape, explicit, mismatch)
+        with closing(ProcessGroups.create(mesh, backend="gloo", warmup=False)) as groups:
+            _compare(rank, group, groups, (5, 3), explicit=False, mismatch=False, budget=64 - rank)
     finally:
         dist.destroy_process_group()
 
 
-def _compare(rank, group, groups, shape, explicit, mismatch):
+def _compare(rank, group, groups, shape, explicit, mismatch, budget=None):
     import torch
     import torch.distributed as dist
     from torch import nn
@@ -71,7 +73,7 @@ def _compare(rank, group, groups, shape, explicit, mismatch):
     with closing(store), TorchBackend("cpu", cpu_workers=2) as backend:
         executor = Executor(backend, capacities={"communication_temporary_bytes": 4096})
         engine = TrainingEngine(store, (call,), executor, pipeline=pipeline, communicator=comm,
-            config=EngineConfig(check_finite=True, max_grad_norm=.1),
+            config=EngineConfig(check_finite=True, max_grad_norm=.1, max_sharded_weight_bytes=budget),
             behavior=StepBehavior(runtime={"rate": StepField("float", .01)}))
         entry = store.entries["w"]
 
@@ -88,6 +90,15 @@ def _compare(rank, group, groups, shape, explicit, mismatch):
             return (output - target).square().sum()
 
         check_storage()
+        if budget is not None:
+            sample = Microbatch(torch.zeros(1, shape[1]), torch.zeros(1, shape[0]))
+            # Only rank 1 is short by one byte. Both ranks must stop before any payload.
+            with patch.object(executor, "run") as run, unittest.TestCase().assertRaisesRegex(
+                    RuntimeError, "rank 1.*64 bytes.*max_sharded_weight_bytes.*63 bytes"):
+                engine.train_step((sample,), loss, control_group=dist.group.WORLD)
+            run.assert_not_called()
+            check_storage()
+            return
         if mismatch:
             # Identical collective shapes alone cannot certify which model operation uses them.
             engine.register_phase("mismatch", (Invocation(f"call{rank}", call.block),))

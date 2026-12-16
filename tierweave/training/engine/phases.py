@@ -20,7 +20,9 @@ from ..policy.config import EngineConfig
 from ..policy.step_behavior import StepBehavior
 from ..compilation.validation import chunk_invocations, matches_block_plans, validate_chunk_invocations, validate_pipeline_registry, validate_precision_boundaries
 from ..policy.precision import resolve_invocation_precision
-from ..state.buffers import BufferSlotPlan, buffer_plan_metadata, buffer_slot_bytes, plan_buffer_slots
+from ..state.buffers import (
+    BufferSlotPlan, buffer_plan_metadata, buffer_slot_bytes, plan_buffer_slots, sharded_weight_bytes,
+)
 from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES
 from ..pipeline.schedules import make_interleaved_1f1b_schedule
 from ...runtime.weights import Residency
@@ -173,6 +175,8 @@ class _PhaseOperations:
             selected_behavior,
         )
         try:
+            if selected_config.max_sharded_weight_bytes is not None:
+                self._validate_sharded_weight_budget(name, selected_config.max_sharded_weight_bytes)
             for required, reserved in zip(self.slot_layouts(phase=name), self._reserved_slots):
                 for family, (sizes, count) in required.items():
                     available, slots = reserved.get(family, ({}, 0))
@@ -312,6 +316,14 @@ class _PhaseOperations:
         if self.store.pool.capacity_bytes < needed:
             raise ValueError(f"Pinned staging budget requires at least {needed} bytes for these windows")
 
+    def _validate_sharded_weight_budget(self, phase: str, limit: int) -> None:
+        if getattr(self.store, "weight_partition", None) != "sharded":
+            raise ValueError("max_sharded_weight_bytes requires weight_partition='sharded'")
+        required = sharded_weight_bytes(self._prepared_buffer_plan(phase=phase).layouts[1])
+        if required > limit:
+            raise ValueError(f"Sharded weight views on rank {self.store.rank} require {required} bytes, "
+                             f"max_sharded_weight_bytes allows {limit} bytes")
+
     def _validate_pipeline_registry(self) -> None:
         assert self.pipeline is not None and self.communicator is not None
         validate_pipeline_registry(
@@ -392,6 +404,9 @@ class _PhaseOperations:
         validate_storage = getattr(self.store, "_validate_storage_bindings", None)
         if validate_storage is not None:
             validate_storage()
+        # Keep this rank-local admission error inside distributed plan selection.
+        if selected.config.max_sharded_weight_bytes is not None:
+            self._validate_sharded_weight_budget(phase, selected.config.max_sharded_weight_bytes)
         memory = self._retained_memory(len(batches), phase=phase)
         if selected.config.max_retained_bytes is not None:
             required = memory["required_retained_bytes"]

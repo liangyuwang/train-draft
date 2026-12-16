@@ -1,5 +1,24 @@
 # Validation boundaries
 
+## Stage 6 unequal blocks
+
+Four disjoint unittest batches covered all 367 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,268 tests, 3,217 passed and 51 were skipped.
+
+On 2026-12-16, [metadata-only tests](../tests/test_sharded_windows.py)
+reused one layout across 64 ranks. Each rank held 22 MiB of FP32 weight
+shards and 88 MiB of persistent AdamW training fields in total. The
+estimated full-view peaks were 1,024 MiB for serial gathers, 1,280 MiB
+for unrestricted adjacent overlap and 1,152 MiB after declining the
+B/C overlap. A 4 ms gather following 1 or 8 ms of compute left 3 or 0 ms
+of exposed wait. These durations are test inputs and estimates.
+
+[Preview and phase checks](../tests/test_fsdp_weight_budget.py) cover
+tied retained leases, unequal recompute uses, HSDP padding and rollback.
+In the [two-rank Gloo test](../tests/test_fsdp_gloo.py), one rank could
+hold the required 64 bytes and the other allowed 63. Both stopped before
+payload execution. Hardware memory peaks and overlap remain unmeasured.
+
 ## Stage 6 expert parallelism
 
 Four disjoint unittest batches covered all 365 test modules on macOS arm64

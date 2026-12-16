@@ -32,7 +32,8 @@ whether each resolved value was supplied explicitly or defaulted.
 | `engine.coalescing_max_bytes` | `1048576` | Integer ≥ 1 | Maximum payload bytes in a collective batch |
 | `engine.check_finite` | `true` | Boolean | Global finite-gradient acceptance |
 | `engine.max_grad_norm` | `null` | Finite number > 0, or null | Optional global gradient clipping |
-| `engine.max_retained_bytes` | `null` | Integer ≥ 0, or null | Saved forward state plus the unique streamed retain-weight cache |
+| `engine.max_retained_bytes` | `null` | Integer ≥ 0, or null | Saved forward state plus cached streamed weights or retained sharded views |
+| [`engine.max_sharded_weight_bytes`](training_sharding.md#single-stage-fsdp) | `null` | Integer ≥ 0, or null | Rank-local padded transient and retained full views for FSDP or HSDP. Rebuild the engine collectively to change this admission limit |
 | `runtime.max_pinned_bytes` | `1073741824` | Integer ≥ 1 | Shared weight/update/publication staging budget |
 
 Effects describe update semantics, numerics, reproducibility, memory and

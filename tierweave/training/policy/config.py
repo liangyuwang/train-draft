@@ -15,6 +15,7 @@ class EngineConfig:
     coalescing_mode: str = engine_option_default("coalescing_mode")
     coalescing_max_ops: int = engine_option_default("coalescing_max_ops")
     coalescing_max_bytes: int = engine_option_default("coalescing_max_bytes")
+    max_sharded_weight_bytes: int | None = engine_option_default("max_sharded_weight_bytes")
 
     def __post_init__(self) -> None:
         values = validate_engine_options({
@@ -27,6 +28,7 @@ class EngineConfig:
             "coalescing_mode": self.coalescing_mode,
             "coalescing_max_ops": self.coalescing_max_ops,
             "coalescing_max_bytes": self.coalescing_max_bytes,
+            "max_sharded_weight_bytes": self.max_sharded_weight_bytes,
         })
         for name, value in values.items():
             object.__setattr__(self, name, value)

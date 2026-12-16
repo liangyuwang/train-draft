@@ -39,7 +39,7 @@ from ..engine.engine import TrainingEngine
 from ..optimizers import OptimizerConfig, OptimizerUnitLayout, get_optimizer
 from ..state.sliced import HybridShardGroups, SlicedPlan, plan_optimizer_partition
 from ..state.store import ParameterSpec
-from ..state.buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
+from ..state.buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, sharded_weight_bytes
 from ..policy.precision import resolve_invocation_precision
 from ..pipeline.schedules import make_interleaved_1f1b_schedule
 from ..compilation.validation import validate_optimizer_ownership
@@ -891,8 +891,12 @@ def compile_training_preview(
             sliced_optimizer = compiled.joint_plan.sliced_optimizer_plan
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
         coalescing_candidates[str(rank.rank)] = compiled.coalescing_candidates
-        resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts(),
-                                            engine.retained_memory(description.microbatches)))
+        slots = engine.slot_layouts()
+        resource = _resource_metadata(store, engine.required_staging_bytes(), slots,
+                                      engine.retained_memory(description.microbatches))
+        if config.max_sharded_weight_bytes is not None:
+            resource["required_sharded_weight_bytes"] = sharded_weight_bytes(slots[1])
+        resources.append(resource)
     configuration = {
         "engine.prefetch_depth": config.prefetch_depth,
         "engine.optimizer_window": config.optimizer_window,
@@ -902,6 +906,8 @@ def compile_training_preview(
         "engine.max_retained_bytes": config.max_retained_bytes,
         "runtime.max_pinned_bytes": max_pinned_bytes,
     }
+    if config.max_sharded_weight_bytes is not None:
+        configuration["engine.max_sharded_weight_bytes"] = config.max_sharded_weight_bytes
     if config.coalescing_mode != "off":
         configuration.update({
             "engine.coalescing_mode": config.coalescing_mode,
@@ -986,7 +992,7 @@ def compile_training_preview(
             "keys": {t.keys[0]: {
                 "group": t.group, "rank_order": t.ranks, "elements_per_owner": t.width,
                 "valid_elements_per_owner": tuple(t.sliced.valid_numel(rank) for rank in t.ranks),
-                "padding_elements": t.width * t.sliced.shard_degree - t.sliced.numel,
+                "padding_elements": t.sliced.padded_numel - t.sliced.numel,
                 "gather_temporary_bytes": t.staging_bytes,
                 "reduce_temporary_bytes": t.staging_bytes + t.clone_bytes,
                 **({"implementations": selections.get(t.group, {})} if t.sliced.hybrid is None else {

@@ -124,9 +124,16 @@ forward state, so both require declarations when a limit is configured.
 `EngineConfig.max_retained_bytes` admits the following declared bound:
 
 ```text
-unique cached streamed weights
+retained_weight_bytes
 + max_live_microbatches × sum(invocation.activation_bytes)
 ```
+
+For replicated compute, count unique cached streamed weights. For
+[sharded compute](training_sharding.md#single-stage-fsdp), count each
+retained invocation's padded views, including repeated uses of a tied key.
+The independent `max_sharded_weight_bytes` limit covers those same retained
+views plus the largest transient weight slot. Count shared bytes only once
+when combining these estimates.
 
 An unknown bound or a bound above the limit rejects compilation before actions
 run. A cache alone larger than the limit is rejected before cache-slot allocation.
