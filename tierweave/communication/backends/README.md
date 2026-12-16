@@ -8,6 +8,7 @@ operations.
 | File | Responsibility and entry points |
 | --- | --- |
 | [torch_distributed.py](torch_distributed.py) | Builtin backend declarations, `describe_group_backend`, `default_group_backend`, `group_device`, explicit availability checks and native group creation/destruction |
+| [coalescing.py](coalescing.py) | PyTorch collective manager access, batch launch and aggregate Work completion |
 | [nccl.py](nccl.py) | `CommunicationCapability`, `prepare_nccl_environment`, and loaded-library/group-hook checks for NCCL ordering and coalescing |
 
 The provider is the integration API (`torch.distributed`); NCCL and Gloo are
@@ -26,6 +27,10 @@ handles and their lifetime. The native create/destroy helpers do not supply that
 coordination. Runtime's [ProcessGroups](../../runtime/distributed.py) owns the
 integrated lifecycle; [binding.py](../binding.py) validates observed group
 metadata and prepares operation selections.
+
+Overlapping checks share CUDA availability and NCCL version only within a
+single local admission. Preflight ends before rank agreement. Execution takes
+fresh readings and rechecks group routes, manager identity and environment.
 
 NCCL initialization evidence must be prepared before communicator initialization.
 It describes whether independent queues can be submitted safely, not whether

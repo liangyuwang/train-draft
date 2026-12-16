@@ -14,7 +14,7 @@ the relevant file's opening index and registered conditions.
 | [all_to_all.py](all_to_all.py) | Equal or variable-split exchange and its differentiable variant |
 | [p2p.py](p2p.py) | Ordered sends/receives with global peers and per-transfer or aggregate Work |
 | [barrier.py](barrier.py) | Group synchronization without a tensor payload |
-| [coalesced.py](coalesced.py) | `submit_coalesced_collectives`, one prepared NCCL batch and aggregate Work/failure result |
+| [coalesced.py](coalesced.py) | Batch conditions, comparisons and [native submission](../backends/coalescing.py) registration |
 | [moe_routing.py](moe_routing.py) | `bind_deep_ep`, paired expert dispatch/combine and their autograd adjoints |
 | [common.py](common.py) | Shared registration defaults, dtype declarations, reduction mapping and equivalent stack/fold reductions |
 

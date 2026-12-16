@@ -201,7 +201,7 @@ class PreparedCollectiveTests(unittest.TestCase):
 
         mesh = ParallelMesh(1, 1)
         groups = ProcessGroups(mesh, 0, {spec.name: _Handle() for spec in mesh.groups()}, "nccl")
-        with patch("tierweave.runtime.coalescing.inspect.signature", wraps=inspect.signature) as inspected:
+        with patch("tierweave.communication.backends.nccl.inspect.signature", wraps=inspect.signature) as inspected:
             first = probe_coalescing_capability(groups, "cuda:0")
             self.assertTrue(first.supported)
             self.assertIs(probe_coalescing_capability(groups, "cuda:0"), first)

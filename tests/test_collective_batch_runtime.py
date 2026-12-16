@@ -342,6 +342,13 @@ class CollectiveBatchRuntimeTests(unittest.TestCase):
         self.assertFalse(probe_coalescing_capability(self.groups, "cuda:0").supported)
         self.assertEqual(self.log, [])
 
+    def test_probe_rejects_a_narrowed_ordinal_before_querying_cuda(self):
+        with patch.object(self.torch, "device", return_value=_device("cuda:0")), \
+                patch.object(self.torch.cuda, "is_available", side_effect=AssertionError("unexpected probe")):
+            result = probe_coalescing_capability(self.groups, "cuda:256")
+        self.assertFalse(result.supported)
+        self.assertIn("index", result.reason)
+
     def test_configuration_is_frozen_and_unsupported_enablement_fails(self):
         with self.assertRaisesRegex(ValueError, "Rebuild"):
             self.communicator.configure_coalescing("cuda:0", enabled=False)

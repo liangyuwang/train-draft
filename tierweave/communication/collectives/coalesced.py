@@ -11,10 +11,10 @@ The registration below owns the detailed applicability conditions.
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Any, NamedTuple
 
 from ...core.communication import CommunicationCall
 from ...core.graph import wait_for_works
+from ..backends.coalescing import CoalescedSubmission, coalescing_manager, submit_coalesced_collectives
 from ..backends.nccl import _nccl_version, coalescing_group_error, coalescing_library_error
 from ..catalog import register_communication_implementation
 from ..comparisons import Plan, Trial, comparison, payload_metrics
@@ -33,76 +33,6 @@ NCCL_PRIMITIVES = MappingProxyType({item.info.operation: item for item in (
 ROOTED_KINDS = frozenset(("reduce", "broadcast"))
 BATCH_KINDS = ROOTED_KINDS | {"all_reduce_sum", "all_reduce_max"}
 BATCH_DTYPES = frozenset(DTYPES)
-
-
-class CoalescedSubmission(NamedTuple):
-    work: Any | None
-    failure: BaseException | None
-
-
-class _BatchCompletion(NamedTuple):
-    """Retain the manager and join only the aggregate handles exposed on exit."""
-
-    manager: Any
-    native: bool
-    exit_error: BaseException | None
-
-    def wait(self) -> None:
-        try:
-            # c10d's manager.wait() discards the return values of its
-            # aggregate waits. Other managers own their completion protocol.
-            handles = self.manager.works if self.native else (self.manager,)
-            if self.manager is None or not handles:
-                raise RuntimeError("Collective batch returned no aggregate completion")
-            wait_for_works(handles)
-        except BaseException as error:
-            if self.exit_error is None:
-                raise
-            raise self.exit_error from error
-        if self.exit_error is not None:
-            raise self.exit_error
-
-
-def submit_coalesced_collectives(
-    tensors: tuple[Any, ...], calls: tuple[CommunicationCall, ...], *, handle: Any, dist: Any,
-) -> CoalescedSubmission:
-    """Submit already validated calls; expose Work even after a partial failure.
-
-    PyTorch's manager must receive a normal body exit to close its native group.
-    The caller must retain/join the returned Work before propagating the failure.
-    A secondary manager-exit failure never replaces the original launch error.
-    """
-    failure: BaseException | None = None
-    exit_error = None
-    manager = None
-    entered = False
-    # all_reduce lowers to allreduce_coalesced, which owns native grouping.
-    # Rooted collectives instead need the manager's device start/end hooks.
-    device = tensors[0].device if calls[0].operation in ROOTED_KINDS else None
-    try:
-        with dist.distributed_c10d._coalescing_manager(
-            group=handle, device=device, async_ops=True,
-        ) as manager:
-            entered = True
-            try:
-                for tensor, call in zip(tensors, calls):
-                    if call.operation == "reduce":
-                        dist.reduce(tensor, dst=call.root, op=dist.ReduceOp.SUM, group=handle, async_op=True)
-                    elif call.operation == "broadcast":
-                        dist.broadcast(tensor, src=call.root, group=handle, async_op=True)
-                    else:
-                        op = dist.ReduceOp.SUM if call.operation == "all_reduce_sum" else dist.ReduceOp.MAX
-                        dist.all_reduce(tensor, op=op, group=handle, async_op=True)
-            except BaseException as error:
-                failure = error
-    except BaseException as error:
-        exit_error = error
-        if failure is None:
-            failure = error
-    if entered:
-        native = type(manager) is getattr(dist.distributed_c10d, "_CoalescingManager", None)
-        manager = _BatchCompletion(manager, native, exit_error)
-    return CoalescedSubmission(manager, failure)
 
 
 NCCL_BATCH = register_communication_implementation(CommunicationImplementation(
@@ -182,7 +112,7 @@ def _batch_inputs(*, rows, columns, dtype, batch_size, kind, root):
 
         native = ctx.name != "functional"
         if native and ctx.registration.execute is submit_coalesced_collectives:
-            manager = getattr(dist.distributed_c10d, "_coalescing_manager", None)
+            manager = coalescing_manager(dist)
             error = (coalescing_group_error(dist.get_backend(ctx.group), ctx.group)
                      or coalescing_library_error(torch.__version__, _nccl_version(torch), manager))
             if error:

@@ -1,5 +1,5 @@
 """End-to-end coverage of registered group comparisons and completed transport operations."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 import importlib.util
@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,7 @@ from tierweave.benchmarking import (
     BenchmarkRegistry, GroupBenchmark, get_benchmark, list_benchmarks, register_benchmarks, run_benchmark, run_manifest,
 )
 from tierweave.communication import catalog
+from tierweave.communication.backends.coalescing import coalescing_manager
 from tierweave.communication.collectives.coalesced import CoalescedSubmission, _complete_submission
 
 
@@ -71,6 +73,38 @@ class CommunicationDeclarationTests(unittest.TestCase):
         ):
             with self.subTest(name=name, settings=settings), self.assertRaises((ValueError, TypeError)):
                 _item(name).case(**settings)
+
+    def test_manager_lookup_handles_missing_api_and_preserves_identity(self):
+        dist = SimpleNamespace()
+        self.assertIsNone(coalescing_manager(dist))
+        dist.distributed_c10d = SimpleNamespace()
+        self.assertIsNone(coalescing_manager(dist))
+        manager = dist.distributed_c10d._coalescing_manager = Mock()
+        self.assertIs(coalescing_manager(dist), manager)
+        manager.assert_not_called()
+
+    def test_native_manager_joins_all_aggregate_handles_after_an_unconfirmed_wait(self):
+        class Manager:
+            def wait(self):
+                raise AssertionError("Native manager.wait() discards individual completion results")
+
+        manager = Manager()
+        manager.works = [Mock(), Mock()]
+        manager.works[0].wait.return_value = False
+        dist = SimpleNamespace(distributed_c10d=SimpleNamespace(
+            _coalescing_manager=Mock(return_value=nullcontext(manager)), _CoalescingManager=Manager),
+            broadcast=Mock())
+        batch = communication.resolve_communication_implementation(
+            "collective_batch", "nccl", name="torch_nccl_coalesced")
+        device, handle = object(), object()
+        tensors = tuple(SimpleNamespace(device=device) for _ in range(2))
+        calls = tuple(SimpleNamespace(operation="broadcast", root=i) for i in range(2))
+        submission = batch.execute(tensors, calls, handle=handle, dist=dist)
+        coalescing_manager(dist).assert_called_once_with(group=handle, device=device, async_ops=True)
+        with self.assertRaisesRegex(RuntimeError, "False"):
+            _complete_submission(submission)
+        for work in manager.works:
+            work.wait.assert_called_once_with()
 
     def test_partial_batch_waits_before_propagating_and_keeps_the_launch_error(self):
         wait = Mock()

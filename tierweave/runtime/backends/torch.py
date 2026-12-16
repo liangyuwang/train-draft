@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 from ...core.graph import Completion, Lane, Task, TaskContext, TaskGraph
 from ...core.execution_bindings import prepare_execution_context
 from ...core.step_context import run_with_step_context
+from ...communication.backends.nccl import communication_validation
 from ..fused import FusedImplementation, _ExecutionLease
 from ..completion import _ValueCompletion
 from ..profiling import RuntimeProfiler, profile_task
@@ -388,10 +389,19 @@ class TorchBackend:
             self._validated_implementation_device = self.device
         _, coalesced, queues, _ = graph.execution_features()
         concurrent = bool(queues and graph.communication_concurrency)
-        if coalesced:
-            from ..coalescing import probe_coalescing_capability
+        if coalesced and concurrent:
+            # Execution admission is independent of the earlier rank preflight.
+            preflight = getattr(self, "_execution_owner", None) != get_ident()
+            with communication_validation(reuse=preflight):
+                self._validate_communication_routes(coalesced, concurrent, queues)
+        elif coalesced or concurrent:
+            self._validate_communication_routes(coalesced, concurrent, queues)
 
-            groups = getattr(self, "_communication_groups", None)
+    def _validate_communication_routes(self, coalesced: bool, concurrent: bool, queues: frozenset[str]) -> None:
+        groups = getattr(self, "_communication_groups", None)
+        if coalesced:
+            from .coalescing import probe_coalescing_capability
+
             if groups is None:
                 raise ValueError("Coalesced communication requires bound process-group routes")
             capability = probe_coalescing_capability(groups, self.device)
@@ -402,7 +412,6 @@ class TorchBackend:
             ):
                 raise ValueError("Coalesced communication routes changed")
         if concurrent:
-            groups = getattr(self, "_communication_groups", None)
             if not getattr(self, "_communication_enabled", False) or groups is None:
                 raise ValueError("Concurrent communication requires a negotiated backend configuration")
             capability = self.communication_capability(groups)

@@ -7,14 +7,19 @@ This private method group uses the one TrainingEngine state and imports no
 concrete engine. Tensor batch projection remains in coalescing.py."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, Sequence
 from ...core.graph import TaskGraph
+from ...communication.backends.nccl import communication_validation
 from ...compiler.validation import describe_rank_graph, validate_joint_graphs
 from ..compilation.contracts import CompiledStep
 from .coalescing import apply_batches, batch_manifests, negotiate_batches
 from .plans import _CachedStep
+
+
+_NO_VALIDATION_SCOPE = nullcontext()
 
 
 class _CommunicationOperations:
@@ -230,13 +235,21 @@ class _CommunicationOperations:
             selection_signature = getattr(self.communicator, "selection_signature", ())
         try:
             if error is None:
-                offer = self._communication_offer()
-                coalescing_offer = self._coalescing_offer(settings)
-                if (self._communication_offer_snapshot is not None
-                        and offer != self._communication_offer_snapshot):
-                    raise ValueError("Communication capability changed after initialization; rebuild collectively")
-                if self._communication_concurrency is not None and cached is not None:
-                    self._validate_backend(cached.template.graph)
+                # Only overlapping checks in this rank's local preflight share
+                # native readings. Configuration and execution follow agreement.
+                scope = _NO_VALIDATION_SCOPE
+                if self._communication_concurrency or settings[0] != "off":
+                    device = getattr(self.store, "device", None)
+                    if getattr(device, "type", device) != "cpu":
+                        scope = communication_validation()
+                with scope:
+                    offer = self._communication_offer()
+                    coalescing_offer = self._coalescing_offer(settings)
+                    if (self._communication_offer_snapshot is not None
+                            and offer != self._communication_offer_snapshot):
+                        raise ValueError("Communication capability changed after initialization; rebuild collectively")
+                    if self._communication_concurrency is not None and cached is not None:
+                        self._validate_backend(cached.template.graph)
         except Exception as failure:
             error = failure
         packet = (self.store.rank, self.version, phase, microbatches,

@@ -1,5 +1,6 @@
 """Training policy and compile integration; no native NCCL behavior is inferred."""
 from dataclasses import replace
+import os
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -246,6 +247,17 @@ class CoalescingEngineSelectionTests(unittest.TestCase):
         self.communicator.coalescing_capability.assert_not_called()
         self.communicator.configure_coalescing.assert_not_called()
 
+    def test_cpu_and_unbatched_serial_admission_skip_native_reading_scope(self):
+        self.backend.communication_capability.return_value = CommunicationCapability(False, "serial")
+        with patch("tierweave.training.engine.communication.communication_validation",
+                   side_effect=AssertionError("Unexpected native validation scope")):
+            self.engine.store.device = "cpu"
+            self.select(supported=False)
+            self.select(supported=False)
+            self.cached.template = replace(self.cached.template, coalescing_settings=("off", 8, 1_048_576))
+            self.engine.store.device = "cuda:0"
+            self.select(supported=False)
+
     def test_different_backend_protocol_falls_back_collectively(self):
         self.select(compatibility=("different-private-api",))
         self.assertIs(self.cached.template.graph, self.original_graph)
@@ -280,6 +292,63 @@ class CoalescingEngineSelectionTests(unittest.TestCase):
         self.assertEqual([len(packet) for packet in self.exchanges], [13, 4, 13])
         self.assertEqual(len(self.certified), 1)
         self.assertEqual(self.communicator.configure_coalescing.call_count, 1)
+
+    def test_native_checks_share_readings_only_until_the_control_exchange(self):
+        from test_collective_batch_runtime import CollectiveBatchRuntimeTests, _Handle
+        from test_fused_runtime import backend_fixture
+        from tierweave.runtime import Communicator, ProcessGroups, prepare_nccl_environment
+
+        native = CollectiveBatchRuntimeTests()
+        native.setUp()
+        self.addCleanup(native.doCleanups)
+        backend, _, _ = backend_fixture()
+        self.addCleanup(backend.close)
+        self.engine.executor.backend = backend
+        self.engine.store.device = backend.device = native.torch.device("cuda:0")
+        available = native.torch.cuda.is_available = Mock(return_value=True)
+        version = native.torch.cuda.nccl.version = Mock(return_value=(2, 26, 0))
+        dist = native.dist
+        dist.group = SimpleNamespace(WORLD=_Handle())
+        dist.new_group = lambda **kwargs: _Handle()
+        dist.get_rank = lambda *args: 0
+        dist.get_world_size = lambda *args: 2
+        dist.get_backend = lambda group: "gloo" if group is self.control else "nccl"
+        dist.all_gather_object = lambda output, packet, **kw: output.__setitem__(slice(None), [packet, packet])
+
+        def select():
+            self.engine._select_distributed_plan(self.cached, "default", 1, self.control, None)
+
+        with patch.dict(os.environ, {"NCCL_LAUNCH_ORDER_IMPLICIT": "1"}), \
+                patch("tierweave.runtime.communication_policy._prepared", None):
+            dist.is_initialized = lambda: False
+            prepare_nccl_environment()
+            dist.is_initialized = lambda: True
+            self.engine.communicator = Communicator(ProcessGroups.create(self.mesh, warmup=False))
+            self.compatibility = ("nccl-collective-batch-v1", "2.5.1", version.return_value)
+            dist.all_gather_object = self.modules()["torch.distributed"].all_gather_object
+            select()
+            graph = self.cached.template.graph
+            self.assertTrue(graph.communication_concurrency and graph.execution_features()[1])
+            for _ in range(2):
+                available.reset_mock()
+                version.reset_mock()
+                select()
+                self.assertEqual((available.call_count, version.call_count), (1, 1))
+                backend.validate_graph(graph)
+                self.assertEqual((available.call_count, version.call_count), (2, 2))
+
+            # The same providers can report different values after agreement.
+            available.return_value = False
+            with self.assertRaisesRegex(ValueError, "Coalesced communication is unsupported"):
+                backend.validate_graph(graph)
+            available.return_value = True
+            version.return_value = (2, 27, 0)
+            with self.assertRaisesRegex(ValueError, "Communication capability changed"):
+                backend.validate_graph(graph)
+            with self.assertRaisesRegex(RuntimeError, "capability changed"):
+                select()
+            version.return_value = (2, 26, 0)
+            select()
 
     def test_capability_drift_on_cache_hit_fails_before_execution(self):
         self.select()

@@ -21,14 +21,13 @@ from ..core.cache import VersionedDict
 from ..communication.binding import bind_communication
 from ..communication.collectives.coalesced import NCCL_BATCH, NCCL_PRIMITIVES
 from ..communication.registry import default_implementations, get_communication_implementation
+from ..communication.backends.coalescing import coalescing_manager
 from ..communication.backends.torch_distributed import (
     GROUP_BACKENDS, create_group, destroy_group, validate_group_backend,
 )
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
-from .coalescing import (
-    CoalescingCapability, probe_coalescing_capability, submit_collective_batch,
-    validate_collective_batch,
-)
+from .backends.coalescing import CoalescingCapability, probe_coalescing_capability
+from .coalescing import submit_collective_batch, validate_collective_batch
 
 _RUNTIME_OPERATIONS = ("reduce", "broadcast", "all_reduce", "all_to_all", "p2p", "barrier")
 
@@ -626,7 +625,7 @@ class Communicator:
         route = capability.routes.get(calls[0].group)
         spec, handle = self.groups.resolve(calls[0].group)
         if (route is None or tuple(spec.ranks) != route[1] or id(handle) != route[3]
-                or id(dist.distributed_c10d._coalescing_manager) != capability.signature[3]):
+                or id(coalescing_manager(dist)) != capability.signature[3]):
             raise ValueError("Collective batch process-group route or manager changed")
         spec, handle, dist = self._prepare(context, calls[0].group, *tensors)
         if spec.size > 1:

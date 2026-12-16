@@ -24,7 +24,7 @@ device/RNG operations, native compilation and parameter injection.
 | [fused.py](fused.py) | `FusedImplementation` finalizers and backend submission ownership |
 | [distributed.py](distributed.py) | `ProcessGroups`, prepared communication bindings, task completion and shared-CPU routes |
 | [communication_policy.py](communication_policy.py) | NCCL initialization evidence and process-local device ownership |
-| [coalescing.py](coalescing.py) | NCCL batch capability checks, submission validation and aggregate completion |
+| [coalescing.py](coalescing.py) | Batch submission validation and aggregate completion using [prepared capabilities](backends/coalescing.py) |
 | [weights.py](weights.py) | `WeightStore`, resident/streamed weights, readers and versioned publication |
 | [memory.py](memory.py) | `PinnedPool`, typed allocation recipes, bounded slots and `HostBatch` retirement |
 | [parameter_layout.py](parameter_layout.py) | Physical parameter views and prepared transfer geometry |

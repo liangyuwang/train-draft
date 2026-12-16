@@ -5,11 +5,51 @@ its previous setup evidence and decides when the bound execution may use it.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import inspect
 import os
 import re
-from typing import Any
+from typing import Any, Callable, Iterator
+
+
+_readings: ContextVar[dict[str, tuple[Any, Any]] | None] = ContextVar(
+    "tierweave_communication_readings", default=None)
+
+
+@contextmanager
+def communication_validation(*, reuse: bool = False) -> Iterator[None]:
+    """Share two lazy native readings within one synchronous local check.
+
+    Only graph validation nested in preflight reuses the enclosing check.
+    End preflight before collective agreement. Execution takes fresh readings.
+    Environment, group lifecycle, routes and native hooks stay live throughout.
+    """
+    if reuse and _readings.get() is not None:
+        yield
+        return
+    token = _readings.set({})
+    try:
+        yield
+    finally:
+        _readings.reset(token)
+
+
+def _read(name: str, probe: Callable[[], Any]) -> Any:
+    readings = _readings.get()
+    if readings is None:
+        return probe()
+    previous = readings.get(name)
+    if previous is not None and previous[0] is probe:
+        return previous[1]
+    value = probe()
+    readings[name] = (probe, value)
+    return value
+
+
+def cuda_available(torch: Any) -> bool:
+    return _read("cuda", torch.cuda.is_available)
 
 
 @dataclass(frozen=True)
@@ -28,7 +68,7 @@ class CommunicationCapability:
 
 def _nccl_version(torch: Any) -> tuple[int, int, int] | None:
     try:
-        value = torch.cuda.nccl.version()
+        value = _read("nccl", torch.cuda.nccl.version)
     except (AttributeError, RuntimeError, TypeError):
         return None
     if isinstance(value, tuple) and len(value) == 3 and all(type(part) is int for part in value):
@@ -88,5 +128,7 @@ def prepare_nccl_environment(previous: CommunicationCapability | None = None) ->
     os.environ.setdefault("NCCL_LAUNCH_ORDER_IMPLICIT", "1")
     return CommunicationCapability(True, "Implicit ordering configured before distributed initialization",
                                    version, "before_distributed_init")
-__all__ = ("CommunicationCapability", "prepare_nccl_environment",
+
+
+__all__ = ("CommunicationCapability", "prepare_nccl_environment", "communication_validation", "cuda_available",
            "coalescing_library_error", "coalescing_group_error")
