@@ -55,9 +55,11 @@ The [registry](registry.py) admits two built-in routes for grouped eager CPU
 updates. AdamW writes directly on the CPU. Muon uses a separate transform
 window. The [work planner](../state/optimizer_buckets.py) checks the registered
 implementation and its commit methods, then records the route on each work
-bucket for both scratch sizing and task scheduling. Custom and modified
-implementations keep their source bucket ordering. Compiled updates use their
-own existing execution plan.
+bucket for both scratch sizing and task scheduling. When the graph builder
+reuses a plan, it checks that the registered algorithm and parameter kinds
+still permit the selected route. A change requires replanning the work and
+transfer slots. Custom and modified implementations keep their source bucket
+ordering. Compiled updates use their own execution plan.
 
 Muon admits cross-parameter batching in eager and compiled execution for its FP32 orthogonalization
 recipe. All operands and private candidate buffers share the same physical

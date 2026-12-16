@@ -9,6 +9,10 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.training.state.layout import BucketLayout
+from tierweave.training.state.optimizer_buckets import plan_cpu_optimizer_work
+from tierweave.training.compilation.updates import describe_local_buckets
+from tierweave.training.optimizers import get_optimizer
+from tierweave.training.optimizers.registry import cpu_update_route
 from tierweave.core import Lane, ParameterRegion, ParallelMesh, Task, TaskContext, TaskGraph
 from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.runtime import Residency
@@ -50,6 +54,56 @@ def update_graph(*, optimizer="adamw", mixed=False, window=1, interleaved=False)
 
 
 class CpuUpdateGraphTests(unittest.TestCase):
+    def prepared_graph(self, kind, *, installed):
+        keys = ("first", "second", "third")
+        config = OptimizerConfig(kind=kind)
+        entries = {key: SimpleNamespace(spec=ParameterSpec(key, optimizer=config, gradient_residency="cpu"),
+                                        backing=SimpleNamespace(shape=(2, 3))) for key in keys}
+        store = SimpleNamespace(rank=0, device=SimpleNamespace(type="cpu"), entries=entries)
+        buckets = describe_local_buckets(store, keys, {})
+        work = plan_cpu_optimizer_work(buckets, 0, lambda _: config, target_bytes=48)
+        self.assertEqual([group.keys for group in work], [keys[:2], keys[2:]])
+        if installed:
+            store._cpu_optimizer_work = work
+        builder = UpdateGraphBuilder(store, keys, keys, EngineConfig(), None, {}, 0,
+                                     cpu_optimizer_work=None if installed else work)
+        graph = TaskGraph()
+        graph.add(Task("ready", Lane.CPU, lambda _: None))
+
+        def build():
+            return builder.build(graph, begin_id="ready", last_backward=dict.fromkeys(keys, "ready"),
+                                 reader_releases=dict.fromkeys(keys, ()))
+
+        return store, graph, build
+
+    def test_reused_cpu_work_requires_the_live_commit_once_per_kind_at_build(self):
+        for kind in ("adamw", "muon"):
+            algorithm = get_optimizer(OptimizerConfig(kind=kind))
+            for installed in (True, False):
+                with self.subTest(kind=kind, installed=installed):
+                    _, graph, build = self.prepared_graph(kind, installed=installed)
+                    with patch.object(algorithm, "apply_master_", wraps=algorithm.apply_master_):
+                        with self.assertRaisesRegex(ValueError, "CPU optimizer work route changed"):
+                            build()
+                    self.assertEqual(tuple(graph.tasks), ("ready",))
+                    with patch("tierweave.training.compilation.updates.cpu_update_route",
+                               wraps=cpu_update_route) as resolve:
+                        build()
+                        resolve.assert_called_once_with(kind)
+                    self.assertTrue(any("/optimizer_work/" in task for task in graph.tasks))
+
+    def test_reused_cpu_work_cannot_bypass_compilation_or_changed_parameter_kinds(self):
+        store, _, build = self.prepared_graph("adamw", installed=False)
+        store._optimizer_compile_options = {}
+        with patch("tierweave.training.compilation.updates.cpu_update_route", side_effect=AssertionError), \
+             self.assertRaisesRegex(ValueError, "CPU optimizer work route changed"):
+            build()
+        store._optimizer_compile_options = None
+        store.entries["second"].spec = ParameterSpec("second", optimizer=OptimizerConfig(kind="muon"),
+                                                     gradient_residency="cpu")
+        with self.assertRaisesRegex(ValueError, "CPU optimizer work route changed"):
+            build()
+
     def test_cpu_adamw_and_its_statistics_need_no_gpu_optimizer_or_empty_dma(self):
         graph, _ = update_graph()
         self.assertEqual(graph.tasks["step0/reduce/cpu"].lane, Lane.CPU_COMM)
@@ -221,7 +275,6 @@ class CpuOptimizerNumericalTests(unittest.TestCase):
 
     def test_cpu_adamw_fallback_preserves_noncontiguous_masters_and_large_steps(self):
         import torch
-        from tierweave.training.optimizers import get_optimizer
         from tierweave.training.optimizers.adamw import apply_cpu_adamw_
 
         config = OptimizerConfig(kind="adamw", lr=.03, weight_decay=.1)
@@ -245,7 +298,6 @@ class CpuOptimizerNumericalTests(unittest.TestCase):
 
     def test_split_muon_preserves_complete_shapes_nesterov_and_configured_precision(self):
         import torch
-        from tierweave.training.optimizers import get_optimizer
 
         for shape in ((5, 3), (3, 5), (2, 5, 3)):
             for dtype in ("float32", "bfloat16"):

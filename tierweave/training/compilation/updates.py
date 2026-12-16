@@ -27,7 +27,7 @@ from .joint import bucket_collective_call
 from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
 from ..optimizers.norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
 from ..optimizers import get_optimizer
-from ..optimizers.registry import independent_optimizer_commit
+from ..optimizers.registry import cpu_update_route, independent_optimizer_commit
 
 
 class RejectedGradientStatistics(FloatingPointError):
@@ -539,6 +539,15 @@ class UpdateGraphBuilder:
                 layout = getattr(self.store, "layout_plan", None)
                 work = plan_cpu_optimizer_work(self.buckets, self.store.rank, config_for_key, compiled=compiled,
                     target_bytes=getattr(layout, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES))
+            elif work:
+                # Standalone builders can reuse installed or supplied work without
+                # engine admission. A fallback may require different transfer slots.
+                route_for = cache(cpu_update_route)
+                for group in work:
+                    if (compiled or route_for(group.kind) != group.route
+                            or any(getattr(config_for_key(r.key), "kind", None) != group.kind for r in group.regions)):
+                        raise ValueError(f"CPU optimizer work route changed for {group.id!r}. "
+                                         "Rebuild the work plan and transfer slots")
             work = respect_publication_order(work, final_orders,
                 [order for token, order in self.orders.items() if token.startswith("publish/")])
             work_applied = lower_cpu_optimizer_work(work, store=self.store, add=add,
