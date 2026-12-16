@@ -42,7 +42,9 @@ Place reusable mechanisms in the layer that owns their semantics. Keep
 backend-specific requirements with the component or adapter that understands
 them. Add a shared contract when callers need it, and make specialized
 implementations consume that contract. Do not dispatch on backend names inside
-generic storage, graph execution or training-state code.
+generic storage, graph execution or training-state code. Follow the
+[CUDA backend ownership rules](../cuda_dependencies.md#backend-ownership-rule)
+for native device operations, optional imports and capability checks.
 
 Internal imports use the owning leaf module; package initializers expose APIs.
 Follow the [dependency rules](../package_structure.md#dependency-rules), including

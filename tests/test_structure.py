@@ -117,6 +117,35 @@ class StructureCheckerTests(unittest.TestCase):
         self.assertEqual([(item.path, item.line, item.code) for item in report.diagnostics],
                          [(path, line, "benchmark-backend") for line in range(4, 11)])
 
+    def test_native_cuda_and_collective_apis_stay_lazy_in_layer_backends(self):
+        path = "tierweave/modeling/kernel.py"
+        native = (
+            "def prepare(torch_module):\n"
+            "    import torch as t\n"
+            "    import torch.distributed as dist\n"
+            "    from importlib import import_module as load\n"
+            "    from torch import cuda as gpu\n"
+            "    t.cuda.current_device()\n"
+            "    getattr(torch_module, 'cuda')\n"
+            "    from flash_attn.cute import flash_attn_func\n"
+            "    load('deep_ep')\n"
+            "    dist.distributed_c10d._coalescing_manager()\n"
+            "    getattr(dist.distributed_c10d, '_CoalescingManager', None)\n"
+            "    from torch.distributed.distributed_c10d import _coalescing_manager\n"
+            "    return t.version.cuda, dist.is_initialized()\n"
+        )
+        report = self.check({
+            "tierweave/modeling/__init__.py": "",
+            path: native,
+            "tierweave/modeling/backends/__init__.py": "",
+            "tierweave/modeling/backends/kernel.py": native,
+            "tierweave/modeling/backends/eager.py": "import flashinfer\n",
+            "examples/kernel.py": native,
+        })
+        self.assertEqual(sorted((item.path, item.line, item.code) for item in report.diagnostics),
+                         [("tierweave/modeling/backends/eager.py", 1, "eager-kernel")]
+                         + [(path, line, "cuda-backend") for line in range(5, 13)])
+
     def test_production_packages_exclude_benchmark_code_and_manifests(self):
         paths = {
             "tierweave/inference/benchmark.py",

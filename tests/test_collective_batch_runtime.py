@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 import gc
 import math
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 import weakref
 
+from tierweave.communication.backends.nccl import communication_validation
 from tierweave.core import CommunicationCall, GroupSpec, Lane, Task, TaskContext
 from tierweave.runtime import Communicator
 from tierweave.runtime.coalescing import probe_coalescing_capability, submit_collective_batch
@@ -329,6 +331,16 @@ class CollectiveBatchRuntimeTests(unittest.TestCase):
         self.assertEqual(capability.compatibility, ("nccl-collective-batch-v1", "2.5.1", (2, 20, 5)))
         self.assertEqual(pickle.loads(pickle.dumps(capability)), capability)
         self.communicator.validate_coalescing("cuda:0")
+
+    def test_copied_context_does_not_keep_readings_after_validation(self):
+        with patch.object(self.torch.cuda, "is_available", return_value=True) as available:
+            with communication_validation():
+                self.assertTrue(probe_coalescing_capability(self.groups, "cuda:0").supported)
+                copied = copy_context()
+            for expected in (False, True):
+                available.return_value = expected
+                capability = copied.run(probe_coalescing_capability, self.groups, "cuda:0")
+                self.assertEqual(capability.supported, expected)
 
     def test_cpu_gloo_missing_api_and_future_major_fall_back_at_probe(self):
         self.assertFalse(probe_coalescing_capability(self.groups, "cpu").supported)

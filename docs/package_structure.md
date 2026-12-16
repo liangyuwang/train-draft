@@ -53,19 +53,26 @@ tierweave/
     binding.py             Prepared operations over borrowed process groups
     comparisons.py         Operation-owned comparison recipes and completed trial contracts
     group_inputs.py        Match registered implementations to private rank-local inputs
-    backends/              PyTorch transport adaptation and NCCL setup evidence
+    backends/
+      torch_distributed.py Group lifecycle, prepared transports and bound devices
+      nccl.py              NCCL setup evidence and local capability checks
+      coalescing.py        Native collective manager, submission and aggregate work
+      deep_ep.py           Expert buffer binding, dispatch and combine
     collectives/           Functional operations and differentiable variants
       moe_routing.py       Expert routing protocol; DeepEP dispatch/combine
   runtime/
     executor.py            Incremental ready queues, traces and ThreadBackend
     profiling.py           Opt-in host intervals and separate CUDA lane durations
     backends/torch.py      PyTorch stream/event backend
+    backends/placement.py  Lossless device selection and transfer scope binding
+    backends/streams.py    External stream validation, waits and failure cleanup
+    backends/coalescing.py Device and registered route checks for NCCL batches
     backends/device.py     Prepared CPU/CUDA transfers and external-event mechanics
     backends/rng.py        Random-stream capture/replay and device-state validation
     backends/compilation.py Native Torch compilation, artifacts and preparation completion
     backends/module.py     Prepared Torch parameter/buffer injection shared by adapters
     distributed.py         ProcessGroups and Communicator execution
-    coalescing.py          NCCL batch capability checks, submission and aggregate work
+    coalescing.py          Batch validation, runtime submission and completion ownership
     memory.py              Bounded typed host/device slots and retirement leases
     host_memory.py         Shared-memory backends, POSIX arenas and locked version access
     weights.py             Compute-weight storage, leases and publication
@@ -79,6 +86,12 @@ tierweave/
     capabilities.py        Declared support and separate validation evidence
   modeling/
     backends/
+      device.py            Kernel placement, device architecture and initialization scopes
+      flash_attention.py   FlashAttention kernel selection and execution
+      fla.py               FLA chunk recurrence
+      liger.py             Liger RMSNorm and SwiGLU kernels
+      local_moe.py         ScatterMoE and SonicMoE expert kernels
+      flash_comm.py        Fused FlashComm expert computation and communication
       flashinfer_linear.py FP8/NVFP4 projection kernels, quantization and native operand layouts
       flashinfer_moe.py    Fused expert-group kernels and quantized weight layouts
       transformer_engine.py Native TE CP Attention preparation, checks and calls
@@ -573,9 +586,9 @@ python3 scripts/check_structure.py
 
 It parses and compiles source without executing it, resolves internal modules
 and names, checks exports and dependency cycles, enforces the package-layer and
-training-feature dependency tables, and
-detects eager PyTorch imports and undefined global references. It also checks
-source/text whitespace.
+training-feature dependency tables, and detects undefined global references.
+It checks the [CUDA backend ownership rules](cuda_dependencies.md#backend-ownership-rule),
+eager imports of PyTorch and optional kernels, and source/text whitespace.
 The checker itself imports or runs no framework module, test, example or
 training action. Runtime and numerical validation need the appropriate
 provisioned environment as described in [validation](validation.md).

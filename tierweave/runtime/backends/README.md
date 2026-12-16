@@ -130,7 +130,8 @@ and workspaces retain their own memory accounting; no weight lease or invocation
 tensor is cached by parameter injection. See the adapter's
 [compilation contract](../../../docs/gpt.md#optional-block-computation-compilation).
 `ParameterInjection.has_compiled_call` inspects native compilation only during
-adapter preparation, using the adapter's discovered module tree. Adapters own
+adapter preparation, using the adapter's discovered module tree and already
+loaded compiler types. Eager inspection does not import Dynamo. Adapters own
 admission of compilation combined with native graph capture.
 
 Transport selection belongs to [communication backends](../../communication/backends/README.md),

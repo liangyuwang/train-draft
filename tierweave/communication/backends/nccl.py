@@ -6,16 +6,17 @@ its previous setup evidence and decides when the bound execution may use it.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 import inspect
 import os
 import re
+from threading import local
 from typing import Any, Callable, Iterator
 
 
-_readings: ContextVar[dict[str, tuple[Any, Any]] | None] = ContextVar(
-    "tierweave_communication_readings", default=None)
+# Synchronous checks never suspend. A copied Python context must not carry
+# a device reading into a later admission or a worker thread.
+_readings = local()
 
 
 @contextmanager
@@ -26,18 +27,19 @@ def communication_validation(*, reuse: bool = False) -> Iterator[None]:
     End preflight before collective agreement. Execution takes fresh readings.
     Environment, group lifecycle, routes and native hooks stay live throughout.
     """
-    if reuse and _readings.get() is not None:
+    previous = getattr(_readings, "current", None)
+    if reuse and previous is not None:
         yield
         return
-    token = _readings.set({})
+    _readings.current = {}
     try:
         yield
     finally:
-        _readings.reset(token)
+        _readings.current = previous
 
 
 def _read(name: str, probe: Callable[[], Any]) -> Any:
-    readings = _readings.get()
+    readings = getattr(_readings, "current", None)
     if readings is None:
         return probe()
     previous = readings.get(name)

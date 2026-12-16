@@ -1,5 +1,32 @@
 # Validation boundaries
 
+## Native backend ownership and ordinary CPU execution
+
+On 2026-12-15, the full suite ran 3,097 tests on macOS arm64 with
+Python 3.11.10 and PyTorch 2.5.1 CPU. It passed 3,046 and skipped 51.
+
+- A [fresh interpreter](../tests/test_modeling_device.py) imported all 255
+  production modules outside benchmarking while blocking Torch, optional
+  kernels and the benchmark package. With Torch available, CPU GPT forward,
+  backward and inference prefill ran with selected CUDA probes disabled.
+- Eight tests from [GPT](../tests/test_gpt.py), [communication](../tests/test_communication_runtime.py)
+  and [inference](../tests/test_inference_engine.py) ran in three paired
+  comparisons against `798cf06`. Main-thread Python traces under GPT forward,
+  communicator all-reduce, prefill, decode and score differed only in
+  asynchronous completion polling counts. Neither version loaded benchmarking.
+- In the [simulated two-rank test](../tests/test_coalescing_engine.py), a
+  cached plan with concurrent queues and coalescing read CUDA availability
+  and NCCL version once each during preflight and once each during execution
+  admission. [Copied contexts](../tests/test_collective_batch_runtime.py)
+  could not reuse those readings after validation. The
+  [weight handoff test](../tests/test_weight_handoff_distributed.py) exercised
+  four real Gloo ranks.
+
+These checks cover selected call paths and CPU behavior. Native GPU kernels,
+NCCL stream ordering and steady-state throughput remain unverified. See the
+[CUDA migration map](cuda_dependencies.md#backend-ownership-rule) for upstream
+CPU probe exceptions.
+
 ## Benchmark backend isolation
 
 On 2026-12-15, the full suite ran 3,062 tests on macOS arm64 with

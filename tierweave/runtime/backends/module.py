@@ -6,6 +6,7 @@ tensors and restores the module on exit; native compilation lives separately.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import sys
 from typing import Any, Iterator, Mapping, Sequence
 
 
@@ -78,9 +79,10 @@ class ParameterInjection:
         """
         if self._call is not self.module:
             return True
-        from torch._dynamo import OptimizedModule
-
-        return any(isinstance(child, OptimizedModule)
+        # Constructing OptimizedModule already loads Dynamo. Importing it just
+        # to inspect eager models would also start optional kernel discovery.
+        optimized = getattr(sys.modules.get("torch._dynamo"), "OptimizedModule", ())
+        return any(isinstance(child, optimized)
                    or getattr(child, "_compiled_call_impl", None) is not None
                    or getattr(getattr(child, "forward", None), "_torchdynamo_orig_callable", None) is not None
                    for child in modules or (self.module,))

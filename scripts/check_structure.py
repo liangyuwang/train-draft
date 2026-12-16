@@ -20,6 +20,12 @@ from typing import Iterable
 
 
 PACKAGE = "tierweave"
+# Import roots of optional native integrations. Extend alongside the migration map.
+CUDA_LIBRARIES = frozenset({
+    "cuda", "cupy", "deep_ep", "deep_gemm", "fla", "flash_attn", "flash_comm",
+    "flashinfer", "liger_kernel", "scattermoe", "sonicmoe", "transformer_engine", "triton",
+})
+COALESCING_HOOKS = frozenset({"_coalescing_manager", "_CoalescingManager"})
 LAYERS = {
     "core": frozenset({"core"}),
     "resharding": frozenset({"core", "resharding"}),
@@ -387,11 +393,15 @@ def check_repository(root: Path) -> Report:
         if source.module is not None and root_name in {"benchmarks", "examples", "scripts"}:
             error(source.relative_path, line, "layer",
                   f"{source.module} cannot depend on repository tools: {target}")
-        if (root_name == "torch" and child.partition(".")[0] in {"cuda", "distributed"}
-                and source.relative_path.startswith("tierweave/benchmarking/")
-                and not source.relative_path.startswith("tierweave/benchmarking/backends/")):
-            error(source.relative_path, line, "benchmark-backend",
-                  f"Keep native {target} access in tierweave/benchmarking/backends/")
+        if source.module is not None and (root_name == "torch" or root_name in CUDA_LIBRARIES):
+            layer = _layer(source.module)
+            owner = f"{PACKAGE}/{layer}/backends/"
+            namespace = child.partition(".")[0]
+            if not source.relative_path.startswith(owner):
+                if root_name == "torch" and layer == "benchmarking" and namespace in {"cuda", "distributed"}:
+                    error(source.relative_path, line, "benchmark-backend", f"Keep native {target} access in {owner}")
+                elif root_name in CUDA_LIBRARIES or namespace == "cuda" or child.rpartition(".")[2] in COALESCING_HOOKS:
+                    error(source.relative_path, line, "cuda-backend", f"Keep native {target} access in {owner}")
         return root_name == PACKAGE
 
     def dependency(source: Source, target: str, line: int) -> None:
@@ -447,7 +457,7 @@ def check_repository(root: Path) -> Report:
         loader_names = {"__import__": "__import__"}
         importlib_names = {"importlib"}
         builtin_names = {"builtins"}
-        torch_names = {"torch"}
+        torch_names = {"torch", "torch_module"}
         production = source.module is not None and _layer(source.module) != "benchmarking"
         for node in ast.walk(source.tree):
             if production:
@@ -482,9 +492,10 @@ def check_repository(root: Path) -> Report:
                 except ValueError as exc:
                     error(source.relative_path, node.lineno, "import", str(exc))
                     continue
-                if base == "torch":
+                if base in {"torch", "torch.distributed.distributed_c10d"}:
                     for alias in node.names:
-                        check_import_root(source, f"torch.{alias.name}", node.lineno)
+                        if base == "torch" or alias.name in COALESCING_HOOKS:
+                            check_import_root(source, f"{base}.{alias.name}", node.lineno)
                 if not check_import_root(source, base, node.lineno):
                     continue
                 report.project_imports += 1
@@ -546,9 +557,17 @@ def check_repository(root: Path) -> Report:
         # Check direct namespace access after collecting aliases. Only the
         # immediate owner matters: torch.version.cuda is ordinary metadata.
         for node in ast.walk(source.tree):
-            if (isinstance(node, ast.Attribute) and node.attr in {"cuda", "distributed"}
-                    and isinstance(node.value, ast.Name) and node.value.id in torch_names):
-                check_import_root(source, f"torch.{node.attr}", node.lineno)
+            owner = attribute = None
+            if isinstance(node, ast.Attribute):
+                owner, attribute = node.value, node.attr
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                  and node.func.id == "getattr" and len(node.args) >= 2
+                  and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
+                owner, attribute = node.args[0], node.args[1].value
+            if attribute in {"cuda", "distributed"} and isinstance(owner, ast.Name) and owner.id in torch_names:
+                check_import_root(source, f"torch.{attribute}", node.lineno)
+            elif attribute in COALESCING_HOOKS:
+                check_import_root(source, f"torch.distributed.distributed_c10d.{attribute}", node.lineno)
             # Dynamic imports obey the same layer rules as ordinary imports.
             if not isinstance(node, ast.Call) or not (loader := loader_kind(node.func)):
                 continue
@@ -618,20 +637,23 @@ def check_repository(root: Path) -> Report:
             elif isinstance(node, ast.Import):
                 importlib_names.update(alias.asname or alias.name for alias in node.names if alias.name == "importlib")
         for node in top_nodes:
-            eager = False
+            roots = ()
             if isinstance(node, ast.Import):
-                eager = any(alias.name == "torch" or alias.name.startswith("torch.") for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                eager = bool(not node.level and node.module and (node.module == "torch" or node.module.startswith("torch.")))
+                roots = tuple(alias.name.partition(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                roots = (node.module.partition(".")[0],)
             elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
                 argument = node.args[0].value
                 function = node.func
                 loader = (isinstance(function, ast.Name) and function.id in import_module_names) or (
                     isinstance(function, ast.Attribute) and function.attr == "import_module"
                     and isinstance(function.value, ast.Name) and function.value.id in importlib_names)
-                eager = bool(loader and isinstance(argument, str) and (argument == "torch" or argument.startswith("torch.")))
-            if eager:
+                if loader and isinstance(argument, str):
+                    roots = (argument.partition(".")[0],)
+            if "torch" in roots:
                 error(source.relative_path, node.lineno, "eager-torch", "defer PyTorch imports into runtime functions")
+            if not CUDA_LIBRARIES.isdisjoint(roots):
+                error(source.relative_path, node.lineno, "eager-kernel", "defer optional kernels until selection")
     report.dependency_edges = sum(len(targets) for targets in edges.values())
     for cycle in _cycles(edges):
         path, line = edge_locations[cycle[0], cycle[1]]
