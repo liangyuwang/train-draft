@@ -105,11 +105,12 @@ def source_layout(bindings):
 
 def parameter_transfers(selected, entries, changed, rank, *, sliced=False, target_slice=None):
     """Bind requested target fields to DCP rectangles and check their step counters."""
+    sharded = target_slice is not None and target_slice.get("weight_partition") == "sharded"
     destinations, targets = {}, defaultdict(list)
     groups = defaultdict(list)
     for key, (marker, definition, mapping) in entries.items():
         identity, region = marker
-        fields = ["backing"]
+        fields = [] if sharded or (sliced and selected[marker]["backing"] is None) else ["backing"]
         if mapping["master_present"]:
             fields.append("master")
             if (sliced or identity in changed) and "optimizer" in definition:
@@ -130,7 +131,7 @@ def parameter_transfers(selected, entries, changed, rank, *, sliced=False, targe
     inputs, source_epochs = [], {}
     for saved in selected.values():
         for field in (saved["backing"], *saved["fields"]):
-            if field.identity in targets:
+            if field is not None and field.identity in targets:
                 ref = field.references[0]
                 inputs.append((field, {Slot(ref.rank, ref.slot): ref}))
                 if field is saved["backing"]:
@@ -165,7 +166,17 @@ def parameter_transfers(selected, entries, changed, rank, *, sliced=False, targe
     records = {}
     for key, (marker, _, mapping) in entries.items():
         fields = values[key]
-        version, step = epochs[key]
+        if sliced:
+            saved = selected[marker]  # DP cuts preserve this TP-local region, even for empty ranks.
+            version, step = saved["version"], saved["optimizer_step"]
+            if not sharded and saved["backing"] is None:
+                # Restore a replicated FP32 weight straight into its final destination.
+                # The validated master intervals cover the local shape exactly once.
+                reads = tuple((TensorRead(field.references[0]), field.region.ranges[0][0])
+                              for field in saved["fields"] if field.identity[0] == "master_weight")
+                fields["backing"] = TensorAssembly(marker[1].local_shape, "float32", reads)
+        else:
+            version, step = epochs[key]
         if target_slice is not None and not mapping["master_present"]:
             step = 0
         if sliced or marker[0] in changed:
@@ -173,5 +184,5 @@ def parameter_transfers(selected, entries, changed, rank, *, sliced=False, targe
         else:
             states = selected[marker]["optimizer_state"] if mapping["master_present"] else {}
         records[key] = dict(version=version, optimizer_step=step, optimizer_state=states,
-                            backing=fields["backing"], master=fields.get("master"))
+                            backing=None if sharded else fields["backing"], master=fields.get("master"))
     return records

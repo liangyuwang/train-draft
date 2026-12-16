@@ -443,19 +443,19 @@ especially with BF16 orthogonalization.
 
 Set both `optimizer_partition="sliced"` and `weight_partition="sharded"`
 on the planned store and metadata preview. The default weight partition is
-`"replicated"`. Start with direct eager AdamW, resident device FP32 fields,
+`"replicated"`. Use direct eager AdamW or Muon, resident device FP32 fields,
 a single replica group and the explicit shard collectives used by sliced
 ZeRO-1. A supplied pipeline layout and the engine's implicit layout follow
 the same rule. Exactly one logical stage is required. PP and VPP remain
 available to replicated compute weights. Physical parameter packs, host
-offload and sharded Muon are outside this path.
+offload and managed optimizer tasks are outside this path.
 
 Each key is cut independently, including when a bucket has multiple keys.
 The original bucket layout supplies parameter shapes, placement constraints,
 groups and order. Its full buffer templates do not describe the resulting
 allocation. The [store](../tierweave/training/state/sharded.py) retains
-only a flat reduced gradient, two moments and a master that also serves as
-the committed weight shard. For a 15-element matrix split 8/7 the FP32
+only a flat reduced gradient, optimizer fields and a master that also serves as
+the committed weight shard. For 15 elements split 8/7 the AdamW FP32
 persistent payload is 128 and 112 bytes. An empty owner still participates.
 Inspect `metadata.fsdp`, the field map and the per-rank persistent buffers
 to distinguish allocated values from padding.
@@ -467,15 +467,25 @@ each backward contribution to its valid accumulator. Gradient acceptance
 and clipping use those accumulated intervals. The final commit advances
 the version after old readers and the optimizer finish. No publication
 AG is needed. For a single use per microbatch, two microbatches therefore
-issue four AGs and two RSs per key. This immediate-release schedule has
-no prefetch and rejects retained forward graphs.
+issue four AGs and two RSs per key under recomputation. A retained call
+uses one AG and holds its own padded weight slot through backward. Count
+each outstanding use of a tied weight in `sharded_retained_weights`.
+Only its backward retirement may release that lease. A failed execution
+must drain before reclaiming those slots. Both schedules omit prefetch.
 
 Independent slots bound the full weights and gradients of one invocation.
 Include any padding, the communication lane's temporary buffers, transport
 fallbacks, optimizer work, activations and backend workspace when budgeting
-device memory. The first path takes complete CPU inputs at initialization
-and leaves no full backing in the store. Recovery and inference handoff
-require separate shard-aware admission.
+device memory. For [sliced Muon](#sliced-muon), budget the complete
+mathematical unit even when its persistent momentum is cut across ranks.
+
+`ParameterStore.from_plan` accepts full CPU inputs by default. To bound
+host input storage, supply `initial_value_layout="owned"` and one flat
+floating CPU tensor per local key in the interval order reported by the
+preview. Supply a zero-length tensor for an empty interval. For recovery
+allocate those same local shapes with zeroes and restore [format 5](checkpointing.md#sliced-optimizer-recovery)
+before constructing the engine. At a drained boundary, [live weight handoff](../tierweave/orchestration/README.md)
+exports the committed shards directly into another inference layout.
 
 ## Shard groups, replicas and capacity
 
@@ -860,7 +870,7 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–5a have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+**Stages 0–5b have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
 [name selection](validation.md#stage-1-optimizer-selection),
 [field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives),
 [shared transfers](validation.md#stage-3a-whole-owner-transfer),
@@ -868,9 +878,10 @@ lifetime choices, with its own validation before exposure.
 [checkpoint recovery](validation.md#stage-3c-sliced-recovery),
 [pipeline execution](validation.md#stage-3d-sliced-pipelines),
 [optional placement](validation.md#stage-3e-sliced-placement),
-[sharded momentum](validation.md#stage-4-sliced-muon) and
-[the FSDP lifecycle](validation.md#stage-5a-single-stage-fsdp).
-The next milestone is Stage 5b, recovery and reuse of committed shards.
+[sharded momentum](validation.md#stage-4-sliced-muon),
+[the FSDP lifecycle](validation.md#stage-5a-single-stage-fsdp) and
+[recovery and reuse](validation.md#stage-5b-sharded-recovery).
+The next target is single-stage HSDP.
 
 ```mermaid
 flowchart TD

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 
-def _worker(rank, size, rendezvous, directory):
+def _worker(rank, size, rendezvous, directory, sharded):
     import torch
     import torch.distributed as dist
     from tierweave.core import GroupRegistry, GroupSpec, ParallelTopology
@@ -20,11 +20,14 @@ def _worker(rank, size, rendezvous, directory):
     try:
         group = GroupSpec("copies", "replica", tuple(range(size)))
         mesh = ParallelTopology(GroupRegistry(size, (group,)))
+        # The sharded DP=3 target holds five elements in each of three FP32 fields.
+        limit = 5 * 3 * 4 if sharded and size == 3 else None
         with (closing(ProcessGroups.create(mesh, backend="gloo", warmup=False)) as groups,
-              CheckpointManager(directory, rank=rank, world_size=size, control_group=dist.group.WORLD) as manager):
+              CheckpointManager(directory, rank=rank, world_size=size, control_group=dist.group.WORLD,
+                                max_staging_bytes=limit) as manager):
             if size == 2:
-                continued = _run(rank, group, groups, manager, resume=False)
-            restored = _run(rank, group, groups, manager, resume=True)
+                continued = _run(rank, group, groups, manager, resume=False, sharded=sharded)
+            restored = _run(rank, group, groups, manager, resume=True, sharded=sharded and size > 1)
             if size == 2:
                 torch.testing.assert_close(restored, continued, rtol=0, atol=0)
         if size == 3:
@@ -32,12 +35,14 @@ def _worker(rank, size, rendezvous, directory):
             with (closing(ProcessGroups.create(mesh, backend="gloo", warmup=False)) as groups,
                   CheckpointManager(directory, rank=rank, world_size=size, control_group=dist.group.WORLD) as manager):
                 offloaded = _run(rank, group, groups, manager, resume=True, moments="cpu")
-                torch.testing.assert_close(restored, offloaded, rtol=0, atol=0)
+                torch.testing.assert_close(restored[-3:], offloaded[-3:], rtol=0, atol=0)
+                if not sharded:
+                    torch.testing.assert_close(restored[0], offloaded[0], rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 
 
-def _run(rank, group, groups, manager, *, resume, moments="device"):
+def _run(rank, group, groups, manager, *, resume, moments="device", sharded=False):
     import torch
     import torch.distributed as dist
     from torch import nn
@@ -66,9 +71,13 @@ def _run(rank, group, groups, manager, *, resume, moments="device"):
     comm = Communicator(groups, implementations={group.name: choices} if sliced else {})
     weight = nn.Parameter(torch.linspace(-.5, .5, 15).view(shape))
     initial = torch.zeros_like(weight) if resume else weight.detach().clone()
+    width = (weight.numel() + size - 1) // size
+    if sharded:
+        initial = initial.flatten()[rank * width:(rank + 1) * width].clone()
     optimizer = torch.optim.AdamW([weight], lr=.01, weight_decay=.1)
     store = ParameterStore.from_plan(layout, specs, {"w": initial}, rank=rank, device="cpu",
-        communicator=comm, optimizer_partition="sliced" if sliced else "bucket")
+        communicator=comm, optimizer_partition="sliced" if sliced else "bucket",
+        weight_partition="sharded" if sharded else "replicated", initial_value_layout="owned" if sharded else "full")
     with closing(store), TorchBackend("cpu", cpu_workers=2) as backend:
         provider = ParameterStoreState(store, parameter_shards={"w": ParameterShard("model.weight", shape)})
         if resume:
@@ -101,8 +110,10 @@ def _run(rank, group, groups, manager, *, resume, moments="device"):
             dist.all_reduce(actual)
             torch.testing.assert_close(actual, objective.detach())
             assert entry.master_version == entry.optimizer_step == entry.version == step + 1
-            torch.testing.assert_close(entry.gpu_weight, weight)
-            width = (weight.numel() + size - 1) // size
+            if sharded:
+                assert entry.gpu_weight is entry.backing is None
+            else:
+                torch.testing.assert_close(entry.gpu_weight, weight)
             for observed, expected in ((entry.master, weight),
                     (entry.optimizer_state["first_moment"], optimizer.state[weight]["exp_avg"]),
                     (entry.optimizer_state["second_moment"], optimizer.state[weight]["exp_avg_sq"])):
@@ -111,15 +122,22 @@ def _run(rank, group, groups, manager, *, resume, moments="device"):
                 torch.testing.assert_close(observed, expected, rtol=5e-5, atol=1e-8)
             if step == 1:
                 manager.save(step=2, states={"model": provider}, compatibility={})
-        return tuple(t.clone() for t in (entry.gpu_weight, entry.master, *entry.optimizer_state.values()))
+        fields = (entry.master, *entry.optimizer_state.values())
+        return tuple(t.clone() for t in (fields if sharded else (entry.gpu_weight, *fields)))
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
 class SlicedCheckpointTests(unittest.TestCase):
     def test_resume_by_logical_name_with_same_and_changed_dp(self):
+        self._compare(False)
+
+    def test_sharded_weights(self):
+        self._compare(True)
+
+    def _compare(self, sharded):
         import torch.multiprocessing as mp
 
         with TemporaryDirectory() as root:
             for size in (2, 1, 3):
                 rendezvous = (Path(root) / f"group-{size}").as_uri()
-                mp.spawn(_worker, args=(size, rendezvous, str(Path(root) / "checkpoint")), nprocs=size)
+                mp.spawn(_worker, args=(size, rendezvous, str(Path(root) / "checkpoint"), sharded), nprocs=size)

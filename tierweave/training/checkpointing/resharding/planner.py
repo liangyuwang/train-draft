@@ -145,7 +145,7 @@ def plan_store_reshard(
             raise ValueError(f"Checkpoint is missing an authoritative master for {identity!r}")
         version = _equal([item["version"] for item in copies], f"parameter version {identity}")
         step = _equal([item["optimizer_step"] for item in owners], f"optimizer step {identity}")
-        values = {"version": version, "optimizer_step": step, "backing": backings[marker],
+        values = {"version": version, "optimizer_step": step, "backing": backings.get(marker),
                   "fields": [], "optimizer_state": {}}
         names = _equal([tuple(sorted(item["optimizer_state"])) for item in owners], f"optimizer state names {identity}")
         # Only owners of the same interval are replicas. Whole source fields

@@ -109,8 +109,8 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             if sliced.weight_partition == "sharded":
                 if request.topology.pp_degree != 1 or request.pipeline.virtual_chunks != 1:
                     raise ValueError("Sharded weights require a single logical stage")
-                if request.retained_keys or any(call.activation_policy != "recompute" for call in request.invocations):
-                    raise ValueError("Sharded weights require recompute for every invocation")
+                if request.retained_keys:
+                    raise ValueError("Sharded weights cannot use a streamed weight cache")
                 sharded = ShardedWeights(owner_transfers)
                 lowerer.rank_context.sharded = sharded
     certificate: tuple[Any, ...] = (() if request.layout_plan is None and distributed_mesh is None else (
@@ -177,7 +177,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             # possess a given stage's recipes and agree on their digest.
             certificate += (("sliced", tuple(item.id for item in owner_transfers)),)
             if sharded is not None:
-                certificate += (("sharded", tuple((call.id, tuple(call.block.parameter_keys))
+                certificate += (("sharded", tuple((call.id, call.activation_policy, tuple(call.block.parameter_keys))
                                                  for call in request.invocations)),)
             if sliced_optimizer_plan is not None:
                 # Unit boundaries, compute hosts, rectangle routes and the

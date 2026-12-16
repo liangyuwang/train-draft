@@ -266,11 +266,11 @@ class _SlicedUpdates:
             raise ValueError(f"Unknown local sliced Muon matrix {key!r}")
         entry = self.entries[key]
         layout = plan.unit_layouts.get(key)
-        shape = tuple(entry.backing.shape)
+        shape = entry.logical_shape
         count, rows, columns = layout.batch_shape(shape) if layout is not None else (1, *shape)
         if (not isinstance(matrix, torch.Tensor) or matrix.layout != torch.strided
                 or matrix.ndim != 3 or matrix.dtype != torch.float32
-                or matrix.device != entry.gpu_weight.device or not 0 < matrix.shape[0] <= count
+                or matrix.device != entry.gradient.device or not 0 < matrix.shape[0] <= count
                 or tuple(matrix.shape[1:]) != (rows, columns)):
             raise ValueError(f"Sliced Muon requires complete FP32 units of shape {(rows, columns)} for {key!r}")
         config = resolve_optimizer_config(entry.spec.optimizer, ctx)

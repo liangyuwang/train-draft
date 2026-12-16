@@ -1,14 +1,15 @@
-"""Inspect per-use FP32 weight materialization and sharded AdamW without a runtime."""
+"""Inspect per-use FP32 weight materialization and sharded updates without a runtime."""
 import builtins
 from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
 from tierweave.core import ParameterPack, PipelineLayout, TensorSpec
-from tierweave.training import EngineConfig, InvocationDescription, compile_training_preview
+from tierweave.training import EngineConfig, InvocationDescription, OptimizerUnitLayout, compile_training_preview
+from tests.test_sliced_muon_preview import muon
 from tests.test_sliced_pipeline_preview import description as pipeline
 from tests.test_sliced_preview import GROUP, description
-from tests.test_whole_owner_transfer import description as whole_owner, predecessors
+from tests.test_whole_owner_transfer import predecessors
 
 
 def preview(model, **options):
@@ -128,6 +129,47 @@ class FSDPPreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sharded weight uses"):
             preview(replace(model, ranks=ranks, include_field_map=False))
 
+    def test_tied_retained_invocations_reserve_distinct_padded_leases_and_one_gradient_slot(self):
+        model = description((5, 3))
+        calls = tuple(InvocationDescription(f"tied{i}", ("w0",), activation_policy=policy, activation_bytes=8)
+                      for i, policy in enumerate(("retain", "retain", "recompute")))
+        model = replace(model, ranks=tuple(replace(r, invocations=calls) for r in model.ranks))
+        result = preview(model, max_retained_bytes=152)
+        self.assertEqual(result["metadata"]["fsdp"]["retained_through_backward"], ["tied0", "tied1"])
+        for resource in result["metadata"]["resources"]:
+            memory = resource["retained_memory"]
+            self.assertEqual(memory["retained_weight_bytes"], 128)
+            self.assertEqual(memory["required_retained_bytes"], 152)
+            slots = resource["transfer_slots"]["device"]
+            for name, n in (("sharded_weights", 16), ("sharded_retained_weights", 32), ("sharded_gradients", 16)):
+                self.assertEqual(slots[name]["element_capacity_by_dtype"], {"float32": n})
+                self.assertEqual(slots[name]["allocation"], "lease_scoped")
+        with self.assertRaisesRegex(ValueError, "max_retained_bytes"):
+            preview(model, max_retained_bytes=151)
+        for rank in result["ranks"]:
+            tasks = {t["id"]: t for t in rank["tasks"]}
+            for i in (0, 1):
+                prefix = "step0/mb0/"
+                forward, backward = f"{prefix}f{i}", f"{prefix}b{i}"
+                self.assertNotIn(f"{forward}/release", tasks)
+                self.assertNotIn(f"{backward}/gather/w0", tasks)
+                self.assertIn(f"{forward}/load", tasks[backward]["dependencies"])
+                self.assertIn(f"{prefix}b{i+1}/release", tasks[backward]["dependencies"])
+                self.assertIn(f"{backward}/reduce/w0", tasks[f"{backward}/release"]["dependencies"])
+                self.assertIn(f"{backward}/release", predecessors(tasks, "step0/mb1/f0/gather/w0"))
+
+    def test_muon_split_units_follow_the_final_rs_and_finish_before_shard_commit(self):
+        model = muon(description((6, 4), (3,), capacity=144), adamw=("w1",))
+        result = compile_training_preview(model, optimizer_partition="sliced", weight_partition="sharded",
+            sliced_unit_layouts={"w0": OptimizerUnitLayout(0, 2)}, config=EngineConfig(check_finite=False)).to_dict()
+        for rank in result["ranks"]:
+            calls = [c["operation"] for c in rank["manifest"]]
+            self.assertEqual(calls[-3:], ["all_to_all", "all_to_all", "all_reduce_sum"])
+            tasks = {t["id"]: t for t in rank["tasks"]}
+            gather, scatter = [t for t in tasks if t.endswith(("/gather", "/scatter"))]
+            self.assertIn("step0/mb1/b0/reduce/w0", predecessors(tasks, gather))
+            self.assertIn(scatter, predecessors(tasks, "step0/optimizer/sharded/commit"))
+
     def test_reject_pp_and_a_second_logical_stage_even_when_it_has_no_parameters(self):
         with self.assertRaisesRegex(ValueError, "single .*stage"):
             preview(pipeline(chunks=1))
@@ -152,13 +194,8 @@ class FSDPPreviewTests(unittest.TestCase):
             compile_training_preview(model, weight_partition="sharded")
         with self.assertRaisesRegex(ValueError, "weight_partition"):
             compile_training_preview(model, weight_partition="auto")
-        with self.assertRaisesRegex(ValueError, "device FP32 AdamW"):
+        with self.assertRaisesRegex(ValueError, "device FP32"):
             preview(description((5, 3), moments="cpu"))
-        with self.assertRaisesRegex(ValueError, "AdamW"):
-            preview(whole_owner(kind="muon"))
         pack = ParameterPack.from_shapes("packed", (("w0", (5, 3)),), (15,))
         with self.assertRaisesRegex(ValueError, "parameter_layouts"):
             preview(replace(model, layout_plan=replace(model.layout_plan, parameter_layouts=(pack,))))
-        retained = (InvocationDescription("w0", ("w0",), activation_policy="retain"),)
-        with self.assertRaisesRegex(ValueError, "recompute"):
-            preview(replace(model, ranks=tuple(replace(r, invocations=retained) for r in model.ranks)))

@@ -113,6 +113,8 @@ class SlicedPlan:
         regions.update({part.key: [part.start, part.stop] for part in self.slices(rank)})
         units = {key: asdict(self.unit_layouts[key]) for key in regions if key in self.unit_layouts}
         result = {"regions": regions}
+        if self.weight_partition == "sharded":
+            result["weight_partition"] = "sharded"
         if units:
             result["unit_layouts"] = units
         if len(self.transfers) == 1:
@@ -171,6 +173,13 @@ class SlicedPlan:
                 name = plan.topology.cpu_domain(rank).id
                 result[name] = result.get(name, 0) + size
         return result
+
+
+def validate_sharded_buckets(buckets: tuple[BucketLayout, ...], *, packed: bool) -> None:
+    if packed or len({b.stage for b in buckets}) != 1:
+        raise ValueError("Sharded weights require a single stage without parameter_layouts")
+    if any(b.master_weight_residency != "device" or b.optimizer_state_residency != "device" for b in buckets):
+        raise ValueError("Sharded weights require device FP32 AdamW or Muon")
 
 
 def plan_sliced_transfers(
@@ -285,11 +294,7 @@ def plan_optimizer_partition(
     if plan.optimizer_plan is not None:
         raise ValueError("Sliced optimizer fields require direct AdamW or Muon without managed optimizer tasks")
     if weight_partition == "sharded":
-        if plan.parameter_layouts or len({b.stage for b in plan.buckets}) != 1:
-            raise ValueError("Sharded weights require a single stage without parameter_layouts")
-        if any(set(p.state_names) != set(_MOMENTS) or p.master_weight_residency != "device"
-               or p.optimizer_state_residency != "device" for p in plan.parameters):
-            raise ValueError("Sharded weights require device FP32 AdamW")
+        validate_sharded_buckets(plan.buckets, packed=bool(plan.parameter_layouts))
     sliced = plan_sliced_transfers(plan.buckets, plan.groups,
         state_names={p.key: p.state_names for p in plan.parameters},
         unit_layouts={} if sliced_unit_layouts is None else sliced_unit_layouts,

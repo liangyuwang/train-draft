@@ -490,12 +490,13 @@ def plan_joint_communication(
         priority[publication] = (3, len(task_schedule) + index + 1)
         update_nodes[publication] = publication
         previous_publication = publication
-    dependencies["commit"] = tuple(dict.fromkeys(
-        [*(f"publish/{transfer.id}" for transfer in transfers),
-         *(("statistics" if statistics else ready_nodes["sharded"],) if weight_uses else ()),
-         *(last_backward(rank, stage) for rank in range(mesh.world_size)
-           for stage in layout.stages_for_rank(rank))]
-    ))
+    final = [f"publish/{transfer.id}" for transfer in transfers]
+    if weight_uses:
+        # The last split Muon return, if any, replaces the publication tail.
+        final.append(previous_task or ("statistics" if statistics else ready_nodes["sharded"]))
+    final.extend(last_backward(rank, stage) for rank in range(mesh.world_size)
+                 for stage in layout.stages_for_rank(rank))
+    dependencies["commit"] = tuple(dict.fromkeys(final))
     priority["commit"] = (4, 0)
     update_nodes["commit"] = "commit"
 

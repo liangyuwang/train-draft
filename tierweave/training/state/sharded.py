@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
-from ...core import TaskContext
+from ...core import Lane, TaskContext
 from ...runtime.weights import WeightLease
 from ..optimizers.base import disjoint_candidates, tensor_byte_interval
 
@@ -12,6 +12,7 @@ from ..optimizers.base import disjoint_candidates, tensor_byte_interval
 @dataclass
 class _GatheredWeights(WeightLease):
     cancel_retirement: Callable[[], None] | None = None
+    retain_until: str | None = None
 
     def discard(self) -> None:
         """A backend drain can retire a lease if its normal release task never ran."""
@@ -57,7 +58,8 @@ class _ShardedWeights:
             raise ValueError(f"Temporary storage for {key!r} aliases a persistent shard")
 
     def acquire_sharded_weights(
-        self, tensors: Mapping[str, Any], version: int, ctx: TaskContext | None = None,
+        self, tensors: Mapping[str, Any], version: int, ctx: TaskContext | None = None, *,
+        retain_until: str | None = None,
     ) -> WeightLease:
         """Lease the unpadded, reshaped views until all adapter consumers complete."""
         with self.lock:
@@ -69,14 +71,21 @@ class _ShardedWeights:
                     (*tensor_byte_interval(t), True) for t in tensors.values()):
                 raise ValueError("Temporary gathered weights must not overlap")
             lease = _GatheredWeights(dict(tensors), tuple(tensors), version,
+                                    retain_until=retain_until,
                                     device_operations=self.device_operations)._issued_by(self.weights)
             for key in lease.keys:
                 self.entries[key].active_leases += 1
             self._arm_transfer_retirement(lease, ctx)
             return lease
 
-    def _retire_sharded_lease(self, lease: _GatheredWeights) -> None:
+    def _retire_sharded_lease(self, lease: _GatheredWeights, ctx: TaskContext | None) -> None:
         with self.lock:
+            lease._require_owner(self.weights)
+            if lease.retain_until is not None and (
+                    ctx is None or ctx.lane is not Lane.CPU or ctx.task_id != lease.retain_until
+                    or not any(value is lease for value in ctx.values.values())):
+                raise RuntimeError("Retained sharded weights must wait for their backward retirement")
+            self.weights.release_weights(lease)
             self._live_cpu_transfers.pop(id(lease), None)
             if lease.cancel_retirement is not None:
                 lease.cancel_retirement()

@@ -14,6 +14,7 @@ from typing import Any
 
 from ...core.parameter_sharding import ParameterShard
 from ..optimizers.registry import get_optimizer
+from ..optimizers.runtime import logical_shape
 from .contracts import StateDescriptor
 
 
@@ -52,8 +53,6 @@ class ParameterStoreState:
                  replica_validation: str = "exact") -> None:
         if type(replica_validation) is not str or replica_validation not in {"exact", "off"}:
             raise ValueError("replica_validation must be 'exact' or 'off'")
-        if getattr(store, "weight_partition", None) == "sharded":
-            raise ValueError("FSDP shards require a shard-aware checkpoint")
         self.store = store
         self.replica_validation = replica_validation
         self.parameter_shards = dict(parameter_shards or {})
@@ -69,6 +68,7 @@ class ParameterStoreState:
         declared = ({} if optimizer_plan is None else
                     optimizer_plan.parameter_shards_by_rank.get(store.rank, {}))
         sliced = getattr(store, "sliced_plan", None)
+        sharded = sliced is not None and sliced.weight_partition == "sharded"
         parameters, mappings, units = [], [], {}
         for key, entry in sorted(store.entries.items()):
             binding = declared.get(key)
@@ -86,14 +86,15 @@ class ParameterStoreState:
                 shard, logical_key = explicit, explicit.key
             else:
                 shard, logical_key = None, key
-            shape = tuple(entry.backing.shape)
+            shape = logical_shape(entry)
             if shard is not None and shard.local_shape != shape:
                 raise ValueError("Checkpoint parameter shard shape differs from the local tensor")
             coordinates = ({"local_shape": list(shape)} if shard is None else
                            {"global_shape": list(shard.global_shape)})
             identity = {"id": logical_key, "identity_scope": "local" if shard is None else "global",
                         **coordinates}
-            parameter = {**identity, "dtype": str(entry.backing.dtype).removeprefix("torch.")}
+            dtype = entry.spec.dtype if sharded else str(entry.backing.dtype).removeprefix("torch.")
+            parameter = {**identity, "dtype": dtype}
             tasks = () if optimizer_plan is None else optimizer_plan.tasks_by_key.get(key, ())
             if tasks:
                 parameter["optimizer_unit"] = tasks[0].unit_key
@@ -152,13 +153,14 @@ class ParameterStoreState:
                 "groups", "buckets", "shards", "buffers", "rank_stages", "rank_hosts",
                 "hierarchies", "parameter_order", "parameter_layouts", "optimizer_plan")}
             if sliced is not None:
-                # Compute buckets still name their original placement. Only
-                # the allocated optimizer fields change their physical owner.
+                # Buckets describe logical placement. Record the physical
+                # fields actually allocated by each rank, including gradients.
                 layout_plan["shards"] = []
-                layout_plan["buffers"] = [
+                layout_plan["buffers"] = [] if sharded else [
                     buffer for buffer in raw["buffers"] if buffer["kind"] not in {"master", "state"}]
+                buffers = sliced.persistent_buffers if sharded else sliced.buffers
                 layout_plan["buffers"].extend(
-                    asdict(buffer) for rank in sliced.ranks for buffer in sliced.buffers(rank))
+                    asdict(buffer) for rank in sliced.ranks for buffer in buffers(rank))
         return StateDescriptor(kind="tierweave.parameter_store", version=1,
             logical={"parameters": parameters, "optimizer_units": [units[key] for key in sorted(units)]},
             layout=_json_values({"rank": store.rank, "device_type": store.device.type,
@@ -174,7 +176,8 @@ class ParameterStoreState:
         with self.store.lock:
             size = 0
             for entry in self.store.entries.values():
-                size += entry.backing.numel() * entry.backing.element_size()
+                if entry.backing is not None:
+                    size += entry.backing.numel() * entry.backing.element_size()
                 if entry.master is not None:
                     size += entry.master.numel() * entry.master.element_size()
                 size += sum(value.numel() * value.element_size() for value in entry.optimizer_state.values())

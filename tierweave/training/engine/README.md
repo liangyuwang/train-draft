@@ -10,6 +10,7 @@ distributed selection protocol. Start at `train_step()` in [engine.py](engine.py
 | [admission.py](admission.py) | Metadata-only storage signatures and prepared layout guards |
 | [plans.py](plans.py) | Compile requests, unbound template cache and cache records |
 | [communication.py](communication.py) | Capability negotiation, collective setup errors and graph certification |
+| [weight_source.py](weight_source.py) | Export a drained weight version as full weights or borrowed shard views for [handoff](../../orchestration/README.md) |
 | [coalescing.py](coalescing.py) | Typed DP batch bindings and participant agreement |
 
 The private phase/plan/communication method groups share the engine's existing

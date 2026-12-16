@@ -29,8 +29,8 @@ from ...optimizers.units import OptimizerUnitLayout
 from ...optimizers.registry import get_optimizer
 from ...optimizers.runtime import RuntimeOptimizerConfig
 from ...state.layout import BucketLayout, ParameterRegion
-from ...state.sliced import plan_sliced_transfers
-from ...state.snapshots import direct_optimizer_signature
+from ...state.sliced import plan_sliced_transfers, validate_sharded_buckets
+from ...state.snapshots import direct_optimizer_signature, validate_sharded_fields
 from ..contracts import metadata_digest
 from ..tensor_references import TensorReference
 from .contracts import ReplicaCheck, TensorRegion
@@ -174,11 +174,19 @@ def sliced_layouts(ranks):
             state_names[key] = math.state_names
             if "unit_layout" in optimizer:
                 unit_layouts[key] = OptimizerUnitLayout(**optimizer["unit_layout"])
-    sliced = plan_sliced_transfers(buckets, groups, state_names=state_names, unit_layouts=unit_layouts)
+    partition = first["optimizer_slices"].get("weight_partition", "replicated")
+    if partition == "sharded":
+        packed = bool(plan.get("parameter_layouts")) or any(layout.get("packs") for layout in layouts.values())
+        validate_sharded_buckets(buckets, packed=packed)
+    sliced = plan_sliced_transfers(buckets, groups, state_names=state_names, unit_layouts=unit_layouts,
+                                   weight_partition=partition)
     if set(sliced.ranks) != ranks.keys():
         raise ValueError("Checkpoint sliced layout differs from its participants")
-    fields = [buffer for buffer in plan["buffers"] if buffer["kind"] in {"master", "state"}]
-    expected_fields = [asdict(buffer) for rank in sliced.ranks for buffer in sliced.buffers(rank)]
+    fields, buffers = plan["buffers"], sliced.persistent_buffers
+    if partition != "sharded":
+        fields = [buffer for buffer in fields if buffer["kind"] in {"master", "state"}]
+        buffers = sliced.buffers
+    expected_fields = [asdict(buffer) for rank in sliced.ranks for buffer in buffers(rank)]
     if metadata_digest(fields) != metadata_digest(expected_fields):
         raise ValueError("Checkpoint sliced optimizer buffers differ from the planned fields")
     declared = {region.key: (region.shape, bucket.owner_rank) for bucket in buckets for region in bucket.regions}
@@ -221,7 +229,7 @@ def checkpoint_backings(rank_records, ranks, *, step=None):
         state = record["state"]
         entries = ranks[rank][0]
         if (record["descriptor"]["layout"]["rank"] != rank or type(state["rank"]) is not int or state["rank"] != rank
-                or type(state["format_version"]) is not int or state["format_version"] not in (1, 2, 3, 4)
+                or type(state["format_version"]) is not int or state["format_version"] not in (1, 2, 3, 4, 5)
                 or set(state["parameters"]) != set(entries)):
             raise ValueError("Checkpoint weight keys, format or rank differ from the saved descriptor")
         for key, (marker, definition, _) in entries.items():
@@ -231,6 +239,12 @@ def checkpoint_backings(rank_records, ranks, *, step=None):
             if (dtype != definition["dtype"] or type(saved["version"]) is not int or saved["version"] < 0
                     or (step is not None and saved["version"] != step)):
                 raise ValueError(f"Checkpoint compute weight {name!r} differs from its declared version or layout")
+            if state["format_version"] == 5:
+                if step is not None:
+                    raise ValueError("For sharded weights, restore the training store and export its live weight source")
+                if dtype != "float32":
+                    raise ValueError("Sharded weights require FP32 master shards without a backing")
+                continue
             ref = checked_tensor(saved["backing"], rank=rank, shape=region.local_shape, dtype=dtype, label="backing")
             groups.setdefault(marker, {})[ref] = key
     for marker, names in groups.items():
@@ -325,6 +339,9 @@ def validate_source_snapshot(state: Mapping[str, Any], descriptor: Mapping[str, 
     if metadata_digest(state.get("optimizer_slices")) != metadata_digest(slices):
         raise ValueError("Checkpoint sliced optimizer geometry differs from its descriptor")
     expected_version = 4 if slices is not None else 3 if optimizer_plan is not None else (2 if ownership else 1)
+    if slices is not None and slices.get("weight_partition") == "sharded":
+        validate_sharded_fields(state)
+        expected_version = 5
     if state.get("format_version") != expected_version:
         raise ValueError("Checkpoint source snapshot format differs from its layout")
     if metadata_digest(state.get("optimizer_ownership", {})) != metadata_digest(ownership):

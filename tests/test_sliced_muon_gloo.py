@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 
-def _worker(rank, size, rendezvous, directory):
+def _worker(rank, size, rendezvous, directory, sharded):
     import torch
     import torch.distributed as dist
     from tierweave.core import GroupRegistry, GroupSpec, ParallelTopology
@@ -31,12 +31,12 @@ def _worker(rank, size, rendezvous, directory):
         with CheckpointManager(directory, rank=rank, world_size=size, control_group=dist.group.WORLD) as manager:
             for shape, units in cases:
                 with closing(ProcessGroups.create(topology, backend="gloo", warmup=False)) as groups:
-                    _compare(rank, groups, group, shape, units, manager)
+                    _compare(rank, groups, group, shape, units, manager, sharded)
     finally:
         dist.destroy_process_group()
 
 
-def _compare(rank, groups, group, shape, units, manager):
+def _compare(rank, groups, group, shape, units, manager, sharded):
     import torch
     import torch.distributed as dist
     from torch import nn
@@ -78,7 +78,8 @@ def _compare(rank, groups, group, shape, units, manager):
         "reduce_scatter": "torch_all_reduce_slice", "all_gather_into_tensor": "torch_all_gather_concat"}})
     initial = {k: torch.zeros_like(v) if size == 3 else v.detach().clone() for k, v in weights.items()}
     store = ParameterStore.from_plan(layout, specs, initial, rank=rank, device="cpu", communicator=comm,
-        optimizer_partition="sliced", sliced_unit_layouts={} if units is None else {"weight": units})
+        optimizer_partition="sliced", weight_partition="sharded" if sharded else "replicated",
+        sliced_unit_layouts={} if units is None else {"weight": units})
     calls = (Invocation("linear", FunctionalBlock(deepcopy(model).to("meta"), {k: k for k in weights})),)
     with closing(store), TorchBackend("cpu", cpu_workers=2) as backend:
         provider = ParameterStoreState(store, parameter_shards=shards)
@@ -131,7 +132,11 @@ def _compare(rank, groups, group, shape, units, manager):
             width = (sum(w.numel() for w in weights.values()) + size - 1) // size
             for key in layout.parameter_order:
                 weight, entry = weights[key], store.entries[key]
-                torch.testing.assert_close(entry.gpu_weight, weight, atol=2e-6, rtol=5e-5)
+                if sharded:
+                    assert entry.gpu_weight is entry.backing is None
+                    offset, width = 0, (weight.numel() + size - 1) // size
+                else:
+                    torch.testing.assert_close(entry.gpu_weight, weight, atol=2e-6, rtol=5e-5)
                 start = max(0, rank * width - offset)
                 stop = min(weight.numel(), (rank + 1) * width - offset)
                 offset += weight.numel()
@@ -160,9 +165,15 @@ def _compare(rank, groups, group, shape, units, manager):
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
 class SlicedMuonTests(unittest.TestCase):
     def test_aligned_split_and_mixed_recipes_and_changed_world_momentum(self):
+        self._compare(False)
+
+    def test_sharded_weights(self):
+        self._compare(True)
+
+    def _compare(self, sharded):
         import torch.multiprocessing as mp
 
         with TemporaryDirectory() as root:
             for size in (2, 3):
                 init = (Path(root) / f"group-{size}").as_uri()
-                mp.spawn(_worker, args=(size, init, str(Path(root) / "checkpoint")), nprocs=size)
+                mp.spawn(_worker, args=(size, init, str(Path(root) / "checkpoint"), sharded), nprocs=size)

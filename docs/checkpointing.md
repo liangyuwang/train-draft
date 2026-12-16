@@ -255,11 +255,19 @@ optimizer semantics automatically.
 ## Sliced optimizer recovery
 
 The sliced partition for [AdamW](training_sharding.md#sliced-adamw)
-and [Muon](training_sharding.md#sliced-muon) uses store
-snapshot format 4. Each rank saves full compute weights and only its
+and [Muon](training_sharding.md#sliced-muon) with replicated compute weights
+uses store snapshot format 4. Each rank saves full compute weights and only its
 valid master and moment or momentum intervals. The descriptor and snapshot both record
 key order, group ranks, segment width and key-local bounds. Empty intervals
 carry no optimizer tensors. Wire padding never enters the snapshot.
+
+[FSDP](training_sharding.md#single-stage-fsdp) uses format 5. The FP32
+master shard also supplies the committed weight. The snapshot carries
+`backing=None`, valid local fields and their epochs. It excludes gradients
+and padding. A replicated target assembles its compute weight directly
+from the checked master intervals. A sharded target reads just its fields.
+For inference, restore the training store and use [live handoff](../tierweave/orchestration/README.md).
+The offline `open_weights` reader requires saved compute backings.
 
 For Muon, a declared unit layout records its axis and block size. Changing
 either, or switching to whole-matrix math, fails compatibility checks even

@@ -290,7 +290,9 @@ class _ChunkLowerer:
             raise ValueError("The first pipeline stage needs each microbatch input")
         self._copy_payload(f"mb{microbatch}/input", microbatch, "input", dependencies, output_id=task_id)
 
-    def _weights(self, name: str, keys: tuple[str, ...], source: str) -> tuple[str | None, str]:
+    def _weights(
+        self, name: str, keys: tuple[str, ...], source: str, *, retain_until: str | None = None,
+    ) -> tuple[str | None, str]:
         # The working set is the invocation's complete key set, which may span
         # multiple buckets. Weight views keep parameter identity and shape;
         # bucket layout only changes their backing storage and transfer slots.
@@ -300,7 +302,7 @@ class _ChunkLowerer:
             # One invocation slot. Wait for its inputs and actual retirement
             # of the previous reader and any gradient transfers.
             dependencies.extend((source, *self.rank_context.operation_releases[-1:]))
-            return None, sharded.acquire(self._add, name, keys, dependencies, self.store, self._version)
+            return None, sharded.acquire(self._add, name, keys, dependencies, self.store, self._version, retain_until)
         if len(self.rank_context.operation_releases) >= self.rank_context.prefetch_depth:
             dependencies.append(self.rank_context.operation_releases[-self.rank_context.prefetch_depth])
         retained = self.rank_context.retained_keys
@@ -377,7 +379,9 @@ class _ChunkLowerer:
         for index, call in enumerate(self.invocations):
             name = f"mb{microbatch}/f{index}"
             source = input_id if index == 0 else records[-1]
-            staged, loaded = self._weights(name, call.block.parameter_keys, source)
+            retain_until = (f"{self.prefix}/mb{microbatch}/b{index}/release"
+                            if self.rank_context.sharded is not None and call.activation_policy == "retain" else None)
+            staged, loaded = self._weights(name, call.block.parameter_keys, source, retain_until=retain_until)
 
             def forward(ctx: TaskContext, block=call.block, src=source, load=loaded, first=index == 0,
                         declared=call.plan.contract("forward") is not None) -> Any:
@@ -482,6 +486,9 @@ class _ChunkLowerer:
                 return [input_gradient, packet.gradients]
 
             deps = (loaded, record, upstream,
+                    # A retained reader skips the gather that normally gates
+                    # reuse of the previous backward's full gradient slot.
+                    *(self.rank_context.operation_releases[-1:] if retained and sharded is not None else ()),
                     *((reserved,) if reserved is not None else ()),
                     *(dependencies if index == len(self.invocations) - 1 else ()))
             # The final producer already returns the stage's input gradient.
@@ -530,10 +537,15 @@ class _ChunkLowerer:
                     # saved-state release before reader release, including on
                     # failure: publication must not pass a failed record cleanup.
                     ctx.get(rid).release()
-                    self.store.release_weights(ctx.get(load))
+                    if sharded is not None:
+                        self.store.release_weights(ctx.get(load), ctx=ctx)
+                    else:
+                        self.store.release_weights(ctx.get(load))
 
                 reader_release = self._add(f"{name}/release", Lane.CPU,
-                    release_retained, (record, computed, loaded), priority=20)
+                    release_retained, (record, computed, loaded, *reductions.values()), priority=20)
+                if sharded is not None:
+                    self.rank_context.operation_releases.append(reader_release)
                 self.cleanup.append(reader_release)
                 self._microbatch_cleanup.setdefault(microbatch, []).append(reader_release)
                 self.retained_reader_releases.append(reader_release)

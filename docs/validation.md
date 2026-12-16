@@ -1,5 +1,30 @@
 # Validation boundaries
 
+## Stage 5b sharded recovery
+
+Four disjoint unittest batches covered all 359 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,237 tests, 3,186 passed and 51 were skipped.
+
+A follow-up run passed all 15 FSDP checkpoint and preview tests after
+tightening source descriptor admission, including one additional test.
+
+On 2026-12-16 the [AdamW resume test](../tests/test_sliced_checkpoint_gloo.py)
+matched an uninterrupted third update exactly at DP=2. At DP=3 each rank
+restored five FP32 elements in three fields under a 60-byte staging cap.
+The larger DP=2 source stored 96 bytes. The same checkpoint restored to
+one whole owner and replicated compute with CPU moments. [Muon](../tests/test_sliced_muon_gloo.py)
+also resumed across a changed head boundary. The [format checks](../tests/test_fsdp_checkpoint_validation.py)
+exercise empty targets, invalid intervals and unexpected fields.
+
+[Shared parameters](../tests/test_fsdp_reuse_gloo.py) matched AdamW across
+two microbatches with recomputation, mixed lifetimes and retained calls.
+[Four CPU/Gloo ranks](../tests/test_fsdp_handoff.py) transferred a committed
+matrix to new row partitions, rejected stale versions and retried after a
+receiver failure. The CPU wire allocation stayed within 8 bytes per rank,
+zero on the empty sender. These staging figures exclude destination stores,
+metadata, allocator and DCP decode scratch. GPU lifetime and peak memory
+remain unmeasured.
+
 ## Stage 5a single-stage FSDP
 
 Four disjoint unittest batches covered all 356 test modules on macOS arm64

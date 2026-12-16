@@ -242,7 +242,6 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         if sliced is not None and sliced.weight_partition == "sharded":
             if self._pipeline_layout.logical_stages != 1:
                 raise ValueError("FSDP requires a single logical stage without PP or VPP")
-            self._validate_sharded_policy(self.invocations)
         self.parameter_groups = MappingProxyType(dict(parameter_groups or {}))
         self._owned_parameter_groups = self.parameter_groups
         self._parameter_groups_signature = tuple(self.parameter_groups.items())
@@ -346,7 +345,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         retained_bytes = self._retained_weight_bytes()
         if (self.config.max_retained_bytes is not None
                 and retained_bytes > self.config.max_retained_bytes):
-            raise ValueError("Retained streamed weights exceed max_retained_bytes before activation storage")
+            source = "sharded" if sliced is not None and sliced.weight_partition == "sharded" else "streamed"
+            raise ValueError(f"Retained {source} weights exceed max_retained_bytes before activation storage")
         if hasattr(store, "_install_buffer_plan"):
             store._install_buffer_plan(self._prepared_buffer_plan(), self.retained_keys)
         elif hasattr(store, "configure_slots"):

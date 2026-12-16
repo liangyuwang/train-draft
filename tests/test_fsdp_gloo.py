@@ -84,9 +84,6 @@ def _compare(rank, group, groups, shape, explicit, mismatch):
             return (output - target).square().sum()
 
         check_storage()
-        retain = FunctionalBlock(deepcopy(layer).to("meta"), {"weight": "w"}, activation_policy="retain")
-        with unittest.TestCase().assertRaisesRegex(ValueError, "recompute"):
-            engine.register_phase("unsafe", invocations=(Invocation("linear", retain),))
         if mismatch:
             # Identical collective shapes alone cannot certify which model operation uses them.
             engine.register_phase("mismatch", (Invocation(f"call{rank}", call.block),))

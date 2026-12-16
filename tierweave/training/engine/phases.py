@@ -98,10 +98,6 @@ class _PhaseOperations:
                 getattr(self.store, "parameter_layouts", ()),
                 getattr(getattr(self.store, "weights", None), "parameter_layouts", ()))
 
-    def _validate_sharded_policy(self, calls: Sequence[Invocation]) -> None:
-        if any(call.activation_policy != "recompute" for call in calls):
-            raise ValueError("FSDP immediate release requires recompute for every invocation")
-
     def register_phase(
         self, name: str, invocations: Sequence[Invocation] | None = None, *,
         config: EngineConfig | None = None,
@@ -135,9 +131,6 @@ class _PhaseOperations:
             calls, {key: entry.spec for key, entry in self.store.entries.items()}, rank=self.store.rank,
             optimizer_shards=self._optimizer_shards,
         )
-        sliced = getattr(self.store, "sliced_plan", None)
-        if sliced is not None and sliced.weight_partition == "sharded":
-            self._validate_sharded_policy(calls)
         self._validate_parameter_layouts(calls)
         self._validate_parameter_replication(calls)
         selected_config = self.config if config is None else config
@@ -227,6 +220,8 @@ class _PhaseOperations:
             buckets=self.buckets, rank=self.store.rank, prefetch_depth=selected.config.prefetch_depth,
             optimizer_window=selected.config.optimizer_window,
             invocation_keys=tuple(call.block.parameter_keys for call in selected.invocations),
+            retained_invocations=frozenset(i for i, call in enumerate(selected.invocations)
+                                           if call.activation_policy == "retain"),
             max_pinned_bytes=self.store.pool.capacity_bytes,
             installed_work=(self._prepared_buffer_plan().optimizer_work if phase != "default" else None),
             retained_keys=self.retained_keys, grad_transfer_window=selected.config.grad_transfer_window,
@@ -240,8 +235,9 @@ class _PhaseOperations:
         return result
 
     def _retained_weight_bytes(self, *, phase: str = "default") -> int:
-        retained_slot = self._prepared_buffer_plan(phase=phase).layouts[1].get("retained_weights")
-        return 0 if retained_slot is None else buffer_slot_bytes({"retained_weights": retained_slot})
+        device = self._prepared_buffer_plan(phase=phase).layouts[1]
+        return buffer_slot_bytes({key: device[key] for key in ("retained_weights", "sharded_retained_weights")
+                                  if key in device})
 
     def retained_memory(self, microbatches: int, *, phase: str = "default") -> dict[str, Any]:
         """Declared saved-forward storage plus exact cached-weight capacity.

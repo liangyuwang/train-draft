@@ -734,7 +734,8 @@ def _resource_metadata(
             report["copy_policy"] = {
                 "weight": "gather each key from the committed master shards and release after its reader",
                 "gradient": "sum each contribution by reduce-scatter and accumulate only valid owner intervals",
-                "optimizer_units": "valid flat intervals with per-key AdamW settings",
+                "optimizer_units": ("valid flat intervals with complete Muon matrices"
+                                    if plan.muon_keys else "valid flat intervals with per-key AdamW settings"),
                 "commit": "advance local shards without gathering a full replica",
             }
             return report
@@ -973,8 +974,10 @@ def compile_training_preview(
     }
     if sharded:
         metadata["weight_partition"] = weight_partition
+        retained = tuple(call.id for call in description.ranks[0].invocations if call.activation_policy == "retain")
         metadata["fsdp"] = {
             "weight_source": "master", "release": "after_use", "prefetch": False,
+            "retained_through_backward": retained,
             "keys": {t.keys[0]: {
                 "group": t.group, "rank_order": t.ranks, "elements_per_owner": t.width,
                 "valid_elements_per_owner": tuple(t.sliced.valid_numel(rank) for rank in t.ranks),

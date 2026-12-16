@@ -13,7 +13,7 @@ from tierweave.training.planning import plan_bucket_layout
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
 class FSDPStateTests(unittest.TestCase):
-    def store(self, rank=0, lengths=(3, 3)):
+    def store(self, rank=0, lengths=(3, 3), *, values=None):
         import torch
 
         fields = dict(dtype="float32", master_weight_residency="device", optimizer_state_residency="device")
@@ -22,11 +22,25 @@ class FSDPStateTests(unittest.TestCase):
         plan = plan_bucket_layout(params, (GroupSpec("copies", "replica", (0, 1)),), rank_stages={0: 0, 1: 0})
         specs = {p.key: ParameterSpec(p.key, optimizer=OptimizerConfig(kind="adamw"), **fields) for p in params}
         initial = {p.key: torch.arange(p.numel, dtype=torch.float32).reshape(p.shape) for p in params}
-        store = ParameterStore.from_plan(plan, specs, initial, rank=rank, device="cpu",
-                                         optimizer_partition="sliced", weight_partition="sharded")
+        store = ParameterStore.from_plan(plan, specs, initial if values is None else values, rank=rank, device="cpu",
+            optimizer_partition="sliced", weight_partition="sharded",
+            initial_value_layout="full" if values is None else "owned")
         store.configure_slots(1, 1, invocation_keys=(tuple(specs),))
         store.begin_step(0)
         return store
+
+    def test_owned_input_is_flat_and_excludes_padding(self):
+        import torch
+
+        inputs = {"w0": torch.tensor([7.]), "w1": torch.empty(0)}
+        with closing(self.store(1, (3, 1), values=inputs)) as store:
+            inputs["w0"].zero_()
+            torch.testing.assert_close(store.entries["w0"].master, torch.tensor([7.]))
+            self.assertIsNone(store.entries["w1"].master)
+            self.assertEqual(store.entries["w1"].logical_shape, (1, 1))
+        for key, wrong in (("w1", torch.zeros(1)), ("w0", torch.zeros(1, 1)), ("w0", torch.zeros(3))):
+            with self.assertRaisesRegex(ValueError, "matching floating CPU tensor"):
+                self.store(1, (3, 1), values={**inputs, key: wrong})
 
     def test_each_key_has_independent_cuts_and_rebinding_is_rejected(self):
         import torch

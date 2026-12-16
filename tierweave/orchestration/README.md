@@ -5,6 +5,13 @@ caller-owned PyTorch process group. The binding exchanges local weight layouts
 once, plans source-to-target rectangles and prepares a matched P2P schedule.
 Each publication delivers an independent compute-weight store on every target.
 
+For [FSDP](../../docs/training_sharding.md#single-stage-fsdp), the training
+endpoint maps committed master intervals to rectangular views. It holds
+readers during the transfer, including for empty participants. Keep the
+source drained and specify canonical identities for renamed shards.
+`link.host_staging_bytes` counts the CPU wire buffer only. Destination
+storage, backend allocations and control metadata have separate costs.
+
 ```python
 from tierweave import inference, training
 from tierweave.orchestration import weight_handoff

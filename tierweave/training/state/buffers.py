@@ -25,6 +25,7 @@ TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
     "optimizer_transform_in", "optimizer_transform_out",
     GROUPED_TRANSFORM_INPUT, f"{GROUPED_TRANSFORM}_out",
     "optimizer_task_compute", "sliced_optimizer_units", "sharded_weights", "sharded_gradients",
+    "sharded_retained_weights",
 })
 
 
@@ -135,6 +136,7 @@ def buffer_slot_layouts(
     optimizer_task_keys: Sequence[str] = (),
     optimizer_task_plan: Any = None,
     sliced_plan: SlicedPlan | None = None,
+    retained_invocations: frozenset[int] = frozenset(),
 ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
     """Parameter values are (numel, compute dtype, residency, owner state names).
 
@@ -344,13 +346,18 @@ def buffer_slot_layouts(
     if gradient_receives:
         host["gradients"] = (gradient_receives, grad_transfer_window)
     if sliced_plan is not None and sliced_plan.weight_partition == "sharded":
-        # Recompute keeps the gathered weights through backward. The reduced
-        # gradient shard and any backend clone are communication resources.
-        peak = max((sum(item.width * len(item.ranks) for item in map(sliced_plan.for_key, keys))
-                    for keys in calls), default=0)
-        if peak:
-            device["sharded_weights"] = ({"float32": peak}, 1)
-            device["sharded_gradients"] = ({"float32": peak}, 1)
+        # A retained invocation owns its forward lease through backward.
+        # Count repeated keys once per lease, including their wire padding.
+        sizes = tuple(sum(item.width * len(item.ranks) for item in map(sliced_plan.for_key, keys))
+                      for keys in calls)
+        retained = sum(sizes[i] for i in retained_invocations)
+        transient = max((n for i, n in enumerate(sizes) if i not in retained_invocations), default=0)
+        if retained:
+            device["sharded_retained_weights"] = ({"float32": retained}, 1)
+        if transient:
+            device["sharded_weights"] = ({"float32": transient}, 1)
+        if any(sizes):
+            device["sharded_gradients"] = ({"float32": max(sizes)}, 1)
     valid = sliced_plan.valid_numel(rank) if sliced_plan is not None else 0
     if valid:
         # One update across local chunks. Copies in opposite directions

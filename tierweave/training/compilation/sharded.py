@@ -52,7 +52,7 @@ class ShardedWeights:
         self.transfers = {item.keys[0]: item for item in transfers}
         self.uses: list[WeightUse] = []
 
-    def acquire(self, add, name, keys, dependencies, store, version):
+    def acquire(self, add, name, keys, dependencies, store, version, retain_until):
         gathers = {}
         for key in keys:
             task = add(f"{name}/gather/{key}", Lane.AUX_COMPUTE, _unbound, dependencies)
@@ -61,7 +61,7 @@ class ShardedWeights:
 
         def acquire(ctx):
             tensors = {key: ctx.get(task) for key, task in gathers.items()}
-            return store.acquire_sharded_weights(tensors, version(ctx), ctx)
+            return store.acquire_sharded_weights(tensors, version(ctx), ctx, retain_until=retain_until)
 
         return add(f"{name}/load", Lane.AUX_COMPUTE, acquire, tuple(gathers.values()) or dependencies)
 

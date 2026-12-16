@@ -222,6 +222,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         optimizer_partition: str = "bucket",
         sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
         weight_partition: str = "replicated",
+        initial_value_layout: str = "full",
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
@@ -229,6 +230,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
         contiguous valid ranges of FP32 optimizer fields across the replica group.
         With weight_partition="sharded" each key has its own cuts. Its local
         master is also its committed compute shard, without a full mirror.
+        initial_value_layout="owned" accepts just the valid flat CPU elements
+        per sharded key, including a zero-length vector for an empty owner.
         For Muon, sliced_unit_layouts names independent row or column units by
         storage key. A missing key uses its entire local matrix.
         Initial FP32 masters are copied from the original CPU values, never
@@ -315,6 +318,9 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
             store._sliced_plan = plan_optimizer_partition(optimizer_partition, plan,
                 sliced_unit_layouts=sliced_unit_layouts, weight_partition=weight_partition)
             sharded = weight_partition == "sharded"
+            owned = initial_value_layout == "owned"
+            if initial_value_layout not in ("full", "owned") or (owned and not sharded):
+                raise ValueError("initial_value_layout must be 'full' or, for sharded weights, 'owned'")
             sliced = store.sliced_plan
             if sliced is not None:
                 if rank not in sliced.ranks:
@@ -391,8 +397,12 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
                     raise ValueError("Parameter specification identity differs from its map key")
                 if sliced is not None:
                     sliced.validate_config(key, spec.optimizer)
+                shape = region.shape
+                if owned:
+                    part = sliced.local_region(rank, key)
+                    shape = (0 if part is None else part.numel,)
                 if (not isinstance(initial, torch.Tensor) or initial.device.type != "cpu"
-                        or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
+                        or not initial.is_floating_point() or tuple(initial.shape) != shape):
                     raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
                 if not _matches_placement(spec, bucket):
                     raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
@@ -402,7 +412,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
                         raise ValueError(f"Optimizer task configuration differs from its parameter: {key}")
                     expected_states = set()
                 else:
-                    math_plan = store._optimizer_plan(spec, tuple(initial.shape))
+                    math_plan = store._optimizer_plan(spec, region.shape)
                     expected_states = set(math_plan.state_names)
                 declared = declared_parameters[key]
                 if set(declared.state_names) != expected_states:
@@ -528,7 +538,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
                     if part is not None:
                         master = store._sliced_master.narrow(0, part.offset, part.numel)
                         source = initial if sharded else backing
-                        master.copy_(source.reshape(-1).narrow(0, part.start, part.numel))
+                        master.copy_(source.reshape(-1).narrow(0, 0 if owned else part.start, part.numel))
                         states = states_by_key[key]
                         store._owner_reduced_gradients[key] = (gradient if sharded else
                             gradient.view(-1).narrow(0, part.start, part.numel))
@@ -543,7 +553,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
                         get_optimizer(spec.optimizer).initialize_state_(master, states, spec.optimizer)
                 store.weights.entries[key] = weight
                 store.entries[key] = ParameterEntry(spec, weight, gradient, master, states,
-                                                    _logical_shape=tuple(initial.shape) if sharded else None)
+                                                    _logical_shape=plan.region(key, "backing")[1].shape if sharded else None)
                 store.entries[key].bind_structure_guard(store._state_structure_changed)
                 if sharded or (sliced is not None and master is not None):
                     store._sliced_storage[key] = store._sliced_identity(store.entries[key])
@@ -1025,10 +1035,11 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _Sha
                     raise RuntimeError(f"Cannot read {key} while a new publication is pending")
             return self.weights.acquire_weights(keys, version)
 
-    def release_weights(self, lease: WeightLease) -> None:
-        self.weights.release_weights(lease)
+    def release_weights(self, lease: WeightLease, *, ctx: TaskContext | None = None) -> None:
         if self.weight_partition == "sharded":
-            self._retire_sharded_lease(lease)
+            self._retire_sharded_lease(lease, ctx)
+        else:
+            self.weights.release_weights(lease)
 
     def stage_retained_weights(self, version: int) -> WeightStaging:
         with profile_lock(self.lock, "weights.store"):

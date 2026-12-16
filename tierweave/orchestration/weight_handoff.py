@@ -5,7 +5,8 @@ are borrowed. The caller owns the training-step boundary and rollout schedule.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections.abc import Iterable
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any, Callable, Mapping
@@ -22,10 +23,19 @@ from ._transfer_plan import compile_batches
 
 
 @dataclass(frozen=True)
+class WeightViews:
+    """Local slot schemas and a lease on one committed generation of tensor views."""
+
+    device: Any
+    entries: Mapping[str, tuple[tuple[int, ...], str]]
+    export_weights: Callable[[Iterable[str], int], AbstractContextManager[Mapping[str, Any]]]
+
+
+@dataclass(frozen=True)
 class Source:
     """Compute-weight slots in one local store. Equivalent mappings declare replicas."""
 
-    store: WeightStore
+    store: WeightStore | WeightViews
     layout: Layout
 
 
@@ -92,7 +102,10 @@ def _local_slots(endpoint):
                 slots[slot.key] = (shard.local_shape, tensor.dtype)
     if len(participants) > 1:
         raise ValueError("Each endpoint must declare only its own participant's slots")
-    if isinstance(endpoint, Source):
+    if isinstance(endpoint, Source) and isinstance(endpoint.store, WeightViews):
+        if not callable(endpoint.store.export_weights) or slots != endpoint.store.entries:
+            raise ValueError("Source weight views must match the local layout and provide an export lease")
+    elif isinstance(endpoint, Source):
         if not isinstance(endpoint.store, WeightStore):
             raise TypeError("Source requires a WeightStore")
         for key, (shape, dtype) in slots.items():
@@ -160,6 +173,13 @@ class _Link:
     def staging_bytes(self) -> int:
         """Bytes of wire scratch this rank needs per publication."""
         return self._staging_bytes
+
+    @property
+    def host_staging_bytes(self) -> int:
+        """Peak host wire payload, excluding target storage, control data and backend allocations."""
+        import torch
+
+        return self._staging_bytes if torch.device(self._placement.wire_device).type == "cpu" else 0
 
     def publish(self, *, version: int) -> None:
         """Publish a completed training step. Returns after all destinations commit."""
@@ -299,4 +319,4 @@ def bind(*, group, endpoint: Source | Target | Callable[[], Source | Target], co
     return _Link(data, control, endpoint, placement, slots, batches, capacity)
 
 
-__all__ = ("Source", "Target", "PublishedWeights", "HandoffError", "bind")
+__all__ = ("Source", "WeightViews", "Target", "PublishedWeights", "HandoffError", "bind")

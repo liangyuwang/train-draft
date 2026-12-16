@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 from ...runtime.weights import Residency
 from ..optimizers import get_optimizer
+from ..optimizers.runtime import logical_shape
 
 
 def _tensor_fingerprint(tensor: Any) -> tuple[Any, ...]:
@@ -32,12 +33,21 @@ def direct_optimizer_signature(config, shape, unit_layout=None):
     return signature if unit_layout is None else ("sliced_units", unit_layout.signature, signature)
 
 
+def validate_sharded_fields(checkpoint: Mapping[str, Any]) -> None:
+    """Use one exact v5 payload schema for in-place and changed-layout restores."""
+    if (checkpoint.keys() != {"format_version", "rank", "optimizer_slices", "parameters"}
+            or not isinstance(checkpoint["parameters"], Mapping)):
+        raise ValueError("Invalid sharded checkpoint fields")
+    for key, saved in checkpoint["parameters"].items():
+        if (not isinstance(saved, Mapping)
+                or saved.keys() != {"owner_rank", "optimizer", "optimizer_plan_signature", "version",
+                                    "optimizer_step", "backing", "master", "optimizer_state"}
+                or type(saved["owner_rank"]) is not int or saved["backing"] is not None):
+            raise ValueError(f"Invalid sharded checkpoint fields for {key}")
+
+
 class _StateSnapshots:
     """Private implementation fragment sharing the authoritative store state."""
-
-    def _require_replicated_snapshot(self) -> None:
-        if getattr(self, "weight_partition", None) == "sharded":
-            raise ValueError("FSDP shards require a shard-aware checkpoint")
 
     def _checkpoint_optimizer_ownership(self) -> dict[str, Any]:
         """Global state-copy identities for local parameters, without native handles."""
@@ -50,7 +60,7 @@ class _StateSnapshots:
 
     def _snapshot_format(self, ownership: Mapping[str, Any]) -> int:
         if self.sliced_plan is not None:
-            return 4
+            return 5 if self.weight_partition == "sharded" else 4
         return 3 if self.optimizer_plan is not None else (2 if ownership else 1)
 
     def _parameter_optimizer_signature(self, key: str) -> Any:
@@ -60,7 +70,7 @@ class _StateSnapshots:
                                    for task in self.optimizer_plan.tasks_by_key[key]))
         sliced = self.sliced_plan
         layout = None if sliced is None else sliced.unit_layouts.get(key)
-        return direct_optimizer_signature(entry.spec.optimizer, tuple(entry.backing.shape), layout)
+        return direct_optimizer_signature(entry.spec.optimizer, logical_shape(entry), layout)
 
     def _checkpoint_task_states(self) -> dict[str, Any]:
         return {
@@ -108,7 +118,6 @@ class _StateSnapshots:
         Device-resident authoritative components are copied synchronously to
         CPU here. Training must already be drained before checkpointing starts.
         """
-        self._require_replicated_snapshot()
         with self.lock:
             self.weights.require_drained()
             self._validate_storage_bindings()
@@ -138,9 +147,11 @@ class _StateSnapshots:
                         if (entry.version != state.version or
                                 (shard.owner_rank == self.rank and entry.optimizer_step != state.optimizer_step)):
                             raise RuntimeError("Checkpoint optimizer task state has an unpublished training version")
-            # Host mirrors are materialized only at this explicit drained
-            # snapshot boundary, never as a side effect of a weight read.
-            self.weights.materialize_backing()
+            # The committed sharded weight is already stored as the master.
+            # Only replicas have a full host mirror to refresh here.
+            sharded = self.weight_partition == "sharded"
+            if not sharded:
+                self.weights.materialize_backing()
             return {
                 "format_version": self._snapshot_format(ownership),
                 **({"optimizer_slices": sliced.optimizer_slices(self.rank)} if sliced is not None else {}),
@@ -155,7 +166,7 @@ class _StateSnapshots:
                         "optimizer_plan_signature": self._parameter_optimizer_signature(key),
                         "version": entry.version,
                         "optimizer_step": entry.optimizer_step,
-                        "backing": entry.backing.detach().to(device="cpu", copy=True),
+                        "backing": None if sharded else entry.backing.detach().to(device="cpu", copy=True),
                         "master": entry.master.detach().to(device="cpu", copy=True) if entry.master is not None else None,
                         "optimizer_state": {name: value.detach().to(device="cpu", copy=True)
                                             for name, value in entry.optimizer_state.items()},
@@ -217,7 +228,9 @@ class _StateSnapshots:
     ) -> Mapping[str, Any]:
         """Validate snapshot schema and replica agreement without restoring it."""
         parameters, failure, fingerprints, optimizer_records, policy = {}, None, {}, {}, None
-        replicas = self._checkpoint_replicas
+        # Shard owners still agree on recipes, versions and valid steps,
+        # but their disjoint tensor payloads have no replicas to fingerprint.
+        replicas = {} if self.weight_partition == "sharded" else self._checkpoint_replicas
         sliced = self.sliced_plan
         plan_signature = None
         collective = collective and self._checkpoint_uses_collectives()
@@ -230,12 +243,14 @@ class _StateSnapshots:
             if collective and sliced is not None:
                 # The physical plan is global. Optimizer settings are local
                 # to a transfer and can differ across PP stages.
-                plan_signature = ("sliced", self.layout_plan.signature)
+                plan_signature = ("sliced", sliced.weight_partition, self.layout_plan.signature)
                 for transfer in sliced.for_rank(self.rank):
                     fields = [(key, parameters[key]["optimizer_plan_signature"], parameters[key]["optimizer"])
                               for bucket in transfer.buckets for key in bucket.keys]
                     encoded = json.dumps(fields, sort_keys=True).encode()
-                    optimizer_records[transfer.stage, transfer.group] = hashlib.sha256(encoded).digest()
+                    # The first key is unique even when a single stage and
+                    # group has a separate transfer for each weight.
+                    optimizer_records[transfer.buckets[0].keys[0]] = hashlib.sha256(encoded).digest()
             for task_id, saved in (snapshot.get("optimizer_tasks", {}).items() if collective else ()):
                 optimizer_records[task_id] = (saved["version"], saved["optimizer_step"], tuple(
                     (name, _tensor_fingerprint(value)) for name, value in sorted(saved["states"].items()))
@@ -280,7 +295,7 @@ class _StateSnapshots:
                 if len(set(versions.values())) != 1:
                     raise ValueError("Snapshot sliced optimizer versions disagree across pipeline stages")
                 for transfer in sliced.transfers:
-                    marker = transfer.stage, transfer.group
+                    marker = transfer.buckets[0].keys[0]
                     recipes = [packets[rank][3].get(marker) for rank in transfer.ranks]
                     if recipes[0] is None or any(recipe != recipes[0] for recipe in recipes[1:]):
                         raise ValueError(f"Snapshot sliced optimizer recipes disagree for {marker}")
@@ -337,8 +352,9 @@ class _StateSnapshots:
         Replicated optimizer layouts use schema v2 with explicit shard
         memberships and owner identities.
         Distributed optimizer tasks use v3, including full host states and the
-        exact task/transport plan. Sliced AdamW uses v4 with valid key-local
-        intervals and no padding. Legacy layouts retain the v1 schema.
+        exact task/transport plan. Sliced optimizer fields use v4 with valid
+        key-local intervals. Sharded weights use v5 with the master as their
+        sole weight payload. Legacy layouts retain the v1 schema.
         ``replica_validation="off"`` permits different replica tensor values
         while retaining all structure, version and optimizer-step checks.
         """
@@ -347,10 +363,12 @@ class _StateSnapshots:
         with self.lock, torch.no_grad():
             parameters = self._validated_snapshot(checkpoint, collective=True,
                                                   replica_validation=replica_validation)
-            self.weights.restore_many({
-                key: (saved["backing"], saved["version"]) for key, saved in parameters.items()
-                if key not in self._gradient_arenas
-            })
+            sharded = self.weight_partition == "sharded"
+            if not sharded:
+                self.weights.restore_many({
+                    key: (saved["backing"], saved["version"]) for key, saved in parameters.items()
+                    if key not in self._gradient_arenas
+                })
             for key in self._gradient_arenas:
                 if self.layout_plan.region(key, "backing")[0].cpu_location(self.rank) == self.rank:
                     self.entries[key].backing.copy_(parameters[key]["backing"])
@@ -360,6 +378,8 @@ class _StateSnapshots:
                     entry.master.copy_(saved["master"])
                 for name, tensor in entry.optimizer_state.items():
                     tensor.copy_(saved["optimizer_state"][name])
+                if sharded:
+                    entry.version = entry.gpu_version = saved["version"]
                 entry.master_version = (0 if self.sliced_plan is not None and entry.master is None
                                         else saved["version"])
                 entry.optimizer_step = saved["optimizer_step"]
@@ -399,7 +419,6 @@ class _StateSnapshots:
     def _validate_checkpoint(self, checkpoint: Mapping[str, Any]) -> Mapping[str, Any]:
         import torch
 
-        self._require_replicated_snapshot()
         self.weights.require_drained()
         self._validate_storage_bindings()
         self._require_optimizer_tasks_drained()
@@ -410,6 +429,9 @@ class _StateSnapshots:
                 or checkpoint.get("rank") != self.rank):
             raise ValueError("Checkpoint format or rank does not match")
         sliced = self.sliced_plan
+        sharded = self.weight_partition == "sharded"
+        if sharded:
+            validate_sharded_fields(checkpoint)
         if sliced is not None or "optimizer_slices" in checkpoint:
             # JSON distinguishes booleans and floating point values from
             # integer coordinates, unlike ordinary Python sequence equality.
@@ -421,7 +443,7 @@ class _StateSnapshots:
         if checkpoint.get("optimizer_ownership", {}) != ownership:
             raise ValueError("Checkpoint optimizer shard groups or owners changed")
         parameters = checkpoint.get("parameters", {})
-        if set(parameters) != set(self.entries):
+        if not isinstance(parameters, Mapping) or set(parameters) != set(self.entries):
             raise ValueError("Checkpoint parameter identities do not match")
         # Validate everything before changing any authoritative state.
         for key, entry in self.entries.items():
@@ -447,7 +469,7 @@ class _StateSnapshots:
                 raise ValueError("Optimizer steps must be nonnegative integers")
             if sliced is not None and saved["optimizer_step"] > (saved["version"] if entry.master is not None else 0):
                 raise ValueError(f"Invalid sliced optimizer step for {key}")
-            tensors = [(saved["backing"], entry.backing)]
+            tensors = [] if sharded else [(saved["backing"], entry.backing)]
             if (saved["master"] is None) != (entry.master is None):
                 raise ValueError(f"Master state ownership mismatch for {key}")
             if entry.master is not None:
