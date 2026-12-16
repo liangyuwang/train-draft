@@ -13,7 +13,7 @@ def broadcast(bound, tensor, *, src, async_op=False):
     return bound.dist.broadcast(tensor, src=src, group=bound.group, async_op=async_op)
 
 
-register("torch_broadcast", "broadcast", broadcast, coalescing=True)
+TORCH_BROADCAST = register("torch_broadcast", "broadcast", broadcast, coalescing=True)
 
 
 @comparison("broadcast", rows=8, columns=16, dtype="float32", root=0, async_op=False)

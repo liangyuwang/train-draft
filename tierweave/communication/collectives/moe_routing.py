@@ -119,6 +119,40 @@ class BoundDeepEPRouting:
                 "ownership": "borrowed"}
 
 
+def validate_deep_ep_buffer(buffer: Any, group: Any, *, max_tokens_per_rank: int,
+                            hidden_size: int, top_k: int, allow_implicit_world: bool = False) -> Any:
+    """Check a borrowed BF16 EPBuffer once and return the native index dtype.
+
+    Standalone routing accepts the default world alias. A model and its
+    training adapter require the exact group handle for their lifetime.
+    """
+    try:
+        import deep_ep
+    except ImportError as error:
+        raise ImportError("Install the reviewed external DeepEP V2.6 build; "
+                          "see docs/component_backends.md") from error
+    if not hasattr(deep_ep, "EPBuffer") or not isinstance(buffer, deep_ep.EPBuffer):
+        raise TypeError("buffer must be a caller-owned DeepEP V2.6 EPBuffer")
+    handle = buffer.group
+    if handle is None and allow_implicit_world:
+        import torch.distributed as dist
+
+        handle = dist.group.WORLD
+    if handle is not group or getattr(buffer, "runtime", None) is None:
+        raise ValueError("EPBuffer must be live and bound to the supplied process group")
+    try:
+        minimum = buffer.get_buffer_size_hint(
+            group, max_tokens_per_rank, hidden_size, num_topk=top_k, use_fp8_dispatch=False,
+            allow_hybrid_mode=buffer.allow_hybrid_mode, allow_multiple_reduction=buffer.allow_multiple_reduction,
+        )
+    except (ImportError, TypeError, ValueError) as error:
+        # A failed native query cannot establish that the buffer is too small.
+        raise RuntimeError("DeepEP failed to determine the required BF16 buffer capacity") from error
+    if buffer.num_bytes < minimum:
+        raise ValueError("EPBuffer capacity is smaller than the configured BF16 routing requirement")
+    return deep_ep.topk_idx_t
+
+
 def bind_deep_ep(buffer: Any, *, group_spec: GroupSpec, num_experts: int,
                  max_tokens_per_rank: int, expert_alignment: int,
                  implementations: Mapping[str, str] | None = None) -> BoundDeepEPRouting:
@@ -302,29 +336,20 @@ def _routing_inputs(operation, *, rows, columns, dtype, experts_per_rank, top_k,
 
     def prepare(ctx):
         import torch
-        import torch.distributed as dist
 
         buffer = ctx.buffer
         if buffer is None:
             return "Expanded routing requires a caller-owned DeepEP EPBuffer"
         try:
-            import deep_ep
-        except ImportError:
-            return "Expanded routing requires DeepEP V2.6"
-        if (not hasattr(deep_ep, "EPBuffer") or not isinstance(buffer, deep_ep.EPBuffer)
-                or (dist.group.WORLD if buffer.group is None else buffer.group) is not ctx.group
-                or getattr(buffer, "runtime", None) is None):
-            return "Expected a live EPBuffer bound to the measurement group"
-        minimum = buffer.get_buffer_size_hint(ctx.group, rows, columns, num_topk=top_k, use_fp8_dispatch=False,
-                                              allow_hybrid_mode=buffer.allow_hybrid_mode,
-                                              allow_multiple_reduction=buffer.allow_multiple_reduction)
-        if buffer.num_bytes < minimum:
-            return "EPBuffer is smaller than the declared routing payload"
+            index_dtype = validate_deep_ep_buffer(buffer, ctx.group, max_tokens_per_rank=rows,
+                                                  hidden_size=columns, top_k=top_k, allow_implicit_world=True)
+        except (ImportError, TypeError, ValueError) as error:
+            return str(error)
         bound = bind_deep_ep(buffer, group_spec=ctx.spec, num_experts=experts_per_rank * ctx.size,
                             max_tokens_per_rank=rows, expert_alignment=expert_alignment,
                             implementations={operation: ctx.name})
         ids, weights, local = routes(ctx)
-        indices = ctx.track(ids[own(ctx)].to(deep_ep.topk_idx_t))
+        indices = ctx.track(ids[own(ctx)].to(index_dtype))
         gates = ctx.track(weights[own(ctx)]).requires_grad_(dispatch)
         tokens = ctx.tensor(ctx.rank, shape, stream=int(not dispatch)).requires_grad_(dispatch)
         counts = ids.flatten()[local].remainder(experts_per_rank).bincount(minlength=experts_per_rank).tolist()

@@ -16,9 +16,7 @@ from ..communication.backends.nccl import (
     _nccl_version, coalescing_group_error, coalescing_library_error,
     inspect,  # Preserve the existing runtime probe-patching seam.
 )
-from ..communication.registry import resolve_communication_implementation
-
-_NCCL_BATCH = resolve_communication_implementation("collective_batch", "nccl", name="torch_nccl_coalesced")
+from ..communication.collectives.coalesced import BATCH_DTYPES, BATCH_KINDS, NCCL_BATCH, ROOTED_KINDS
 
 
 @dataclass(frozen=True)
@@ -120,21 +118,22 @@ def _prepare_batch(calls: tuple[CommunicationCall, ...], spec: Any) -> _BatchPla
     orders = tuple(call.order for call in calls)
     if orders != tuple(sorted(set(orders))):
         raise ValueError("Collective batch ordinals must be strictly increasing")
-    if first.operation not in {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max"}:
+    if first.operation not in BATCH_KINDS:
         raise ValueError("Unsupported coalesced collective operation")
+    if first.dtype not in BATCH_DTYPES:
+        raise ValueError("Collective batch tensor dtype is unsupported by the NCCL adapter")
+    rooted = first.operation in ROOTED_KINDS
     for call in calls:
         if (call.group != first.group or call.operation != first.operation or call.dtype != first.dtype
                 or call.domain != "device" or call.communication_queue != first.group
                 or call.peer is not None or call.input_splits is not None or call.output_splits is not None
                 or call.transfers or call.fused is not None or call.coalesced):
             raise ValueError("Collective batch members must use one group, operation, dtype and queue")
-        if first.operation in {"reduce", "broadcast"}:
+        if rooted:
             if call.root not in spec.ranks:
                 raise ValueError("Collective batch root must belong to its process group")
         elif call.root is not None:
             raise ValueError("All-reduce batch members cannot declare roots")
-        if call.dtype not in {"float16", "bfloat16", "float32", "float64", "int8", "uint8", "int32", "int64", "bool"}:
-            raise ValueError("Collective batch tensor dtype is unsupported by the NCCL adapter")
     return _BatchPlan(calls, spec, orders)
 
 
@@ -203,7 +202,7 @@ def submit_collective_batch(
     launch failure inside the context so it receives a normal exit and can
     close its native group. Preserve the original failure if cleanup also fails.
     """
-    submission = _NCCL_BATCH.execute(tensors, calls, handle=handle, dist=dist)
+    submission = NCCL_BATCH.execute(tensors, calls, handle=handle, dist=dist)
     if submission.work is not None:
         context.track_work(submission.work)
     if submission.failure is not None:

@@ -17,7 +17,8 @@ from ..core.graph import Lane, TaskContext
 from ..core.collectives import CpuCommunicationPlan, CpuCommunicationSource, SharedCollectiveRoute
 from ..core.cache import VersionedDict
 from ..communication.binding import bind_communication
-from ..communication.registry import get_communication_implementation
+from ..communication.collectives.coalesced import NCCL_BATCH, NCCL_PRIMITIVES
+from ..communication.registry import default_implementations, get_communication_implementation
 from ..communication.backends.torch_distributed import create_group, destroy_group, validate_group_backend
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
 from .coalescing import (
@@ -449,8 +450,8 @@ class Communicator:
             raise ValueError("Communication topology declarations require nonempty names")
         if set(self.topologies) - (groups.specs.keys() | cpu_names):
             raise ValueError("Topology declarations reference unknown communication groups; configure CPU route metadata first")
-        operation_names = {"torch_" + name for name in _RUNTIME_OPERATIONS}
-        operation_names.add("torch_nccl_coalesced")
+        defaults = default_implementations(_RUNTIME_OPERATIONS)
+        operation_names = {*defaults.values(), NCCL_BATCH.info.name}
         operation_names.update(name for values in (self.implementations, self.cpu_implementations)
                                for selections in values.values() for name in selections.values())
         self._selection_signature = (
@@ -459,15 +460,17 @@ class Communicator:
             tuple(self.topologies.items()),
             (getattr(groups, "backend", None), tuple(sorted(getattr(groups, "requested_backends", {}).items())),
              tuple(sorted(getattr(groups, "group_backends", {}).items()))),
+            tuple(sorted(defaults.items())),
             tuple(get_communication_implementation(name).signature for name in sorted(operation_names)),
         )
         self._bindings: dict[tuple[bool, str], tuple[Any, Any, Any]] = {}
         self._prepared_routes_token: Any = None
         self._prepared_routes: tuple[Any, ...] = ()
         self._native_coalescing = all(
-            name == "torch_" + operation
-            for operations in self.implementations.values() for operation, name in operations.items()
-            if operation in {"reduce", "broadcast", "all_reduce"})
+            defaults.get((operation, "nccl")) == native.info.name
+            and all(choices.get(operation, native.info.name) == native.info.name
+                    for choices in self.implementations.values())
+            for operation, native in NCCL_PRIMITIVES.items())
         self._coalescing_configuration: CoalescingCapability | None = None
         self._batch_plans: dict[int, Any] = {}
 

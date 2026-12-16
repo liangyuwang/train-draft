@@ -13,8 +13,8 @@ def reduce(bound, tensor, *, dst, op="sum", async_op=False):
     return bound.dist.reduce(tensor, dst=dst, op=reduction(bound, op), group=bound.group, async_op=async_op)
 
 
-register("torch_reduce", "reduce", reduce, reductions=("sum", "max"), coalescing=True,
-         constraints=("Only the destination rank has a defined reduced result.",))
+TORCH_REDUCE = register("torch_reduce", "reduce", reduce, reductions=("sum", "max"), coalescing=True,
+                        constraints=("Only the destination rank has a defined reduced result.",))
 
 
 @comparison("reduce", rows=8, columns=16, dtype="float32", root=0, reduction="sum", async_op=False)

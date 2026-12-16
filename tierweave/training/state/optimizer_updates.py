@@ -19,7 +19,7 @@ from ..optimizers.adamw import apply_cpu_adamw_
 from ..optimizers.base import Optimizer, tensor_byte_interval
 from ..optimizers.eager import eager_optimizer_math
 from ..optimizers.matrix_batch import matrix_batch_chunks
-from ..optimizers.registry import builtin_calculation
+from ..optimizers.registry import CPU_DIRECT_KIND, builtin_calculation
 from ..optimizers.runtime import plain_optimizer_settings, resolve_optimizer_config
 
 from .records import (
@@ -27,7 +27,7 @@ from .records import (
     CpuOptimizerUpdate, ComponentOptimizerUpdate,
 )
 from .layout import BucketLayout
-from .optimizer_buckets import CpuOptimizerBucket
+from .optimizer_buckets import GROUPED_TRANSFORM, GROUPED_TRANSFORM_INPUT, CpuOptimizerBucket
 
 
 class _OptimizerUpdates:
@@ -63,7 +63,7 @@ class _OptimizerUpdates:
             entry = self.entries[region.key]
             if not plain_optimizer_settings(entry.spec.optimizer):
                 return False
-            adamw = entry.spec.optimizer.kind == "adamw"
+            adamw = entry.spec.optimizer.kind == CPU_DIRECT_KIND
             gradient = source.narrow(0, region.offset_elements, region.numel) if adamw else entry.gradient
             for tensor in (gradient, entry.master, entry.backing, *entry.optimizer_state.values()):
                 if type(tensor) not in types or tensor.layout != torch.strided or tensor.device.type == "meta":
@@ -168,7 +168,7 @@ class _OptimizerUpdates:
                                      resolve_optimizer_config(entry.spec.optimizer, ctx), entry.optimizer_step + 1))
                 if isinstance(bucket, BucketLayout) and len({request[-1] for request in requests}) != 1:
                     raise RuntimeError("CPU AdamW bucket has inconsistent optimizer steps")
-                registered = builtin_calculation("adamw")
+                registered = builtin_calculation(CPU_DIRECT_KIND)
                 apply_cpu_adamw_(requests, coefficient, algorithm=registered.algorithm,
                                  builtin=registered.matches(), prepare=gradients is None)
                 for key in bucket.keys:
@@ -384,9 +384,9 @@ class _OptimizerUpdates:
                     inputs[key] = prepared
                 else:
                     directions[key] = prepared
-            # The legacy custom-optimizer window can run alongside builtin Muon.
-            separate = work and self._slot_signature is not None and "cpu_muon_in" in self._slot_signature[0]
-            slot_group = "cpu_muon" if separate else "optimizer_transform"
+            # Per-source and grouped transforms can run concurrently.
+            separate = work and self._slot_signature is not None and GROUPED_TRANSFORM_INPUT in self._slot_signature[0]
+            slot_group = GROUPED_TRANSFORM if separate else "optimizer_transform"
             host = None
             if inputs:
                 group = f"{slot_group}_in" if self.weights.slots_configured else None

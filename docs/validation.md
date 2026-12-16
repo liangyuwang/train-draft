@@ -1,5 +1,27 @@
 # Validation boundaries
 
+## Operation ownership and execution paths
+
+On 2026-12-15, macOS arm64, Python 3.11.10 and PyTorch 2.5.1 CPU, the
+full suite ran 3,034 tests with 51 skips and no failures. After tightening
+legacy comparison selection and DeepEP capacity error handling, all 241
+focused tests passed. Without site packages the CLI listed 38 built-ins.
+
+- [Parallel component tests](../tests/test_parallel_component_comparisons.py)
+  exercised CPU/Gloo layouts and gradient reductions. All 31 component records
+  with parallel or low-precision comparisons from `f2e21ed` retained their metadata
+  with pickle protocols 0 through 5. The [compatibility tests](../tests/test_prepared_module_benchmark.py)
+  also check that old factories reach current family validation.
+- Seven ordinary execution tests ran against both `f2e21ed` and the updated
+  package. Python call tracing under GPT forwards, storage signature reads,
+  CPU AdamW application and communicator all-reduce counted 6,411 project
+  calls in each run, with identical per-function counts and no entries into
+  `tierweave.benchmarking`. This check covers the selected execution paths
+  and provides no bound on latency or initialization cost.
+- [Routing](../tests/test_communication_routing_comparisons.py) and
+  [native batch admission](../tests/test_communication_runtime.py) used CPU
+  substitutes. GPU kernels, native NCCL batching and GPU timing remain unverified.
+
 ## Benchmark isolation and performance evaluation
 
 On 2026-12-15, macOS arm64, Python 3.11.10 and PyTorch 2.5.1 CPU with

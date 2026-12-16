@@ -185,7 +185,11 @@ The workload ID is
   expert count and at most 2^24 expanded routes across the group so every
   slot has a distinct FP32 label. For native execution pass a live
   DeepEP V2.6 `buffer` to `case` in Python, sized for that group and payload.
-  The caller retains ownership throughout the run. The comparison checks
+  The caller retains ownership throughout the run. Routing and the MoE
+  factory share the live-buffer, group and BF16 capacity checks at setup.
+  Standalone routing accepts a buffer with `group=None` only for the default
+  world group. The model and training adapter require an explicit matching
+  handle. The comparison checks
   zero padding in dispatched payloads, masks undefined gate padding before
   backward and restores the input tensors between samples.
 
@@ -220,12 +224,14 @@ coalescing eligibility is an explicit protocol promise; runtime owns whether a
 certified batch can use it.
 
 `torch_nccl_coalesced` is an explicit `collective_batch` implementation and is
-excluded from default `BoundCommunication` operations. Runtime selects this
-builtin after collective admission and includes its metadata in the global
-selection signature. Runtime retains batch planning, route evidence, tensor
-leases and task completion; the registered executable owns the native manager
-and transport calls. Custom primitive selections disable this native batch
-adapter rather than being bypassed by it.
+excluded from default `BoundCommunication` operations. The runtime records the
+registry's operation and backend defaults in its global selection signature.
+The [batch implementation](collectives/coalesced.py) declares the exact
+primitive registrations it can submit, the supported call kinds and dtypes.
+Selecting a custom primitive for those operations disables native batching
+even when the primitive advertises coalescing support. Runtime retains batch
+planning, route evidence, tensor leases and task completion. The registered
+executable owns the native manager and transport calls.
 
 Model-specific fused compute/communication implementations remain in modeling.
 Their complete phase contracts and runtime completion adapters preserve fusion,

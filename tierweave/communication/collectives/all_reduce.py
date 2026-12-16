@@ -13,7 +13,7 @@ def all_reduce(bound, tensor, *, op="sum", async_op=False):
     return bound.dist.all_reduce(tensor, op=reduction(bound, op), group=bound.group, async_op=async_op)
 
 
-register("torch_all_reduce", "all_reduce", all_reduce, reductions=("sum", "max"), coalescing=True)
+TORCH_ALL_REDUCE = register("torch_all_reduce", "all_reduce", all_reduce, reductions=("sum", "max"), coalescing=True)
 
 
 @comparison("all_reduce", rows=8, columns=16, dtype="float32", reduction="sum", async_op=False)

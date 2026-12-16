@@ -7,7 +7,9 @@ from typing import Any, Mapping, Sequence
 
 from ...core.parameter_layout import ParameterPack, parameter_transfer_blocks
 from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout
-from .optimizer_buckets import CpuOptimizerBucket, cpu_adamw_split, plan_cpu_optimizer_work
+from .optimizer_buckets import (
+    GROUPED_TRANSFORM, GROUPED_TRANSFORM_INPUT, CpuOptimizerBucket, cpu_adamw_split, plan_cpu_optimizer_work,
+)
 from ..optimizers.config import OptimizerConfig
 from ..optimizers.contracts import OptimizerPlan
 from ..optimizers.distributed import DistributedOptimizerPlan
@@ -19,7 +21,7 @@ from ..optimizers.registry import get_optimizer
 TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
     "optimizer_in", "optimizer_out", "component_in", "component_out",
     "optimizer_transform_in", "optimizer_transform_out",
-    "cpu_muon_in", "cpu_muon_out",
+    GROUPED_TRANSFORM_INPUT, f"{GROUPED_TRANSFORM}_out",
     "optimizer_task_compute",
 })
 
@@ -86,19 +88,19 @@ def plan_buffer_slots(
     if optimizer_configs is None:
         return estimate(())
 
-    def make_work(muon_limit: int) -> tuple[CpuOptimizerBucket, ...]:
+    def make_work(transform_limit: int) -> tuple[CpuOptimizerBucket, ...]:
         return plan_cpu_optimizer_work(buckets, rank, optimizer_configs.get,
-            target_bytes=optimizer_group_bytes, muon_target_bytes=muon_limit)
+            target_bytes=optimizer_group_bytes, muon_target_bytes=transform_limit)
 
     plan = estimate(make_work(optimizer_group_bytes))
     host = plan.layouts[0]
     total = buffer_slot_bytes(host)
-    if total <= max_pinned_bytes or not any(work.kind == "muon" for work in plan.optimizer_work):
+    if total <= max_pinned_bytes or not any(work.route == "transform" for work in plan.optimizer_work):
         return plan
 
-    # Only Muon transform scratch grows with the eager work bucket. Leave
+    # Only grouped transform scratch grows with the eager work bucket. Leave
     # forward/backward storage, publication, TP and extension windows intact.
-    group = "cpu_muon" if "cpu_muon_in" in host else "optimizer_transform"
+    group = GROUPED_TRANSFORM if GROUPED_TRANSFORM_INPUT in host else "optimizer_transform"
     scratch = {name: host[name] for name in (f"{group}_in", f"{group}_out")}
     available = max_pinned_bytes - (total - buffer_slot_bytes(scratch))
     # Each slot reserves per-dtype maxima across all work buckets. A whole
@@ -307,9 +309,9 @@ def buffer_slot_layouts(
         host["component_out"] = (component_host_out, optimizer_window)
         device["component_out"] = (component_device_out, optimizer_window)
     transform_groups = {"optimizer_transform": (transform_in, transform_out)} if transform_in else {}
-    muon_in, muon_out = {}, {}
+    grouped_in, grouped_out = {}, {}
     for group in work:
-        if group.kind != "muon":
+        if group.route != "transform":
             continue
         incoming, outgoing = {}, {}
         for key in group.keys:
@@ -320,12 +322,12 @@ def buffer_slot_layouts(
                 incoming[src] = incoming.get(src, 0) + numel
                 outgoing[dst] = outgoing.get(dst, 0) + numel
         for dtype, numel in incoming.items():
-            muon_in[dtype] = max(muon_in.get(dtype, 0), numel)
+            grouped_in[dtype] = max(grouped_in.get(dtype, 0), numel)
         for dtype, numel in outgoing.items():
-            muon_out[dtype] = max(muon_out.get(dtype, 0), numel)
-    if muon_in:
-        name = "cpu_muon" if transform_groups else "optimizer_transform"
-        transform_groups[name] = muon_in, muon_out
+            grouped_out[dtype] = max(grouped_out.get(dtype, 0), numel)
+    if grouped_in:
+        name = GROUPED_TRANSFORM if transform_groups else "optimizer_transform"
+        transform_groups[name] = grouped_in, grouped_out
     for name, (incoming, outgoing) in transform_groups.items():
         for direction, sizes in (("in", incoming), ("out", outgoing)):
             group_name = f"{name}_{direction}"

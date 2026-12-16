@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence
 from ...core.cache import VersionedDict
 from ..adapters.layouts import validate_invocation_layouts
 from ..optimizers import get_optimizer
-from ..optimizers.registry import builtin_calculation, independent_optimizer_commit
+from ..optimizers.registry import CPU_DIRECT_KIND, builtin_calculation, independent_optimizer_commit
 from ..state.layout import BucketLayout
 from ..state.optimizer_buckets import cpu_adamw_split
 from ..state.records import ParameterSpec
@@ -63,7 +63,7 @@ class StorageSignatures:
             algorithm = previous[4] if previous is not None and entry.spec is previous[0] else get_optimizer(entry.spec.optimizer)
             spec = entry.spec
             cpu_route = (not compiled_optimizer
-                         and (spec.optimizer.kind == "adamw" or spec.gradient_residency == "cpu"
+                         and (spec.optimizer.kind == CPU_DIRECT_KIND or spec.gradient_residency == "cpu"
                               or getattr(spec, "host_gradient_reduction", False) or key in self._mixed_device_keys)
                          and getattr(spec, "master_weight_residency", "cpu") == "cpu"
                          and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"

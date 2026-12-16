@@ -28,7 +28,8 @@ the relevant file's opening index and registered conditions.
    [Plan](../comparisons.py). Define input geometry, reference, independent
    check, reset and completion requirements here. Include the adjoint for
    differentiable calls. Set `has_payload=False` for synchronization without
-   tensors. Fixed-dtype operations still require payload checks.
+   tensors. Payload checks assume `float32` when `dtype` is omitted.
+   For a fixed non-FP32 payload, declare `dtype` and reject other values.
    Count logical elements and choose any bus factor
    here, using shared helpers for unit conversion.
 4. Test result ownership and unsupported configurations. Shared preparation

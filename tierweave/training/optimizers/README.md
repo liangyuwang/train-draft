@@ -51,6 +51,14 @@ The store owns optimizer tensors and commit versions. Update task scheduling
 lives in [compilation/updates.py](../compilation/updates.py). Keep mathematical
 state transformations here without importing the engine, inspection or store.
 
+The [registry](registry.py) admits two built-in routes for grouped eager CPU
+updates. AdamW writes directly on the CPU. Muon uses a separate transform
+window. The [work planner](../state/optimizer_buckets.py) checks the registered
+implementation and its commit methods, then records the route on each work
+bucket for both scratch sizing and task scheduling. Custom and modified
+implementations keep their source bucket ordering. Compiled updates use their
+own existing execution plan.
+
 Muon admits cross-parameter batching in eager and compiled execution for its FP32 orthogonalization
 recipe. All operands and private candidate buffers share the same physical
 compute device. The calculation uses the live resolved settings and clips

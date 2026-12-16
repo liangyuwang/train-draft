@@ -10,6 +10,7 @@ The registration below owns the detailed applicability conditions.
 """
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 from ...core.communication import CommunicationCall
@@ -18,7 +19,20 @@ from ..backends.nccl import _nccl_version, coalescing_group_error, coalescing_li
 from ..catalog import register_communication_implementation
 from ..comparisons import Plan, Trial, comparison, payload_metrics
 from ..contracts import CommunicationConditions, CommunicationImplementation
+from .all_reduce import TORCH_ALL_REDUCE
+from .broadcast import TORCH_BROADCAST
 from .common import DTYPES
+from .reduce import TORCH_REDUCE
+
+
+# Native submission calls c10d directly. Only these exact registrations
+# can be replaced by it, even if another implementation advertises batching.
+NCCL_PRIMITIVES = MappingProxyType({item.info.operation: item for item in (
+    TORCH_ALL_REDUCE, TORCH_BROADCAST, TORCH_REDUCE,
+)})
+ROOTED_KINDS = frozenset(("reduce", "broadcast"))
+BATCH_KINDS = ROOTED_KINDS | {"all_reduce_sum", "all_reduce_max"}
+BATCH_DTYPES = frozenset(DTYPES)
 
 
 class CoalescedSubmission(NamedTuple):
@@ -64,7 +78,7 @@ def submit_coalesced_collectives(
     entered = False
     # all_reduce lowers to allreduce_coalesced, which owns native grouping.
     # Rooted collectives instead need the manager's device start/end hooks.
-    device = tensors[0].device if calls[0].operation in {"reduce", "broadcast"} else None
+    device = tensors[0].device if calls[0].operation in ROOTED_KINDS else None
     try:
         with dist.distributed_c10d._coalescing_manager(
             group=handle, device=device, async_ops=True,
@@ -91,7 +105,7 @@ def submit_coalesced_collectives(
     return CoalescedSubmission(manager, failure)
 
 
-register_communication_implementation(CommunicationImplementation(
+NCCL_BATCH = register_communication_implementation(CommunicationImplementation(
     "torch_nccl_coalesced", "collective_batch", "torch.distributed",
     (CommunicationConditions("nccl", ("cuda",), DTYPES,
                              reductions=("none", "sum", "max"), async_modes=(True,)),),
@@ -125,9 +139,9 @@ def _complete_submission(submission):
 def _batch_inputs(*, rows, columns, dtype, batch_size, kind, root):
     if type(batch_size) is not int or batch_size < 2:
         raise ValueError("A collective batch requires at least two members")
-    if kind not in ("reduce", "broadcast", "all_reduce_sum", "all_reduce_max"):
+    if kind not in BATCH_KINDS:
         raise ValueError("Unsupported collective batch kind")
-    rooted = kind in ("reduce", "broadcast")
+    rooted = kind in ROOTED_KINDS
     if not rooted and root != 0:
         raise ValueError("Only rooted batch members can select a root")
     reduction = {"broadcast": "none", "all_reduce_max": "max"}.get(kind, "sum")

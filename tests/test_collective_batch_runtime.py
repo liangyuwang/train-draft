@@ -172,6 +172,18 @@ class CollectiveBatchRuntimeTests(unittest.TestCase):
                 context.works[0].wait()
                 self.assertEqual(self.log[-1], ("aggregate_wait",))
 
+    def test_unsupported_homogeneous_operation_or_dtype_never_enters_the_manager(self):
+        for kind, dtype in (("all_to_all", "float32"), ("all_reduce_sum", "int16")):
+            with self.subTest(kind=kind, dtype=dtype):
+                context, tensors, calls = self.fixture(kind)
+                for tensor in tensors:
+                    tensor.dtype = "torch." + dtype
+                calls = tuple(replace(call, dtype=dtype) for call in calls)
+                with self.assertRaisesRegex(ValueError, "operation|dtype"):
+                    self.communicator.collective_batch(context, tensors, calls=calls)
+                self.assertEqual(self.log, [])
+                self.assertEqual(context.works, [])
+
     def test_invalid_later_tensor_prevents_every_submission(self):
         for invalid in (_Tensor(2048, shape=(5,)), _Tensor(2048, dtype="float16"),
                         _Tensor(2048, device="cpu"), _Tensor(2048, device="cuda:1"),

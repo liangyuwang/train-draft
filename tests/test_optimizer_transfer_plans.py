@@ -5,9 +5,10 @@ from unittest.mock import patch
 
 from tierweave.training.state.layout import BucketLayout
 from tierweave.core import GroupSpec, ParameterRegion
-from tierweave.training.optimizers import OptimizerConfig, get_optimizer
+from tierweave.training.optimizers import AdamWOptimizer, OptimizerConfig, catalog, get_optimizer
+from tierweave.training.optimizers.registry import cpu_update_route
 from tierweave.training.state.buffers import buffer_slot_bytes, buffer_slot_layouts, plan_buffer_slots
-from tierweave.training.state.optimizer_buckets import plan_cpu_optimizer_work
+from tierweave.training.state.optimizer_buckets import cpu_adamw_split, plan_cpu_optimizer_work
 from tierweave.training.state.ownership import OptimizerOwnership
 
 
@@ -32,8 +33,37 @@ def layouts(parameters, plans, buckets, *, rank=0, window=2):
 
 
 class OptimizerTransferPlanTests(unittest.TestCase):
+    def test_cpu_routes_are_admitted_once_per_kind_and_survive_subsets(self):
+        adamw, muon = OptimizerConfig(kind="adamw"), OptimizerConfig(orthogonal_dtype="bfloat16")
+        configs = {"a": adamw, "b": muon, "c": adamw, "d": muon}
+        params, plans, source = bucket("mixed", tuple((k, 8, c) for k, c in configs.items()))
+        with patch("tierweave.training.state.optimizer_buckets.cpu_update_route", wraps=cpu_update_route) as resolve:
+            work = plan_cpu_optimizer_work((source,), 0, configs.get)
+            self.assertEqual(resolve.call_count, 2)
+            self.assertEqual([(w.keys, w.route) for w in work],
+                             [(("a", "c"), "direct"), (("b", "d"), "transform")])
+            self.assertEqual(work[1].subset(("d",), id="part").route, "transform")
+            resolve.side_effect = AssertionError("unexpected route discovery")
+            self.assertEqual(plan_cpu_optimizer_work((source,), 0, configs.get, compiled=True), ())
+            host, device = buffer_slot_layouts(params, (source,), 0, 1, 2, optimizer_plans=plans,
+                                                optimizer_configs=configs, cpu_optimizer_work=work)
+        for layout in (host, device):
+            self.assertEqual(layout["optimizer_transform_in"], ({"bfloat16": 16}, 2))
+            self.assertEqual(layout["optimizer_transform_out"], ({"float32": 16}, 2))
+
+    def test_direct_route_requires_the_live_registered_commit(self):
+        config = OptimizerConfig(kind="adamw")
+        _, _, source = bucket("gradient", (("weight", 4, config),))
+        algorithm = get_optimizer(config)
+        for change in (patch.dict(catalog._algorithms, {config.kind: AdamWOptimizer()}),
+                       patch.object(algorithm, "apply_master_", wraps=algorithm.apply_master_)):
+            with change:
+                self.assertEqual(plan_cpu_optimizer_work((source,), 0, lambda _: config), ())
+                self.assertEqual(cpu_adamw_split(source, lambda _: config), (None, source))
+            self.assertEqual(cpu_adamw_split(source, lambda _: config), (source, None))
+
     def test_builtin_and_extension_share_original_window_when_two_pools_do_not_fit(self):
-        from tierweave.training.optimizers import catalog, MuonOptimizer
+        from tierweave.training.optimizers import MuonOptimizer
 
         class Extension(MuonOptimizer):
             kind = "test.work_budget.custom"
@@ -76,7 +106,7 @@ class OptimizerTransferPlanTests(unittest.TestCase):
             self.assertEqual(plan_cpu_optimizer_work((source,), 0, configs.get), ())
 
     def test_work_respects_stage_group_and_owner_domain_and_leaves_custom_buckets_intact(self):
-        from tierweave.training.optimizers import catalog, MuonOptimizer
+        from tierweave.training.optimizers import MuonOptimizer
 
         class CustomMuon(MuonOptimizer):
             kind = "test.work_plan.custom"

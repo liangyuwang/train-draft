@@ -25,7 +25,7 @@ def register(name, operation, execute, *, backends=("nccl", "gloo"), reductions=
         reductions=reductions, split_modes=splits, async_modes=async_modes) for backend in backends)
     if completion is None:
         completion = "calling_stream_joined" if async_modes == (False,) else "calling_stream_or_work"
-    register_communication_implementation(CommunicationImplementation(
+    return register_communication_implementation(CommunicationImplementation(
         name, operation, "torch.distributed", conditions,
         f"tierweave.communication.{operation.removeprefix('differentiable_')}.v1",
         differentiable=differentiable, coalescing_compatible=coalescing,

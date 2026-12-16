@@ -1143,32 +1143,18 @@ def build_deep_ep_deepgemm_moe(
     from torch.nn import functional as F
     from .dense import swiglu_mlp
     from ....backends.deep_gemm import DeepGEMMGroupedLinear
+    from .....communication.collectives.moe_routing import bind_deep_ep, validate_deep_ep_buffer
 
     process_group = _validate_process_group(group, process_group)
     if dist.get_backend(process_group) != "nccl":
         raise ValueError("deep_ep_deepgemm requires NCCL")
-    try:
-        import deep_ep
-    except ImportError as error:
-        raise ImportError("Install the reviewed external DeepEP V2.6 build; "
-                          "see docs/component_backends.md") from error
-    if not hasattr(deep_ep, "EPBuffer") or not isinstance(buffer, deep_ep.EPBuffer):
-        raise TypeError("buffer must be a caller-owned DeepEP V2.6 EPBuffer")
-    if buffer.group is not process_group or getattr(buffer, "runtime", None) is None:
-        raise ValueError("EPBuffer must be live and bound to the supplied process group")
+    index_dtype = validate_deep_ep_buffer(buffer, process_group, max_tokens_per_rank=max_tokens_per_rank,
+                                          hidden_size=config.hidden_size, top_k=top_k)
     grouped_linear = DeepGEMMGroupedLinear(device="cuda")
     device, alignment = grouped_linear.device, grouped_linear.alignment
-    minimum = buffer.get_buffer_size_hint(
-        process_group, max_tokens_per_rank, config.hidden_size, num_topk=top_k,
-        use_fp8_dispatch=False, allow_hybrid_mode=buffer.allow_hybrid_mode,
-        allow_multiple_reduction=buffer.allow_multiple_reduction,
-    )
-    if buffer.num_bytes < minimum:
-        raise ValueError("EPBuffer capacity is smaller than the configured BF16 routing requirement")
     local_count = num_experts // group.size
     first_expert = dist.get_rank(process_group) * local_count
     runtime = buffer.runtime
-    from .....communication.collectives.moe_routing import bind_deep_ep
 
     routing = bind_deep_ep(buffer, group_spec=group, num_experts=num_experts,
         max_tokens_per_rank=max_tokens_per_rank, expert_alignment=alignment,
@@ -1223,7 +1209,7 @@ def build_deep_ep_deepgemm_moe(
             flat = hidden.reshape(-1, config.hidden_size).contiguous()
             selected, ids = self.router(flat).float().topk(top_k, dim=-1)
             gates = selected.softmax(dim=-1)
-            received, weights, handle = routing.dispatch(flat, ids.to(deep_ep.topk_idx_t), gates)
+            received, weights, handle = routing.dispatch(flat, ids.to(index_dtype), gates)
             # Expanded psum stores aligned-start + actual-count for each expert.
             # Its differences are NOT the unpadded expert counts.
             ends = handle.psum_num_recv_tokens_per_expert

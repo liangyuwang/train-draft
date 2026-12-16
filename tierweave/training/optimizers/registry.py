@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
-from types import FunctionType
+from types import FunctionType, MappingProxyType
+from typing import Literal
 
 from .adamw import AdamWOptimizer
 from .base import Optimizer
@@ -111,6 +112,14 @@ class _BuiltinCalculation:
                 and ("_plan_cache" not in fields or type(fields["_plan_cache"]) is OrderedDict))
 
 
+# Only these exact builtins may regroup CPU commits across source buckets.
+# The direct path has one dedicated writer. The transform path has one
+# independent scratch window. Neither permission is inherited by a subclass.
+CpuUpdateRoute = Literal["direct", "transform"]
+CPU_DIRECT_KIND = AdamWOptimizer.kind
+_CPU_UPDATE_ROUTES = MappingProxyType({CPU_DIRECT_KIND: "direct", MuonOptimizer.kind: "transform"})
+
+
 _builtin_calculations = {}
 _builtin_commits = {}
 for _algorithm, _kernels in ((AdamWOptimizer(), ("adamw_moments", "adamw_direction")),
@@ -119,7 +128,7 @@ for _algorithm, _kernels in ((AdamWOptimizer(), ("adamw_moments", "adamw_directi
     commit_guard = _BuiltinCalculation(_algorithm, _kernels, commit=True)
     _builtin_commits[_algorithm.kind] = commit_guard
     _builtin_calculations[_algorithm.kind] = (
-        commit_guard if _algorithm.kind == "adamw" else _BuiltinCalculation(_algorithm, _kernels))
+        commit_guard if _algorithm.kind == CPU_DIRECT_KIND else _BuiltinCalculation(_algorithm, _kernels))
 
 
 def builtin_calculation(kind: str, *, commit: bool = False) -> _BuiltinCalculation | None:
@@ -130,3 +139,9 @@ def independent_optimizer_commit(kind: str) -> bool:
     """Whether this registered optimizer still has the built-in per-key effects."""
     rule = builtin_calculation(kind, commit=True)
     return rule is not None and find_algorithm(kind) is rule.algorithm and rule.matches()
+
+
+def cpu_update_route(kind: str) -> CpuUpdateRoute | None:
+    """Resolve a work route during planning, with the live commit guard."""
+    route = _CPU_UPDATE_ROUTES.get(kind)
+    return route if route is not None and independent_optimizer_commit(kind) else None

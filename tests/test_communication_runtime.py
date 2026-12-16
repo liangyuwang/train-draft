@@ -4,6 +4,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tierweave.communication import catalog
 from tierweave.communication.binding import bind_communication
 from tierweave.communication.registry import (
     get_communication_implementation, register_communication_implementation,
@@ -141,6 +142,40 @@ class CommunicationRuntimeTests(unittest.TestCase):
         bound = bind_communication(SimpleNamespace(ranks=(0, 1), backend="nccl"),
                                    group_spec=groups.specs["world"], dist_module=self.dist, global_rank=0)
         self.assertNotIn("collective_batch", bound.implementations)
+        self.assertTrue(bound.coalescing_compatible)
+
+    def test_agreement_tracks_backend_defaults_without_guessing_implementation_names(self):
+        groups = self.groups()
+        original = Communicator(groups)
+        custom = get_communication_implementation("test.runtime.selected_all_reduce")
+        with patch.dict(catalog._defaults, {("all_reduce", "gloo"): custom.name}):
+            selected = Communicator(groups)
+            self.assertNotEqual(selected.selection_signature, original.selection_signature)
+            self.assertIn(custom.signature, selected.selection_signature[-1])
+            selected.all_reduce(self.context(), _Tensor(), group="left")
+            self.assertEqual(self.events[0][0], "selected")
+        with patch.dict(catalog._defaults, {("all_reduce", "nccl"): custom.name}), \
+             patch("tierweave.runtime.distributed.probe_coalescing_capability", side_effect=AssertionError):
+            self.assertFalse(Communicator(groups).coalescing_capability("cuda:0").supported)
+
+    def test_declaring_compatibility_does_not_authorize_bypassing_a_custom_primitive(self):
+        custom = replace(get_communication_implementation("torch_all_reduce"), name="test.runtime.compatible")
+        self.assertTrue(custom.coalescing_compatible)
+        with patch.dict(catalog._implementations):
+            register_communication_implementation(custom, _custom_all_reduce)
+            choices = {"all_reduce": custom.name}
+            bound = bind_communication(SimpleNamespace(ranks=(0, 1), backend="nccl"), dist_module=self.dist,
+                                       implementations=choices)
+            self.assertFalse(bound.coalescing_compatible)
+            selected = Communicator(self.groups(), implementations={"left": choices})
+            native = Communicator(self.groups(), implementations={"left": {"all_reduce": "torch_all_reduce"}},
+                                  cpu_implementations={"world": choices})
+            with patch("tierweave.runtime.distributed.probe_coalescing_capability") as probe:
+                self.assertFalse(selected.coalescing_capability("cuda:0").supported)
+                probe.assert_not_called()
+                self.assertIs(native.coalescing_capability("cuda:0"), probe.return_value)
+            with self.assertRaisesRegex(ValueError, "bypass"):
+                selected.collective_batch(self.context(), (), calls=())
 
     def test_unknown_group_and_explicit_world_mismatch_fail_before_group_creation(self):
         for selection in ({"unknown": "gloo"}, {"world": "nccl"}):
@@ -248,6 +283,7 @@ class CommunicationRuntimeTests(unittest.TestCase):
         self.assertEqual(len(signature), len(groups.specs))
         self.assertEqual(self.events, [])
         with patch("tierweave.runtime.distributed.bind_communication", side_effect=AssertionError("Warm setup rebound")), \
+             patch("tierweave.runtime.distributed.default_implementations", side_effect=AssertionError), \
              patch.object(self.dist, "get_backend", side_effect=AssertionError("Warm setup probed")):
             self.assertIs(communicator.prepare_communication(), signature)
             communicator.all_reduce(self.context(), _Tensor(), group="left")

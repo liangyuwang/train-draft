@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .contracts import CommunicationBackend, CommunicationImplementation
 
@@ -29,7 +29,7 @@ def register_communication_backend(info: CommunicationBackend) -> None:
 
 
 def register_communication_implementation(info: CommunicationImplementation, execute: Callable[..., Any],
-                                        *, default: bool = False) -> None:
+                                        *, default: bool = False) -> CommunicationRegistration:
     if not isinstance(info, CommunicationImplementation) or not callable(execute):
         raise TypeError("Registration requires implementation metadata and an executable")
     if type(default) is not bool:
@@ -41,10 +41,12 @@ def register_communication_implementation(info: CommunicationImplementation, exe
     keys = {(info.operation, item.backend) for item in info.conditions}
     if default and any(key in _defaults for key in keys):
         raise ValueError("A default implementation is already registered for this operation/backend")
-    _implementations[info.name] = CommunicationRegistration(info, execute)
+    registration = CommunicationRegistration(info, execute)
+    _implementations[info.name] = registration
     _semantics[info.operation] = info.semantics
     if default:
         _defaults.update(dict.fromkeys(keys, info.name))
+    return registration
 
 
 def get_communication_implementation(name: str) -> CommunicationImplementation:
@@ -93,6 +95,12 @@ def list_communication_backends() -> tuple[CommunicationBackend, ...]:
 def default_operations(backend: str, *, provider: str = "torch.distributed") -> tuple[str, ...]:
     return tuple(sorted(operation for (operation, selected), name in _defaults.items()
                         if selected == backend and _implementations[name].info.provider == provider))
+
+
+def default_implementations(operations: Sequence[str], *, provider: str) -> dict[tuple[str, str], str]:
+    """Snapshot operation/backend defaults before any rank binds its local groups."""
+    return {(operation, backend): name for (operation, backend), name in _defaults.items()
+            if operation in operations and (provider, backend) in _backends}
 
 
 __all__ = ("CommunicationRegistration", "register_communication_backend", "register_communication_implementation",

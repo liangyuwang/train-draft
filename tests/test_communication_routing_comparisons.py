@@ -1,6 +1,7 @@
 """Expanded routing references and CPU adapter checks. No native DeepEP kernels run here."""
 import importlib.util
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tierweave import communication
@@ -52,6 +53,30 @@ class RoutingComparisonTests(unittest.TestCase):
             self.assertEqual(result["input_gradient"].shape, item["output"].shape)
         with self.assertRaises(ValueError):
             dispatch.reference_outputs(rank=0, **dict(settings, top_k=5))
+
+    def test_buffer_admission_checks_world_identity_liveness_and_capacity_before_dispatch(self):
+        import torch.distributed as dist
+        from tests.test_deep_ep_moe import _Buffer, _substitutes
+
+        buffer = _Buffer()
+        plan, ctx = _cpu_case("dispatch", buffer)
+        world = object()
+        with (_substitutes(buffer), patch.object(dist, "group", SimpleNamespace(WORLD=world)),
+              patch.object(buffer, "get_buffer_size_hint", return_value=101) as hint):
+            ctx.group = object()
+            self.assertIn("process group", plan.prepare(ctx))
+            ctx.group = world
+            runtime, buffer.runtime = buffer.runtime, None
+            self.assertIn("live", plan.prepare(ctx))
+            hint.assert_not_called()
+            buffer.runtime = runtime
+            self.assertIn("capacity", plan.prepare(ctx))
+            hint.assert_called_once_with(world, 3, 128, num_topk=2, use_fp8_dispatch=False,
+                                         allow_hybrid_mode=True, allow_multiple_reduction=True)
+            hint.side_effect = TypeError("unexpected native API")
+            with self.assertRaisesRegex(RuntimeError, "failed to determine"):
+                plan.prepare(ctx)
+            self.assertEqual(buffer.calls, [])
 
     def test_borrowed_buffer_handles_padding_and_separates_combine_setup(self):
         import torch

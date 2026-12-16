@@ -45,9 +45,10 @@ class BoundCommunication:
 
     @property
     def coalescing_compatible(self) -> bool:
-        operations = {"reduce", "broadcast", "all_reduce"}
-        selected = [value.info for key, value in self._selected.items() if key in operations]
-        return bool(selected) and all(item.coalescing_compatible for item in selected)
+        from .collectives.coalesced import NCCL_PRIMITIVES
+
+        selected = self._selected.keys() & NCCL_PRIMITIVES.keys()
+        return bool(selected) and all(self._selected[key] is NCCL_PRIMITIVES[key] for key in selected)
 
     def to_dict(self) -> dict[str, Any]:
         return {"provider": self.provider, "backend": self.backend,

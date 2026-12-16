@@ -309,6 +309,20 @@ class DeepEPMoETests(unittest.TestCase):
             self.assertEqual(list(module.named_buffers()), [])
             self.assertTrue(all(v.ndim == 2 for v in module.parameters()))
 
+    def test_model_requires_exact_buffer_group_and_sufficient_capacity_at_construction(self):
+        import torch.distributed as dist
+
+        buffer, world = _Buffer(), object()
+        with _substitutes(buffer), patch.object(dist, "group", SimpleNamespace(WORLD=world)):
+            group = GroupSpec('ep', 'ep', (0,))
+            options = dict(buffer=buffer, num_experts=4, max_tokens_per_rank=8)
+            with self.assertRaisesRegex(ValueError, 'process group'):
+                moe.build_deep_ep_deepgemm_moe(_config(), group, world, **options)
+            buffer.group, buffer.num_bytes = world, 0
+            with self.assertRaisesRegex(ValueError, 'capacity'):
+                moe.build_deep_ep_deepgemm_moe(_config(), group, world, **options)
+            self.assertEqual(buffer.calls, [])
+
     def test_invalid_capacity_binding_and_alignment_fail_before_dispatch(self):
         import torch
         buffer = _Buffer()

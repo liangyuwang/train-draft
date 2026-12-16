@@ -79,15 +79,17 @@ def lower_cpu_optimizer_work(
         ready = (phase, *(reductions[source] for source in work.source_buckets), *accepted, *slot)
         commit = (*(reader for key in work.keys for reader in reader_releases[key]), *commit_dependencies)
         prefix = f"optimizer_work/{work.id}"
-        if work.kind == "adamw":
+        if work.route == "direct":
             def apply(ctx: TaskContext, work=work) -> int:
                 coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
                 return store.apply_cpu_adamw(work, version(ctx), coefficient, ctx)
 
             applied = add(f"{prefix}/adamw_apply", Lane.CPU, apply, (*ready, *commit))
-        else:
+        elif work.route == "transform":
             applied = lower_cpu_update(work, store=store, add=add, prefix=prefix, has_transform=True,
                                        ready=ready, commit=commit, acceptance_id=acceptance_id, cleanup=cleanup)
+        else:
+            raise ValueError(f"Unknown CPU optimizer work route {work.route!r}")
         previous.append(applied)
         for source in work.source_buckets:
             by_source.setdefault(source, []).append(applied)
