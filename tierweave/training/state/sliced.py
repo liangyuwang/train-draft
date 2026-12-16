@@ -66,6 +66,8 @@ class SlicedPlan:
     unit_layouts: Mapping[str, OptimizerUnitLayout]
     muon_keys: frozenset[str]
     optimizer_tasks: SlicedOptimizerPlan | None = None
+    weight_partition: str = "replicated"
+    _by_key: Mapping[str, SlicedTransfer] = field(default_factory=dict, repr=False, compare=False)
 
     def validate_config(self, key: str, config: OptimizerConfig) -> None:
         name = "Muon" if key in self.muon_keys else "AdamW"
@@ -74,6 +76,18 @@ class SlicedPlan:
 
     def for_rank(self, rank: int) -> tuple[SlicedTransfer, ...]:
         return self._local[rank]
+
+    def for_key(self, key: str) -> SlicedTransfer:
+        """Sharded weights gather one parameter at a time, even within a bucket."""
+        return self._by_key[key]
+
+    def width(self, key: str) -> int:
+        return self.for_key(key).width
+
+    def local_region(self, rank: int, key: str) -> SlicedRegion | None:
+        transfer = self.for_key(key)
+        parts = transfer.slices(rank)
+        return replace(parts[0], offset=transfer.offset(rank)) if parts else None
 
     def cpu_master(self, rank: int) -> bool:
         return self.for_rank(rank)[0].buckets[0].master_weight_residency == "cpu"
@@ -126,8 +140,20 @@ class SlicedPlan:
             ))
         return tuple(fields)
 
+    def persistent_buffers(self, rank: int) -> tuple[PersistentBufferSpec, ...]:
+        """Sharded FP32 compute uses the committed master. Only its gradient needs another arena."""
+        if self.weight_partition != "sharded":
+            raise ValueError("Replicated compute buffers belong to the bucket layout")
+        fields = self.buffers(rank)
+        if not fields:
+            return ()
+        gradient = replace(fields[0], id=f"sliced/{rank}/gradient", kind="gradient")
+        return (*fields, gradient)
+
     def cpu_bytes_by_location(self, plan: BucketLayoutPlan) -> dict[int, int]:
         """Keep private backing at its original endpoint and charge valid fields locally."""
+        if self.weight_partition == "sharded":
+            return {}
         result: dict[int, int] = {}
         for buffer in plan.buffers:
             if buffer.location == "cpu" and buffer.kind not in {"master", "state"}:
@@ -150,6 +176,7 @@ class SlicedPlan:
 def plan_sliced_transfers(
     buckets: tuple[BucketLayout, ...], groups: tuple[GroupSpec, ...], *,
     state_names: Mapping[str, tuple[str, ...]], unit_layouts: Mapping[str, OptimizerUnitLayout],
+    weight_partition: str = "replicated",
 ) -> SlicedPlan:
     """Cut each stage and group independently in first-bucket order, including on restore."""
     shapes = {p.key: p.shape for bucket in buckets for p in bucket.regions}
@@ -173,7 +200,7 @@ def plan_sliced_transfers(
                     for b in buckets):
         raise ValueError("Sliced Muon requires device masters and state for all buckets")
     replicas = {group.name: group.ranks for group in groups}
-    grouped: dict[tuple[int, str], list[BucketLayout]] = {}
+    grouped: dict[tuple[int, str, str | None], list[BucketLayout]] = {}
     for bucket in buckets:
         members = replicas.get(bucket.group, ())
         if (len(members) < 2 or bucket.owner_rank not in members or bucket.optimizer_owners
@@ -182,15 +209,22 @@ def plan_sliced_transfers(
                 or bucket.effective_gradient_reduction_device != "device"
                 or bucket.dtype != "float32" or bucket.grad_storage_dtype != "float32"):
             raise ValueError(f"Sliced bucket {bucket.id!r} requires replicated resident FP32 weights and device gradients")
-        grouped.setdefault((bucket.stage, bucket.group), []).append(bucket)
+        if weight_partition == "sharded":
+            for region in bucket.regions:
+                view = replace(bucket, keys=(region.key,), numel=region.numel,
+                               regions=(replace(region, offset_elements=0),))
+                grouped[bucket.stage, bucket.group, region.key] = [view]
+        else:
+            grouped.setdefault((bucket.stage, bucket.group, None), []).append(bucket)
 
     ranks = tuple(sorted({rank for group in groups for rank in group.ranks}))
     local: dict[int, list[SlicedTransfer]] = {rank: [] for rank in ranks}
     packed: dict[int, list[SlicedRegion]] = {rank: [] for rank in ranks}
     totals = dict.fromkeys(ranks, 0)
     transfers = []
+    by_key = {}
     placements = {}
-    for (stage, group), items in grouped.items():
+    for (stage, group, key), items in grouped.items():
         members = replicas[group]
         fields = {(b.master_weight_residency, b.optimizer_state_residency) for b in items}
         if len(fields) != 1 or any(placements.setdefault(rank, fields) != fields for rank in members):
@@ -216,6 +250,8 @@ def plan_sliced_transfers(
         transfer = SlicedTransfer(stage, group, members, tuple(items), numel, width,
             MappingProxyType({rank: tuple(values) for rank, values in parts.items()}), MappingProxyType(offsets))
         transfers.append(transfer)
+        if key is not None:
+            by_key[key] = transfer
         for rank in members:
             local[rank].append(transfer)
     if any(not values for values in local.values()):
@@ -224,16 +260,22 @@ def plan_sliced_transfers(
                       MappingProxyType({rank: tuple(values) for rank, values in local.items()}),
                       MappingProxyType({rank: tuple(values) for rank, values in packed.items()}),
                       MappingProxyType({k: v if k in muon else _MOMENTS for k, v in state_names.items()}),
-                      MappingProxyType(dict(unit_layouts)), muon)
+                      MappingProxyType(dict(unit_layouts)), muon, weight_partition=weight_partition,
+                      _by_key=MappingProxyType(by_key))
 
 
 def plan_optimizer_partition(
     optimizer_partition: str, plan: BucketLayoutPlan | None, *,
     sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
+    weight_partition: str = "replicated",
 ) -> SlicedPlan | None:
     """Walk the keys and the rank cuts once, without materializing padded elements."""
     if type(optimizer_partition) is not str or optimizer_partition not in {"bucket", "sliced"}:
         raise ValueError("optimizer_partition must be 'bucket' or 'sliced'")
+    if type(weight_partition) is not str or weight_partition not in {"replicated", "sharded"}:
+        raise ValueError("weight_partition must be 'replicated' or 'sharded'")
+    if weight_partition == "sharded" and optimizer_partition != "sliced":
+        raise ValueError("weight_partition='sharded' requires optimizer_partition='sliced'")
     if optimizer_partition == "bucket":
         if sliced_unit_layouts is not None:
             raise ValueError("sliced_unit_layouts require optimizer_partition='sliced'")
@@ -242,9 +284,16 @@ def plan_optimizer_partition(
         raise ValueError("Sliced transfer requires an explicit layout_plan")
     if plan.optimizer_plan is not None:
         raise ValueError("Sliced optimizer fields require direct AdamW or Muon without managed optimizer tasks")
+    if weight_partition == "sharded":
+        if plan.parameter_layouts or len({b.stage for b in plan.buckets}) != 1:
+            raise ValueError("Sharded weights require a single stage without parameter_layouts")
+        if any(set(p.state_names) != set(_MOMENTS) or p.master_weight_residency != "device"
+               or p.optimizer_state_residency != "device" for p in plan.parameters):
+            raise ValueError("Sharded weights require device FP32 AdamW")
     sliced = plan_sliced_transfers(plan.buckets, plan.groups,
         state_names={p.key: p.state_names for p in plan.parameters},
-        unit_layouts={} if sliced_unit_layouts is None else sliced_unit_layouts)
+        unit_layouts={} if sliced_unit_layouts is None else sliced_unit_layouts,
+        weight_partition=weight_partition)
     if sliced.muon_keys:
         tasks = plan_sliced_optimizer_tasks(sliced, plan.groups, group_bytes=plan.optimizer_group_bytes)
         sliced = replace(sliced, optimizer_tasks=tasks)

@@ -26,9 +26,12 @@ class OwnerTransfer:
     recipe_digest: bytes
     sliced: SlicedTransfer | None
     stage_qualified: bool = False
+    sharded: bool = False
 
     @property
     def mode(self) -> str:
+        if self.sharded:
+            return "sharded"
         return "sliced" if self.sliced is not None else "whole_owner"
 
     @property
@@ -37,6 +40,8 @@ class OwnerTransfer:
 
     @property
     def id(self) -> str:
+        if self.sharded:
+            return f"sharded/{self.group}/{self.keys[0]}"
         if self.stage_qualified:
             return f"{self.mode}/stage{self.stage}/{self.group}"
         return f"{self.mode}/{self.group}"
@@ -55,19 +60,25 @@ class OwnerTransfer:
 
     @property
     def staging_bytes(self) -> int:
+        if self.sharded:
+            # The full field is already charged to its invocation slot.
+            return self.width * 4
         # Whole owners receive/send directly from a complete bucket. Sliced
         # owners need a contiguous local segment, including any wire padding.
         return (self.numel + (self.width if self.sliced is not None else 0)) * 4
 
-    def calls(self, orders: Mapping[str, int]) -> tuple[CommunicationCall, CommunicationCall]:
+    def call(self, order: int, *, gather: bool) -> CommunicationCall:
         full, local = (self.numel,), (self.width,)
-        return (
-            CommunicationCall(orders[f"reduce/{self.id}"], self.group, "reduce_scatter", full, "float32",
-                              output_shape=local, rank_order=self.ranks, reduction="sum",
-                              temporary_bytes=self.clone_bytes, communication_queue=self.group),
-            CommunicationCall(orders[f"publish/{self.id}"], self.group, "all_gather_into_tensor", local, "float32",
-                              output_shape=full, rank_order=self.ranks, communication_queue=self.group),
-        )
+        if gather:
+            return CommunicationCall(order, self.group, "all_gather_into_tensor", local, "float32",
+                                     output_shape=full, rank_order=self.ranks, communication_queue=self.group)
+        return CommunicationCall(order, self.group, "reduce_scatter", full, "float32",
+                                 output_shape=local, rank_order=self.ranks, reduction="sum",
+                                 temporary_bytes=self.clone_bytes, communication_queue=self.group)
+
+    def calls(self, orders: Mapping[str, int]) -> tuple[CommunicationCall, CommunicationCall]:
+        return (self.call(orders[f"reduce/{self.id}"], gather=False),
+                self.call(orders[f"publish/{self.id}"], gather=True))
 
     def describe(self, orders: Mapping[str, int]) -> dict[str, Any]:
         rs, ag = self.calls(orders)
@@ -151,7 +162,8 @@ def plan_owner_transfers(
         clone = replica.size * width * 4 if selections["reduce_scatter"] == "torch_all_reduce_slice" else 0
         digest = _recipe_digest(group, keys, store) if store.rank in replica.ranks else b""
         result.append(OwnerTransfer(group, replica.ranks, buckets, clone, digest, part,
-                                    sliced is not None and len(sliced.transfers) > 1))
+                                    sliced is not None and len(sliced.transfers) > 1,
+                                    sliced is not None and sliced.weight_partition == "sharded"))
     return tuple(result)
 
 

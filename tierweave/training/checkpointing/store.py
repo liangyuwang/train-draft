@@ -52,6 +52,8 @@ class ParameterStoreState:
                  replica_validation: str = "exact") -> None:
         if type(replica_validation) is not str or replica_validation not in {"exact", "off"}:
             raise ValueError("replica_validation must be 'exact' or 'off'")
+        if getattr(store, "weight_partition", None) == "sharded":
+            raise ValueError("FSDP shards require a shard-aware checkpoint")
         self.store = store
         self.replica_validation = replica_validation
         self.parameter_shards = dict(parameter_shards or {})

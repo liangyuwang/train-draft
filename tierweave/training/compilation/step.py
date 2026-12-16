@@ -28,6 +28,7 @@ from .bindings import require_step_bindings
 from .resources import bind_topology_resources
 from .updates import UpdateGraphBuilder
 from .owner_transfer import plan_owner_transfers
+from .sharded import ShardedWeights
 from ..state.optimizer_buckets import CpuOptimizerBucket
 from .validation import chunk_invocations
 
@@ -95,6 +96,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
     owner_transfers = ()
     sliced_optimizer_plan = None
     sliced = getattr(store, "sliced_plan", None)
+    sharded = None
     if sliced is not None and request.whole_owner_group is not None:
         raise ValueError("Sliced and whole-owner transfers cannot be combined")
     if sliced is not None or request.whole_owner_group is not None:
@@ -104,6 +106,13 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
         owner_transfers = plan_owner_transfers(request.whole_owner_group, request.layout_plan, store, communicator)
         if sliced is not None:
             sliced_optimizer_plan = sliced.optimizer_tasks
+            if sliced.weight_partition == "sharded":
+                if request.topology.pp_degree != 1 or request.pipeline.virtual_chunks != 1:
+                    raise ValueError("Sharded weights require a single logical stage")
+                if request.retained_keys or any(call.activation_policy != "recompute" for call in request.invocations):
+                    raise ValueError("Sharded weights require recompute for every invocation")
+                sharded = ShardedWeights(owner_transfers)
+                lowerer.rank_context.sharded = sharded
     certificate: tuple[Any, ...] = (() if request.layout_plan is None and distributed_mesh is None else (
         distributed_mesh, None if request.layout_plan is None else request.layout_plan.signature,
         request.parameter_order, len(batches),
@@ -148,6 +157,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             optimizer_window=request.config.optimizer_window,
             owner_transfers=owner_transfers,
             sliced_optimizer_plan=sliced_optimizer_plan,
+            weight_uses=sharded.uses if sharded is not None else (),
         )
         graph = TaskGraph(scheduling=request.scheduling,
                           communication_concurrency=request.communication_concurrency)
@@ -166,6 +176,9 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             # Every rank certifies the global wire geometry. Only participants
             # possess a given stage's recipes and agree on their digest.
             certificate += (("sliced", tuple(item.id for item in owner_transfers)),)
+            if sharded is not None:
+                certificate += (("sharded", tuple((call.id, tuple(call.block.parameter_keys))
+                                                 for call in request.invocations)),)
             if sliced_optimizer_plan is not None:
                 # Unit boundaries, compute hosts, rectangle routes and the
                 # window must agree even if the RS and AG shapes are equal.
@@ -175,6 +188,8 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             certificate += ((whole.mode, whole.group, whole.recipe_digest),)
     block_calls = (lowerer.bind_communication(graph, joint_plan.block_orders)
                    if request.block_plans is not None and joint_plan is not None else ())
+    if sharded is not None:
+        block_calls += sharded.bind(graph, joint_plan.update_orders, store, communicator, lowerer.rank_context.version_for)
     publication_readers = tuple(lowerer.retained_reader_releases)
     if request.store.device.type == "cpu" and any(
             entry.spec.residency is Residency.RESIDENT for entry in request.store.entries.values()):

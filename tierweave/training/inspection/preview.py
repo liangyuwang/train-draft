@@ -384,11 +384,16 @@ class _PoolMetadata:
 @dataclass(frozen=True)
 class _ParameterMetadata:
     spec: ParameterSpec
-    backing: _TensorMetadata
+    logical_shape: tuple[int, ...]
+    backing: _TensorMetadata | None
     gradient: _TensorMetadata
     optimizer_state: Mapping[str, _TensorMetadata]
     master: _TensorMetadata | None
     version: int = 0
+
+    @property
+    def gpu_weight(self) -> _TensorMetadata | None:
+        return self.backing if self.spec.residency is Residency.RESIDENT else None
 
 
 @dataclass(frozen=True)
@@ -401,6 +406,10 @@ class _StoreMetadata:
     bucket_order: tuple[str, ...]
     layout_plan: BucketLayoutPlan | None = None
     sliced_plan: SlicedPlan | None = None
+
+    @property
+    def weight_partition(self) -> str:
+        return self.sliced_plan.weight_partition if self.sliced_plan is not None else "replicated"
 
     def optimizer_branches_disjoint(self, bucket: BucketLayout) -> bool:
         """The planned allocator assigns separate regions to distinct keys."""
@@ -434,7 +443,7 @@ def _loss_metadata(*args: Any) -> Any:
 
 
 def _parameter_precision_report(parameter: ParameterPrecision, device: str,
-                                cpu_optimizer_keys: set[str]) -> dict[str, Any]:
+                                cpu_optimizer_keys: set[str], sharded: bool) -> dict[str, Any]:
     """Describe the implemented tensor paths without claiming kernel arithmetic."""
     location = lambda residency: "cpu" if residency == "cpu" else device
     cpu_optimizer = parameter.key in cpu_optimizer_keys
@@ -477,6 +486,11 @@ def _parameter_precision_report(parameter: ParameterPrecision, device: str,
             "owner_only": True, "control": "fixed_dtype",
         },
     }
+    if sharded:
+        roles["weight"]["backing"] = None
+        roles["weight"]["storage"].update(partition="sharded", source="master_weight")
+        roles["weight"]["communication"] = {"gather_wire_dtype": parameter.weight_dtype}
+        roles["gradient"]["storage"]["partition"] = "sharded"
     boundary = parameter.optimizer_cpu_offload_boundary
     phases = []
     for index, phase in enumerate(parameter.optimizer_phases):
@@ -504,7 +518,7 @@ def _parameter_precision_report(parameter: ParameterPrecision, device: str,
 
 
 def _describe_invocation(call: InvocationDescription, resolved: Invocation, device: str,
-                         cpu_optimizer_keys: set[str]) -> dict[str, Any]:
+                         cpu_optimizer_keys: set[str], sharded: bool) -> dict[str, Any]:
     # Communication resource maps are immutable views, not deepcopy targets.
     communication = call.communication
     return {
@@ -512,7 +526,7 @@ def _describe_invocation(call: InvocationDescription, resolved: Invocation, devi
         "forward_seconds": call.forward_seconds, "backward_seconds": call.backward_seconds,
         "activation_policy": call.activation_policy, "activation_bytes": call.activation_bytes,
         "precision": {**resolved.precision.to_dict(),
-                      "parameters": [_parameter_precision_report(parameter, device, cpu_optimizer_keys)
+                      "parameters": [_parameter_precision_report(parameter, device, cpu_optimizer_keys, sharded)
                                      for parameter in resolved.precision.parameters],
                       "math_scope": "tensor dtypes; kernel accumulation and backend math modes are adapter/backend contracts"},
         "communication": None if communication is None else {
@@ -531,6 +545,7 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int,
     plan = description.layout_plan
     managed = plan.optimizer_plan.tasks_by_key if plan is not None and plan.optimizer_plan is not None else ()
     slices = {} if sliced_plan is None else {region.key: region for region in sliced_plan.slices(rank)}
+    sharded = sliced_plan is not None and sliced_plan.weight_partition == "sharded"
     for parameter in description.parameters:
         placement = parameter.placement
         if rank not in groups[placement.group].ranks:
@@ -543,13 +558,15 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int,
                              optimizer_state_residency=parameter.optimizer_state_residency,
                              grad_storage_dtype=parameter.grad_storage_dtype,
                              gradient_reduction_device=parameter.gradient_reduction_device)
-        backing = _TensorMetadata(placement.shape, placement.dtype)
+        backing = None if sharded else _TensorMetadata(placement.shape, placement.dtype)
         if sliced_plan is not None:
             sliced_plan.validate_config(placement.key, parameter.optimizer)
         owns = rank == owner if sliced_plan is None else placement.key in slices
-        shape = (slices[placement.key].numel,) if placement.key in slices else placement.shape
+        shape = placement.shape
+        if sliced_plan is not None:
+            shape = (slices[placement.key].numel,) if owns else (0,)
         master = _TensorMetadata(shape, "float32") if owns else None
-        gradient = _TensorMetadata(placement.shape, parameter.grad_storage_dtype)
+        gradient = _TensorMetadata(shape if sharded else placement.shape, parameter.grad_storage_dtype)
         state = {}
         if owns and placement.key not in managed:
             # A flat owner view is storage. Validate the declared matrix or
@@ -561,7 +578,7 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int,
             state = {item.name: _TensorMetadata(shape if sliced_plan else item.shape, item.dtype)
                      for item in math_plan.states}
         entries[placement.key] = _ParameterMetadata(
-            spec, backing, gradient, MappingProxyType(state), master,
+            spec, placement.shape, backing, gradient, MappingProxyType(state), master,
         )
     if description.layout_plan is not None:
         buckets = tuple(bucket for bucket in description.layout_plan.buckets
@@ -589,7 +606,7 @@ def _resource_metadata(
     slot_layouts: tuple[dict[str, Any], dict[str, Any]],
     retained_memory: Mapping[str, Any],
 ) -> dict[str, Any]:
-    backing = sum(entry.backing.nbytes for entry in store.entries.values())
+    backing = sum(entry.backing.nbytes for entry in store.entries.values() if entry.backing is not None)
     cpu_masters, device_masters = (
         sum(entry.master.nbytes for entry in store.entries.values()
             if entry.master is not None and entry.spec.master_weight_residency == location)
@@ -600,8 +617,7 @@ def _resource_metadata(
             if entry.spec.optimizer_state_residency == location)
         for location in ("cpu", "device")
     )
-    resident = sum(entry.backing.nbytes for entry in store.entries.values()
-                   if entry.spec.residency is Residency.RESIDENT)
+    resident = sum(entry.gpu_weight.nbytes for entry in store.entries.values() if entry.gpu_weight is not None)
     gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
                     if entry.spec.gradient_residency == "device")
     cpu_gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
@@ -609,7 +625,9 @@ def _resource_metadata(
     reduced_gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
                             if entry.spec.host_gradient_reduction and entry.master is not None)
     buffers = () if store.layout_plan is None else store.layout_plan.buffers_for_rank(store.rank)
-    if store.sliced_plan is not None:
+    if store.weight_partition == "sharded":
+        buffers = store.sliced_plan.persistent_buffers(store.rank)
+    elif store.sliced_plan is not None:
         buffers = tuple(b for b in buffers if b.kind not in {"master", "state"}) + store.sliced_plan.buffers(store.rank)
     if store.layout_plan is not None:
         # Count allocated arena capacities, including any explicitly reserved
@@ -712,6 +730,14 @@ def _resource_metadata(
         local = plan.for_rank(store.rank)
         report["optimizer_slices"] = [asdict(part) for part in plan.slices(store.rank)]
         report["wire_padding_bytes"] = sum(t.width - t.valid_numel(store.rank) for t in local) * 4
+        if store.weight_partition == "sharded":
+            report["copy_policy"] = {
+                "weight": "gather each key from the committed master shards and release after its reader",
+                "gradient": "sum each contribution by reduce-scatter and accumulate only valid owner intervals",
+                "optimizer_units": "valid flat intervals with per-key AdamW settings",
+                "commit": "advance local shards without gathering a full replica",
+            }
+            return report
         # One pinned slot carries valid data in both directions. With both
         # fields on CPU, only the gradient and updated master cross devices.
         if cpu_masters:
@@ -745,6 +771,7 @@ def compile_training_preview(
     max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
     _whole_owner_group: str | None = None,
     optimizer_partition: str = "bucket",
+    weight_partition: str = "replicated",
     sliced_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
 ) -> ExecutionPlanPreview:
     """Compile all ranks through TrainingEngine and return inert inspection data.
@@ -756,6 +783,7 @@ def compile_training_preview(
     Numerical correctness and physical overlap are not certified by a preview.
     Sliced Muon uses a complete storage matrix unless sliced_unit_layouts
     declares independent row or column blocks for that key.
+    Sharded weights use sliced AdamW and materialize each key for its readers.
     """
     if not isinstance(description, TrainingDescription):
         raise TypeError("description must be a TrainingDescription")
@@ -764,7 +792,9 @@ def compile_training_preview(
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
     backend = default_group_backend(description.device_type)
     sliced_plan = plan_optimizer_partition(optimizer_partition, description.layout_plan,
+                                            weight_partition=weight_partition,
                                             sliced_unit_layouts=sliced_unit_layouts)
+    sharded = weight_partition == "sharded"
     policy, fields = _field_metadata(description, sliced_plan)
     if sliced_plan is not None and _whole_owner_group is not None:
         raise ValueError("Select only one of whole-owner and sliced transfers")
@@ -815,6 +845,7 @@ def compile_training_preview(
                        for rank, calls in resolved_invocations.items()}
     graphs, manifests, resources, coalescing_candidates = {}, {}, [], {}
     update_orders = None
+    certificate = None
     transfers = ()
     sliced_optimizer = None
     local_cpu = (mesh.world_size == 1 and description.virtual_chunks == 1
@@ -842,6 +873,12 @@ def compile_training_preview(
                         for _ in range(description.microbatches))
         compiled = engine.compile_step(batches, _loss_metadata if stage == mesh.pp_degree - 1 else None,
                                        capture_external_stream=False)
+        if sharded:
+            # Equal-shaped keys can swap places without changing any wire
+            # shapes. Compare the same use-site certificate as live admission.
+            if certificate is not None and compiled.certificate != certificate:
+                raise ValueError("Ranks disagree on sharded weight uses")
+            certificate = compiled.certificate
         if (fields is not None or selections) and update_orders is None and compiled.joint_plan is not None:
             update_orders = dict(compiled.joint_plan.update_orders)
             transfers = compiled.joint_plan.owner_transfers
@@ -886,7 +923,7 @@ def compile_training_preview(
                         "grad_storage_dtype": parameter.grad_storage_dtype,
                         "optimizer": asdict(parameter.optimizer)} for parameter in description.parameters],
         "invocations": [{"rank": rank.rank, "calls": [
-            _describe_invocation(call, resolved, description.device_type, cpu_optimizer_keys)
+            _describe_invocation(call, resolved, description.device_type, cpu_optimizer_keys, sharded)
             for call, resolved in zip(rank.invocations, resolved_invocations[rank.rank])
         ]} for rank in description.ranks],
         "gradient_statistics": {
@@ -934,7 +971,20 @@ def compile_training_preview(
             "Duration annotations are supplied estimates; physical communication overlap is unmeasured.",
         ),
     }
-    if transfers:
+    if sharded:
+        metadata["weight_partition"] = weight_partition
+        metadata["fsdp"] = {
+            "weight_source": "master", "release": "after_use", "prefetch": False,
+            "keys": {t.keys[0]: {
+                "group": t.group, "rank_order": t.ranks, "elements_per_owner": t.width,
+                "valid_elements_per_owner": tuple(t.sliced.valid_numel(rank) for rank in t.ranks),
+                "padding_elements": t.numel - t.sliced.numel,
+                "gather_temporary_bytes": t.staging_bytes,
+                "reduce_temporary_bytes": t.staging_bytes + t.clone_bytes,
+                "implementations": selections[t.group],
+            } for t in transfers},
+        }
+    elif transfers:
         reports = [{**t.describe(update_orders), "implementations": selections[t.group]} for t in transfers]
         if len(reports) == 1:
             metadata["sliced_transfer" if sliced_plan is not None else "whole_owner_transfer"] = reports[0]
@@ -948,7 +998,8 @@ def compile_training_preview(
                     update_orders[f"{phase}/{bucket.id}"] = update_orders[f"{phase}/{transfer.id}"]
     if sliced_plan is not None:
         metadata["optimizer_window_unit"] = "rank_local_update"
-        metadata["bucket_layout_scope"] = "base replica layout before slicing optimizer fields"
+        metadata["bucket_layout_scope"] = ("base layout before sharding weights, gradients and optimizer fields"
+                                           if sharded else "base replica layout before slicing optimizer fields")
         layout = description.layout_plan
         metadata["sliced_cpu_bytes_by_location"] = {
             str(location): size for location, size in sliced_plan.cpu_bytes_by_location(layout).items()}

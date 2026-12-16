@@ -138,6 +138,18 @@ _CAPABILITIES = CapabilityCatalog((
                   + _tests("tests/test_sliced_checkpoint_gloo.py") + _tests("tests/test_sliced_checkpoint_validation.py")),
     ),
     CapabilitySpec(
+        "training.fsdp", "implemented",
+        "Gather FP32 weights per use and accumulate reduced gradient shards before a local AdamW update.",
+        conditions=("Select sliced optimizer fields and sharded weights on a single logical stage.",
+                    "Use one full replica group with the same invocation and parameter order on every rank.",
+                    "Use device masters and moments, eager direct AdamW and recompute every invocation.",
+                    "Budget each padded transfer and the live weight and gradient views."),
+        limitations=("Immediate release without prefetch. The FP32 master serves as the committed weight shard.",
+                     "Checkpointing, inference handoff, packed layouts and block communication are unsupported.",
+                     "GPU performance and overlap require separate validation."),
+        evidence=_tests("tests/test_fsdp_preview.py") + _tests("tests/test_fsdp_gloo.py"),
+    ),
+    CapabilitySpec(
         "training.sliced_muon", "implemented",
         "Keep Muon momentum on flat owners and send only split matrix units to a compute rank.",
         conditions=("Sliced device FP32 storage and eager direct Muon, optionally mixed with AdamW.",

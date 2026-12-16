@@ -1,5 +1,26 @@
 # Validation boundaries
 
+## Stage 5a single-stage FSDP
+
+Four disjoint unittest batches covered all 356 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,222 tests, 3,171 passed and 51 were skipped.
+
+On 2026-12-16, [two-rank CPU/Gloo training](../tests/test_fsdp_gloo.py)
+ran two AdamW updates with two microbatches each. For one use per batch,
+the manifest and submitted calls contained four weight AGs and two gradient
+RSs per step. Every AG read the same committed version within a step.
+Loss, reduced gradient slices, clipped updates and both moments matched a
+single-process reference. The 15-element case held 128 and 112 bytes in
+persistent arenas on the two ranks. Empty owners still joined the schedule.
+After the step, no observed full communication storage remained reachable.
+
+[State tests](../tests/test_fsdp_state.py) checked lease ownership, failed
+execution cleanup, padding and publication order. [Preview tests](../tests/test_fsdp_preview.py)
+checked per-key cuts, bounded views, implicit and explicit single-stage
+layouts and rejection of PP and VPP. A mismatched invocation on one rank
+failed before executor submission. CPU evidence covers the explicit
+lifecycle and does not establish device peak memory or communication speed.
+
 ## Stage 4 sliced Muon
 
 Four disjoint unittest batches covered all 353 test modules on macOS arm64

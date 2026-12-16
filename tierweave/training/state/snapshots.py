@@ -35,6 +35,10 @@ def direct_optimizer_signature(config, shape, unit_layout=None):
 class _StateSnapshots:
     """Private implementation fragment sharing the authoritative store state."""
 
+    def _require_replicated_snapshot(self) -> None:
+        if getattr(self, "weight_partition", None) == "sharded":
+            raise ValueError("FSDP shards require a shard-aware checkpoint")
+
     def _checkpoint_optimizer_ownership(self) -> dict[str, Any]:
         """Global state-copy identities for local parameters, without native handles."""
         return {
@@ -104,6 +108,7 @@ class _StateSnapshots:
         Device-resident authoritative components are copied synchronously to
         CPU here. Training must already be drained before checkpointing starts.
         """
+        self._require_replicated_snapshot()
         with self.lock:
             self.weights.require_drained()
             self._validate_storage_bindings()
@@ -394,6 +399,7 @@ class _StateSnapshots:
     def _validate_checkpoint(self, checkpoint: Mapping[str, Any]) -> Mapping[str, Any]:
         import torch
 
+        self._require_replicated_snapshot()
         self.weights.require_drained()
         self._validate_storage_bindings()
         self._require_optimizer_tasks_drained()

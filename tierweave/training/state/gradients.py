@@ -50,6 +50,8 @@ class _GradientLifecycle:
             self.weights.require_version(version)
             self._validate_storage_bindings()
             self._require_optimizer_task_version(version)
+            if self.weight_partition == "sharded" and self._sliced_version != version:
+                raise RuntimeError("Cannot begin a step with an unpublished sharded update")
             if any(entry.master is not None and entry.master_version != version
                    for entry in self.entries.values()):
                 raise RuntimeError("Cannot begin a step with an unpublished master version")
@@ -140,6 +142,8 @@ class _GradientLifecycle:
                 self._live_cpu_transfers.pop(id(packet), None)
 
     def accumulate(self, key: str, gradient: Any) -> None:
+        if self.weight_partition == "sharded":
+            raise RuntimeError("Sharded gradients require an explicit reduce-scatter")
         if self.entries[key].spec.gradient_residency == "cpu":
             raise RuntimeError("CPU gradients require the explicit D2H/accumulation path")
         if gradient is not None:

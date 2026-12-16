@@ -5,6 +5,7 @@ This package owns training state over the runtime weight store. Start with
 
 | File | Responsibility |
 | --- | --- |
+| [sharded.py](sharded.py) | Transient gathered leases, reduced shard accumulation and weight versions for [FSDP](../../../docs/training_sharding.md#single-stage-fsdp) |
 | [ownership.py](ownership.py) | Parameter identities, replica groups and optimizer subgroup owners |
 | [layout.py](layout.py) | Buckets, optimizer copies, persistent regions and CPU routes |
 | [sliced.py](sliced.py) | Valid key intervals and persistent optimizer fields for [sliced AdamW](../../../docs/training_sharding.md#sliced-adamw) |

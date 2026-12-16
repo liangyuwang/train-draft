@@ -106,7 +106,12 @@ class TrainingFieldMap:
         """Detached report. Index shared arenas and task state once, independently of key count."""
         plan = self.layout.optimizer_plan
         entries, transfers, arenas = {}, [], {}
-        for bucket in self.layout.buckets:
+        sharded = _sliced_plan is not None and _sliced_plan.weight_partition == "sharded"
+        # A sharded weight has its own wire interval even when its base bucket
+        # contains several keys. Each such interval starts at zero.
+        buckets = (tuple(b for t in _sliced_plan.transfers for b in t.buckets)
+                   if sharded else self.layout.buckets)
+        for bucket in buckets:
             transfers.append({
                 "bucket": bucket.id, "keys": bucket.keys, "stage": bucket.stage, "group": bucket.group,
                 "norm_owner": bucket.owner_rank, "owners": bucket.owner_ranks,
@@ -124,10 +129,11 @@ class TrainingFieldMap:
                 }
         buffers = self.layout.buffers
         if _sliced_plan is not None:
-            # A replication bucket still owns the full weight and gradient views.
-            # Only the valid parts of each optimizer field occupy new arenas.
-            buffers = tuple(b for b in buffers if b.kind not in {"master", "state"}) + tuple(
-                b for rank in _sliced_plan.ranks for b in _sliced_plan.buffers(rank))
+            if sharded:
+                buffers = tuple(b for rank in _sliced_plan.ranks for b in _sliced_plan.persistent_buffers(rank))
+            else:
+                buffers = tuple(b for b in buffers if b.kind not in {"master", "state"}) + tuple(
+                    b for rank in _sliced_plan.ranks for b in _sliced_plan.buffers(rank))
             for entry in entries.values():
                 entry["owner_slices"] = []
             for rank in _sliced_plan.ranks:
@@ -140,9 +146,7 @@ class TrainingFieldMap:
             for transfer in transfers:
                 owners = sorted({part["rank"] for key in transfer["keys"]
                                  for part in entries[key]["owner_slices"]})
-                # Even a CPU master returns its valid interval to the device
-                # before the all-gather publishes resident compute weights.
-                transfer.update(owners=owners, norm_owner=None, norm_owners=owners, device_publication=True)
+                transfer.update(owners=owners, norm_owner=None, norm_owners=owners, device_publication=not sharded)
         for arena in buffers:
             arenas[arena.id] = {
                 "kind": arena.kind, "state_name": arena.state_name, "dtype": arena.dtype,

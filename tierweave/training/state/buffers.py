@@ -7,6 +7,7 @@ from typing import Any, Mapping, Sequence
 
 from ...core.parameter_layout import ParameterPack, parameter_transfer_blocks
 from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout
+from .records import logical_shape
 from .sliced import SlicedPlan
 from .optimizer_buckets import (
     GROUPED_TRANSFORM, GROUPED_TRANSFORM_INPUT, CpuOptimizerBucket, cpu_adamw_split, plan_cpu_optimizer_work,
@@ -23,7 +24,7 @@ TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
     "optimizer_in", "optimizer_out", "component_in", "component_out",
     "optimizer_transform_in", "optimizer_transform_out",
     GROUPED_TRANSFORM_INPUT, f"{GROUPED_TRANSFORM}_out",
-    "optimizer_task_compute", "sliced_optimizer_units",
+    "optimizer_task_compute", "sliced_optimizer_units", "sharded_weights", "sharded_gradients",
 })
 
 
@@ -54,10 +55,11 @@ def buffer_plan_metadata(
     optimizer_configs = None if compiled_optimizer else {}
     for key, entry in entries.items():
         spec = entry.spec
-        parameters[key] = (entry.backing.numel(), spec.dtype, spec.residency.value, tuple(entry.optimizer_state))
+        shape = logical_shape(entry)
+        parameters[key] = (math.prod(shape), spec.dtype, spec.residency.value, tuple(entry.optimizer_state))
         gradient_residencies[key] = spec.gradient_residency
         if key not in managed:
-            optimizer_plans[key] = get_optimizer(spec.optimizer).plan(tuple(entry.backing.shape), spec.optimizer)
+            optimizer_plans[key] = get_optimizer(spec.optimizer).plan(shape, spec.optimizer)
         if optimizer_configs is not None:
             optimizer_configs[key] = spec.optimizer
     return {
@@ -341,6 +343,14 @@ def buffer_slot_layouts(
             host[group_name] = device[group_name] = (sizes, optimizer_window)
     if gradient_receives:
         host["gradients"] = (gradient_receives, grad_transfer_window)
+    if sliced_plan is not None and sliced_plan.weight_partition == "sharded":
+        # Recompute keeps the gathered weights through backward. The reduced
+        # gradient shard and any backend clone are communication resources.
+        peak = max((sum(item.width * len(item.ranks) for item in map(sliced_plan.for_key, keys))
+                    for keys in calls), default=0)
+        if peak:
+            device["sharded_weights"] = ({"float32": peak}, 1)
+            device["sharded_gradients"] = ({"float32": peak}, 1)
     valid = sliced_plan.valid_numel(rank) if sliced_plan is not None else 0
     if valid:
         # One update across local chunks. Copies in opposite directions

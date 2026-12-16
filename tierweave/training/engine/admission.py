@@ -14,6 +14,7 @@ from ...core.cache import VersionedDict
 from ..adapters.layouts import validate_invocation_layouts
 from ..optimizers import get_optimizer
 from ..optimizers.registry import CPU_DIRECT_KIND, builtin_calculation, independent_optimizer_commit
+from ..optimizers.runtime import logical_shape
 from ..state.layout import BucketLayout
 from ..state.optimizer_buckets import cpu_adamw_split
 from ..state.records import ParameterSpec
@@ -59,7 +60,7 @@ class StorageSignatures:
         algorithm_guards: dict[tuple[str, bool], tuple[Any, ...]] = {}
         for key in self._keys:
             entry = entries[key]
-            shape = tuple(entry.backing.shape)
+            shape = logical_shape(entry)
             previous = self._records.get(key)
             algorithm = previous[4] if previous is not None and entry.spec is previous[0] else get_optimizer(entry.spec.optimizer)
             spec = entry.spec

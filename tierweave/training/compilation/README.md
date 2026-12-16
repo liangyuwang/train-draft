@@ -5,6 +5,7 @@ This package lowers explicit training metadata into one task graph. Start at
 
 | File | Responsibility |
 | --- | --- |
+| [sharded.py](sharded.py) | Per-invocation gathers, temporary gradient views and reduce-scatter calls for [FSDP](../../../docs/training_sharding.md#single-stage-fsdp) |
 | [contracts.py](contracts.py) | `Microbatch`, `CompiledStep` and `StepResult` records |
 | [step.py](step.py) | `StepCompileRequest` and complete step graph assembly |
 | [blocks.py](blocks.py) | Block/chunk forward-backward lowering and staging lifetimes |

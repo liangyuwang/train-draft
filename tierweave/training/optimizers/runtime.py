@@ -139,6 +139,12 @@ class _PlanCheck:
     guard: tuple[Any, ...]
 
 
+def logical_shape(entry: Any) -> tuple[int, ...]:
+    """Shape seen by the optimizer, independent of a local storage interval."""
+    shape = getattr(entry, "logical_shape", None)
+    return tuple(entry.backing.shape if shape is None else shape)
+
+
 class OptimizerRuntimeAdmission:
     """Validate all local and remote task recipes before any step mutation.
 
@@ -166,7 +172,7 @@ class OptimizerRuntimeAdmission:
                 for shard in task.shards:
                     by_key.setdefault(shard.key, []).append(task)
             tasks_by_key = {key: tuple(tasks) for key, tasks in by_key.items()}
-        identity = tuple((key, id(entry.spec.optimizer), tuple(entry.backing.shape))
+        identity = tuple((key, id(entry.spec.optimizer), logical_shape(entry))
                          for key, entry in entries.items())
         if not changed and identity == self._entry_identity:
             return
@@ -187,7 +193,7 @@ class OptimizerRuntimeAdmission:
                 for task in tasks:
                     add(entry.spec.optimizer, task.math_shape, task.math_plan)
             else:
-                add(entry.spec.optimizer, tuple(entry.backing.shape))
+                add(entry.spec.optimizer, logical_shape(entry))
         for task in task_records:
             add(task.optimizer, task.math_shape, task.math_plan)
         checks, configs, types = [], {}, {}

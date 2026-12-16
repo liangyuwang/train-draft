@@ -21,6 +21,7 @@ from ...core.task_values import TaskValue
 from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, ParameterRegion
 from ..state.optimizer_buckets import CpuOptimizerBucket, cpu_adamw_split, plan_cpu_optimizer_work
 from ..state.store import ParameterStore
+from ..state.records import logical_shape
 from .bindings import require_step_bindings
 from .cpu_optimizer import lower_cpu_optimizer_work, lower_cpu_update, respect_publication_order
 from .joint import bucket_collective_call
@@ -115,7 +116,7 @@ def describe_local_buckets(
     result = []
     for key in keys:
         entry = store.entries[key]
-        shape = tuple(entry.backing.shape)
+        shape = logical_shape(entry)
         size = math.prod(shape)
         result.append(BucketLayout(
             key, (key,), parameter_groups.get(key, "world"), 0,
@@ -235,6 +236,7 @@ class UpdateGraphBuilder:
         })
         self.owner_transfers = tuple(item for item in owner_transfers if store.rank in item.ranks)
         self.sliced = getattr(store, "sliced_plan", None)
+        self.sharded = self.sliced is not None and self.sliced.weight_partition == "sharded"
         planned = () if self.sliced is None else self.sliced.for_rank(store.rank)
         local = tuple(item.sliced for item in self.owner_transfers if item.sliced is not None)
         if len(planned) != len(local) or any(a is not b for a, b in zip(planned, local)):
@@ -243,7 +245,7 @@ class UpdateGraphBuilder:
             raise ValueError("Sliced Muon requires its matching unit plan")
         if owner_transfers and (communication_orders is None or communicator is None or not update_parameters):
             raise ValueError("Owner transfers require a joint communication plan and an active optimizer")
-        transfers = self.owner_transfers or self.buckets
+        transfers = () if self.sharded else (self.owner_transfers or self.buckets)
         required = [token for transfer in transfers
                     for token in (f"reduce/{transfer.id}", f"publish/{transfer.id}")]
         required.extend(f"owner_sync/{bucket.id}" for bucket in self.buckets
@@ -361,7 +363,11 @@ class UpdateGraphBuilder:
                                 key=lambda key: self.orders[f"reduce/{key}"])
         previous_copy = dict(zip(staged_buckets[self.settings.grad_transfer_window:], staged_buckets))
         final_orders = {}
-        owner_calls = tuple((item, *item.calls(self.orders)) for item in self.owner_transfers)
+        owner_calls = tuple((item, *item.calls(self.orders)) for item in self.owner_transfers if not item.sharded)
+        if self.sharded:
+            # Each final producer is already an RS accumulating the local
+            # interval. Several keys can share the same original bucket.
+            reductions.update(last_backward)
         for transfer, rs, _ in owner_calls:
             reduced = add(f"reduce/{transfer.id}", Lane.COMM,
                 lambda ctx, item=transfer, call=rs: reduce_gradients(ctx, item, self.store, self.communicator, call),
@@ -371,7 +377,7 @@ class UpdateGraphBuilder:
             manifest.append(rs)
             for bucket in transfer.buckets:
                 reductions[bucket.id] = subgroup_reductions[bucket.id] = reduced
-        for bucket in self.buckets if not owner_calls else ():
+        for bucket in self.buckets if not self.owner_transfers else ():
             key = bucket.id
             deps = (*(last_backward[member] for member in bucket.keys), *reduction_dependencies)
             staged = None
@@ -447,10 +453,11 @@ class UpdateGraphBuilder:
             # completes, independently of other chunks on this physical rank.
             for index, part in enumerate(self.sliced.for_rank(self.store.rank) if self.sliced else ()):
                 sliced_keys = tuple(region.key for region in part.slices(self.store.rank))
+                source = part.buckets[0].keys[0] if self.sharded else part.buckets[0].id
                 partial = add(f"gradient_statistics/part{index}", Lane.AUX_COMPUTE,
                     lambda ctx, members=sliced_keys: calculation(
                         (self.store.optimizer_gradient(key) for key in members), device=self.store.device),
-                    (reductions[part.buckets[0].id],), priority=10)
+                    (reductions[source],), priority=10)
                 partials["device"].append(partial)
                 local_statistics_ids.update(dict.fromkeys(sliced_keys, partial))
             for bucket in self.buckets if self.sliced is None else ():
@@ -610,8 +617,11 @@ class UpdateGraphBuilder:
             else:
                 local_update = lower_sliced_update(self.store, add=add, prefix=f"optimizer/{update}",
                     ready=ready, version=self._version, acceptance_id=acceptance_id, cleanup=cleanup)
+            if self.sharded:
+                commits.append(add("optimizer/sharded/commit", Lane.CPU,
+                    lambda ctx: self.store.commit_sharded_weights(self._version(ctx) + 1), (local_update,)))
         independent_commit = cache(independent_optimizer_commit)
-        for position, bucket in enumerate(self.buckets):
+        for position, bucket in enumerate(() if self.sharded else self.buckets):
             key = bucket.id
             owner = self.local_owners[key]
             bucket_releases = tuple(dict.fromkeys(

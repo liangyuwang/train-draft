@@ -10,8 +10,8 @@ are available independently. AdamW can combine transfers across
 [whole owners](#whole-owner-transfer) or [field slices](#sliced-adamw).
 [Sliced Muon](#sliced-muon) separates momentum ownership from the device
 that temporarily processes a complete matrix.
-Default optimizer assignments and checkpoint
-formats remain unchanged. The [migration plan](#migration-plan)
+[Single-stage FSDP](#single-stage-fsdp) gathers weights for individual
+uses. Default optimizer assignments and checkpoint formats remain unchanged. The [migration plan](#migration-plan)
 defines what to demonstrate before enabling each new path.
 
 **Proposed direction.** Keep one training compiler and one execution graph
@@ -245,7 +245,7 @@ The labels describe data flow. Configuration names remain open.
 | Current whole-parameter ZeRO-1 | Full replica | Full | Whole buckets per subgroup owner, with explicit task hosts where needed | Reduce, optional AR among owners, subgroup broadcast |
 | [Sliced ZeRO-1](#sliced-adamw) | Full replica | Full accumulation | Regions per owner | RS to update regions, AG updated weights |
 | Optional ZeRO-2 layout | Full replica | Retained shards | Sharded | RS as gradients become ready, AG updated weights |
-| Proposed FSDP | Persistent shard | Retained shards | Sharded | AG before use, optionally again for backward, RS gradients |
+| [FSDP](#single-stage-fsdp) | Persistent shard | Retained shards | Sharded | AG before use, optionally again for backward, RS gradients |
 | Proposed HSDP | Shard replicated across groups | Shards synchronized across copies | Corresponding copies of shards | AG and RS inside each shard group, AR across matching replicas |
 
 A whole bucket can remain the preferred assignment. Separate the transfer
@@ -438,6 +438,44 @@ per-rank group payload. Device slots report the window budget. These figures
 exclude matrix kernel workspace and transport-library allocations. Explicit
 heads use batched math, whose rounding can differ from individual 2D calls,
 especially with BF16 orthogonalization.
+
+### Single-stage FSDP
+
+Set both `optimizer_partition="sliced"` and `weight_partition="sharded"`
+on the planned store and metadata preview. The default weight partition is
+`"replicated"`. Start with direct eager AdamW, resident device FP32 fields,
+a single replica group and the explicit shard collectives used by sliced
+ZeRO-1. A supplied pipeline layout and the engine's implicit layout follow
+the same rule. Exactly one logical stage is required. PP and VPP remain
+available to replicated compute weights. Physical parameter packs, host
+offload and sharded Muon are outside this path.
+
+Each key is cut independently, including when a bucket has multiple keys.
+The original bucket layout supplies parameter shapes, placement constraints,
+groups and order. Its full buffer templates do not describe the resulting
+allocation. The [store](../tierweave/training/state/sharded.py) retains
+only a flat reduced gradient, two moments and a master that also serves as
+the committed weight shard. For a 15-element matrix split 8/7 the FP32
+persistent payload is 128 and 112 bytes. An empty owner still participates.
+Inspect `metadata.fsdp`, the field map and the per-rank persistent buffers
+to distinguish allocated values from padding.
+
+The [compiler](../tierweave/training/compilation/sharded.py) gathers each
+declared key before forward, releases the temporary lease after use and
+gathers the same version again for recomputed backward. A sum RS returns
+each backward contribution to its valid accumulator. Gradient acceptance
+and clipping use those accumulated intervals. The final commit advances
+the version after old readers and the optimizer finish. No publication
+AG is needed. For a single use per microbatch, two microbatches therefore
+issue four AGs and two RSs per key. This immediate-release schedule has
+no prefetch and rejects retained forward graphs.
+
+Independent slots bound the full weights and gradients of one invocation.
+Include any padding, the communication lane's temporary buffers, transport
+fallbacks, optimizer work, activations and backend workspace when budgeting
+device memory. The first path takes complete CPU inputs at initialization
+and leaves no full backing in the store. Recovery and inference handoff
+require separate shard-aware admission.
 
 ## Shard groups, replicas and capacity
 
@@ -822,16 +860,17 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–4 have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+**Stages 0–5a have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
 [name selection](validation.md#stage-1-optimizer-selection),
 [field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives),
 [shared transfers](validation.md#stage-3a-whole-owner-transfer),
 [sliced AdamW](validation.md#stage-3b-sliced-adamw),
 [checkpoint recovery](validation.md#stage-3c-sliced-recovery),
 [pipeline execution](validation.md#stage-3d-sliced-pipelines),
-[optional placement](validation.md#stage-3e-sliced-placement) and
-[sharded momentum](validation.md#stage-4-sliced-muon).
-The next milestone is Stage 5a, single-stage FSDP with direct AdamW.
+[optional placement](validation.md#stage-3e-sliced-placement),
+[sharded momentum](validation.md#stage-4-sliced-muon) and
+[the FSDP lifecycle](validation.md#stage-5a-single-stage-fsdp).
+The next milestone is Stage 5b, recovery and reuse of committed shards.
 
 ```mermaid
 flowchart TD

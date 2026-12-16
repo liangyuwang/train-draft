@@ -27,6 +27,8 @@ def weight_source(trainer: TrainingEngine | ParameterStore, *, participant: int 
     store = engine.store if engine is not None else trainer
     if not isinstance(store, ParameterStore):
         raise TypeError("weight_source requires a TrainingEngine or ParameterStore")
+    if getattr(store, "weight_partition", None) == "sharded":
+        raise ValueError("FSDP shards require a shard-aware weight source")
     if participant is None:
         participant = store.rank
     if type(participant) is not int or participant < 0:

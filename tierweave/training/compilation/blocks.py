@@ -18,6 +18,7 @@ from ...runtime.weights import Residency, lease_owns_storage
 from ...runtime.backends.device import device_operations_for
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
+from .sharded import ShardedGradients, ShardedWeights
 
 
 class _GradientPacket:
@@ -100,6 +101,7 @@ class RankLoweringContext:
     capture_external_stream: bool
     dynamic_step: bool
     expected_retirements: int
+    sharded: ShardedWeights | None = None
     graph: TaskGraph | None = field(default=None, init=False)
     last_backward: dict[str, str] = field(default_factory=dict, init=False)
     reader_releases: dict[str, list[str]] = field(init=False)
@@ -288,11 +290,17 @@ class _ChunkLowerer:
             raise ValueError("The first pipeline stage needs each microbatch input")
         self._copy_payload(f"mb{microbatch}/input", microbatch, "input", dependencies, output_id=task_id)
 
-    def _weights(self, name: str, keys: tuple[str, ...]) -> tuple[str | None, str]:
+    def _weights(self, name: str, keys: tuple[str, ...], source: str) -> tuple[str | None, str]:
         # The working set is the invocation's complete key set, which may span
         # multiple buckets. Weight views keep parameter identity and shape;
         # bucket layout only changes their backing storage and transfer slots.
         dependencies = [self.begin_id]
+        sharded = self.rank_context.sharded
+        if sharded is not None:
+            # One invocation slot. Wait for its inputs and actual retirement
+            # of the previous reader and any gradient transfers.
+            dependencies.extend((source, *self.rank_context.operation_releases[-1:]))
+            return None, sharded.acquire(self._add, name, keys, dependencies, self.store, self._version)
         if len(self.rank_context.operation_releases) >= self.rank_context.prefetch_depth:
             dependencies.append(self.rank_context.operation_releases[-self.rank_context.prefetch_depth])
         retained = self.rank_context.retained_keys
@@ -335,7 +343,7 @@ class _ChunkLowerer:
 
     def _release(
         self, name: str, microbatch: int, keys: tuple[str, ...], staged: str | None,
-        loaded: str, computed: str,
+        loaded: str, computed: str, reductions: Sequence[str] = (),
     ) -> str:
         def release(ctx: TaskContext) -> None:
             self.store.release_weights(ctx.get(loaded))
@@ -343,7 +351,7 @@ class _ChunkLowerer:
                 ctx.get(staged).release()
 
         dependencies = (loaded, computed) if staged is None else (staged, loaded, computed)
-        released = self._add(f"{name}/release", Lane.CPU, release, dependencies, priority=20)
+        released = self._add(f"{name}/release", Lane.CPU, release, (*dependencies, *reductions), priority=20)
         self.rank_context.operation_releases.append(released)
         self.cleanup.append(released)
         self._microbatch_cleanup.setdefault(microbatch, []).append(released)
@@ -368,8 +376,8 @@ class _ChunkLowerer:
         records: list[str] = []
         for index, call in enumerate(self.invocations):
             name = f"mb{microbatch}/f{index}"
-            staged, loaded = self._weights(name, call.block.parameter_keys)
             source = input_id if index == 0 else records[-1]
+            staged, loaded = self._weights(name, call.block.parameter_keys, source)
 
             def forward(ctx: TaskContext, block=call.block, src=source, load=loaded, first=index == 0,
                         declared=call.plan.contract("forward") is not None) -> Any:
@@ -453,17 +461,20 @@ class _ChunkLowerer:
             if retained:
                 loaded = self._retained_leases[microbatch, index]
             else:
-                staged, loaded = self._weights(name, call.block.parameter_keys)
+                staged, loaded = self._weights(name, call.block.parameter_keys, upstream)
             record = self._records[microbatch][index]
+            sharded = self.rank_context.sharded
+            packet_output = bool(cpu_keys) or sharded is not None
 
             def backward(ctx: TaskContext, block=call.block, rid=record, load=loaded, grad=upstream,
                          keys=keys, cpu_keys=cpu_keys,
                          declared=call.plan.contract("backward") is not None) -> Any:
-                if not cpu_keys:
+                if sharded is None and not cpu_keys:
                     if declared:
                         return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store, context=ctx)
                     return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store)
-                packet = _GradientPacket(self.store, keys, cpu_keys, ctx.get(load))
+                packet = (_GradientPacket(self.store, keys, cpu_keys, ctx.get(load)) if sharded is None else
+                          ShardedGradients(self.store, ctx.get(load), sharded.transfers))
                 input_gradient = (block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), packet, context=ctx)
                                   if declared else block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), packet))
                 # A mutable pair lets DMA detach its gradients independently
@@ -477,16 +488,21 @@ class _ChunkLowerer:
             # Give it the public boundary ID instead of scheduling an identity
             # task (and a device event) solely to forward that value.
             boundary = index == 0
-            computed = self._add(task_id if boundary and not cpu_keys else name,
+            computed = self._add(task_id if boundary and not packet_output else name,
                 Lane.COMPUTE, backward, deps, seconds=call.backward_seconds,
-                public=boundary and not cpu_keys)
+                public=boundary and not packet_output)
             self.rank_context.phase_tasks[microbatch, call.id, "backward"] = computed
             upstream = computed
             for key in keys:
                 self.last_backward[key] = computed
-            if cpu_keys:
+            reductions = {}
+            if packet_output:
                 upstream = self._add(task_id if boundary else f"{name}/input_gradient", Lane.COMPUTE,
                     TaskValue(computed, item=0), (computed,), public=boundary)
+            if sharded is not None:
+                reductions = sharded.reduce(self._add, name, keys, computed)
+                self.last_backward.update(reductions)
+            elif cpu_keys:
                 def copy_gradients(ctx: TaskContext, source=computed, lease=reserved) -> Any:
                     result = ctx.get(source)
                     packet, result[1] = result[1], {}
@@ -528,7 +544,8 @@ class _ChunkLowerer:
                     lambda ctx, rid=record: ctx.get(rid).release(), (record, computed), priority=20)
                 self.cleanup.append(released)
                 self._microbatch_cleanup.setdefault(microbatch, []).append(released)
-                self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
+                self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed,
+                              tuple(reductions.values()))
         retired = self._add(f"mb{microbatch}/retired", Lane.CPU, TaskValue(),
                             (task_id, *self._microbatch_cleanup[microbatch]), priority=20)
         if self._chunk_stage is not None:

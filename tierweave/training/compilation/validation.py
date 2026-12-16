@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 
 from ..adapters.contracts import BlockPlan, Invocation
 from ...core.communication import GroupSpec
+from ..optimizers.runtime import logical_shape
 from ..state.layout import BucketLayout, BucketLayoutPlan
 from ..state.ownership import ParameterPlacement
 from ...core.pipeline_layout import PipelineLayout
@@ -86,7 +87,7 @@ def validate_pipeline_registry(
         if placement.key not in entries:
             raise ValueError(f"Missing local parameter {placement.key} for its assigned stage")
         entry = entries[placement.key]
-        if (tuple(entry.backing.shape) != placement.shape or entry.spec.dtype != placement.dtype
+        if (logical_shape(entry) != placement.shape or entry.spec.dtype != placement.dtype
                 or entry.spec.owner_rank != placement.owner_for(rank)
                 or parameter_groups[placement.key] != placement.group):
             raise ValueError(f"Local parameter metadata differs from the registry: {placement.key}")
@@ -197,7 +198,7 @@ def validate_bucket_layout(
         bucket = plan.bucket_for_parameter(key)
         owner = placement.owner_rank if rank is None else placement.owner_for(rank)
         if (owner != entry.spec.owner_rank or placement.dtype != entry.spec.dtype
-                or placement.shape != tuple(entry.backing.shape)
+                or placement.shape != logical_shape(entry)
                 or parameter_groups.get(key, placement.group) != placement.group
                 or bucket.gradient_residency != entry.spec.gradient_residency
                 or bucket.effective_gradient_reduction_device != getattr(

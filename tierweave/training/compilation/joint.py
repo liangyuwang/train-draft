@@ -21,6 +21,7 @@ from ...compiler.validation import deterministic_topological_order as _topologic
 from .validation import validate_optimizer_ownership
 from .optimizer_tasks import collective_call, collective_schedule, collective_token
 from .owner_transfer import OwnerTransfer
+from .sharded import WeightUse
 from ..optimizers.distributed import DistributedOptimizerPlan
 
 if TYPE_CHECKING:
@@ -145,6 +146,7 @@ def plan_joint_communication(
     optimizer_window: int = 2,
     owner_transfers: tuple[OwnerTransfer, ...] = (),
     sliced_optimizer_plan: SlicedOptimizerPlan | None = None,
+    weight_uses: Sequence[WeightUse] = (),
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -287,7 +289,14 @@ def plan_joint_communication(
             group = groups.get(item.group)
             if group is None or group.size < 2 or item.ranks != group.ranks:
                 raise ValueError("Owner transfer rank order must match its replica group")
-        if owner_transfers[0].sliced is not None:
+        if owner_transfers[0].sharded:
+            if (logical_stages != 1 or len({item.group for item in owner_transfers}) != 1
+                    or len(owner_transfers[0].ranks) != mesh.world_size):
+                raise ValueError("Sharded weights require a single logical stage and one full replica group")
+            if (not weight_uses or any(not item.sharded for item in owner_transfers)
+                    or tuple(item.keys[0] for item in owner_transfers) != tuple(k for b in buckets for k in b.keys)):
+                raise ValueError("Sharded weight transfers must cover every key")
+        elif owner_transfers[0].sliced is not None:
             segments = {}
             for bucket in buckets:
                 segments.setdefault((bucket.stage, bucket.group), []).append(bucket)
@@ -305,7 +314,9 @@ def plan_joint_communication(
             if (len(by_owner) != len(buckets) or len({bucket.numel for bucket in buckets}) != 1
                     or tuple(by_owner.get(rank) for rank in item.ranks) != item.buckets):
                 raise ValueError("Whole-owner transfers must cover one equal-size bucket per rank in the same group")
-    transfers = owner_transfers or buckets
+    if weight_uses and (not owner_transfers or not owner_transfers[0].sharded):
+        raise ValueError("Weight use sites require sharded owner transfers")
+    transfers = () if weight_uses else (owner_transfers or buckets)
 
     logical = dict(pipeline_plan.global_dependencies)
     operations = {node for node in logical
@@ -402,6 +413,17 @@ def plan_joint_communication(
 
     update_nodes: dict[str, str] = {}
     ready_nodes: dict[str, str] = {}
+    # Weight calls occur at their actual forward and backward sites, never
+    # in the post-backward publication sequence. One slot orders these uses.
+    if weight_uses:
+        if block_contracts:
+            raise ValueError("Sharded weights do not yet support block communication")
+        previous = ()
+        for site in weight_uses:
+            dependencies[site.task_id] = previous
+            update_nodes[site.task_id] = site.task_id
+            previous = (site.task_id,)
+        ready_nodes["sharded"] = weight_uses[-1].task_id
     sliced_reductions: dict[int, list[str]] = {}
     previous_publication: str | None = None
     for index, transfer in enumerate(transfers):
@@ -470,6 +492,7 @@ def plan_joint_communication(
         previous_publication = publication
     dependencies["commit"] = tuple(dict.fromkeys(
         [*(f"publish/{transfer.id}" for transfer in transfers),
+         *(("statistics" if statistics else ready_nodes["sharded"],) if weight_uses else ()),
          *(last_backward(rank, stage) for rank in range(mesh.world_size)
            for stage in layout.stages_for_rank(rank))]
     ))
@@ -492,6 +515,10 @@ def plan_joint_communication(
         manifests[rank].append(CommunicationCall(
             assigned[node], contract.group, "fused", (), "fused", fused=contract,
         ))
+    for site in weight_uses:
+        call = site.call(assigned[site.task_id])
+        for rank in site.transfer.ranks:
+            manifests[rank].append(call)
     for bucket in transfers:
         if isinstance(bucket, OwnerTransfer):
             calls = bucket.calls(update_orders)

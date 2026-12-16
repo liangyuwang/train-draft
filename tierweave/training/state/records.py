@@ -16,6 +16,7 @@ from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE, _GradientReductionPla
 from ...runtime.memory import HostBatch, _IssuedHandle
 from ...runtime.weights import Residency, WeightEntry, WeightSpec
 from ..optimizers import OptimizerConfig
+from ..optimizers.runtime import logical_shape
 
 
 @dataclass(frozen=True)
@@ -76,11 +77,12 @@ class ParameterEntry:
     optimizer_state: dict[str, Any] = field(default_factory=dict)
     optimizer_step: int = 0
     master_version: int = 0
+    _logical_shape: tuple[int, ...] | None = None
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "optimizer_state" and not isinstance(value, VersionedDict):
             value = VersionedDict(value)
-        structural = name in {"spec", "weight", "gradient", "master", "optimizer_state"}
+        structural = name in {"spec", "weight", "gradient", "master", "optimizer_state", "_logical_shape"}
         changed = structural and name in self.__dict__ and self.__dict__[name] is not value
         object.__setattr__(self, name, value)
         if changed:
@@ -99,6 +101,11 @@ class ParameterEntry:
         self.weight.bind_storage_guard(self._mark_structure_changed)
         if "structure_generation" not in self.__dict__:
             object.__setattr__(self, "structure_generation", 0)
+
+    @property
+    def logical_shape(self) -> tuple[int, ...]:
+        """The adapter's complete parameter shape, even without a full backing."""
+        return tuple(self.backing.shape) if self._logical_shape is None else self._logical_shape
 
     @property
     def backing(self) -> Any:

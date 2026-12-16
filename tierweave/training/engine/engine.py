@@ -31,7 +31,7 @@ from ..pipeline.config import PipelineConfig
 from ..compilation.validation import matches_block_plans, validate_bucket_layout
 from ..policy.precision import resolve_invocation_precision
 from ..optimizers import get_optimizer
-from ..optimizers.runtime import OptimizerRuntimeAdmission
+from ..optimizers.runtime import OptimizerRuntimeAdmission, logical_shape
 from ..compilation.bindings import StepBindings, bind_step_graph
 from ...runtime.weights import Residency
 from .phases import _Phase, _PhaseOperations
@@ -164,6 +164,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         if sliced is not None or _whole_owner_group is not None:
             if mesh is None or self.layout_plan is None:
                 raise ValueError("Shard transfer requires a communicator and bucket layout")
+            if sliced is not None and sliced.weight_partition == "sharded" and mesh.pp_degree != 1:
+                raise ValueError("FSDP requires a single logical stage without PP or VPP")
             if _whole_owner_group is not None:
                 if not isinstance(_whole_owner_group, str) or not _whole_owner_group:
                     raise ValueError("Whole-owner transfer requires a named group")
@@ -237,6 +239,10 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                 raise ValueError("A multi-stage mesh requires PipelineConfig for integrated scheduling")
         self._pipeline_layout = (None if mesh is None else
                                  PipelineLayout(mesh) if pipeline is None else pipeline.resolve_layout(mesh))
+        if sliced is not None and sliced.weight_partition == "sharded":
+            if self._pipeline_layout.logical_stages != 1:
+                raise ValueError("FSDP requires a single logical stage without PP or VPP")
+            self._validate_sharded_policy(self.invocations)
         self.parameter_groups = MappingProxyType(dict(parameter_groups or {}))
         self._owned_parameter_groups = self.parameter_groups
         self._parameter_groups_signature = tuple(self.parameter_groups.items())
@@ -274,7 +280,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             parameter_replica_specs[key] = group
             managed = self.optimizer_plan is not None and key in self.optimizer_plan.tasks_by_key
             if (sliced is not None or spec.owner_rank == store.rank) and not managed:
-                plan = get_optimizer(spec.optimizer).plan(tuple(store.entries[key].backing.shape), spec.optimizer)
+                plan = get_optimizer(spec.optimizer).plan(logical_shape(store.entries[key]), spec.optimizer)
                 plan.validate_execution(store.device.type, cpu_offload=cpu_optimizer_inputs(spec))
         if self.optimizer_plan is not None:
             if self.optimizer_plan.groups and communicator is None:
