@@ -1,7 +1,6 @@
 """Optional backend integration helpers; imports do not load kernel libraries.
 
 Symbol index (private helpers, not registered components):
-    _validate_liger_tensors   Local CUDA shape/layout/dtype checks for norm/ffn.
     _validate_process_group  Explicit group membership/order for attention/ffn.
     _parameter_check_values  Current logical or certified physical weight views.
     comparison_operands      Seeded logical activations, weights and output gradients.
@@ -169,33 +168,6 @@ def _parameter_check_values(module: Any) -> tuple[Any, ...]:
 def _named_parameter_checks(module: Any) -> Any:
     prepared = get_parameter_checks(module)
     return module.named_parameters() if prepared is None else enumerate(prepared)
-
-
-def _validate_liger_tensors(
-    component: str, hidden: Any, *parameters: Any, norm_size: int | None = None,
-) -> None:
-    """Validate local kernel inputs before a library can dispatch communication."""
-    import torch
-
-    tensors = (hidden, *(value for value in parameters if value is not None))
-    for value in tensors:
-        if type(value) not in (torch.Tensor, torch.nn.Parameter):
-            raise TypeError(f"{component} requires plain local torch.Tensor inputs and parameters")
-        if value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            raise ValueError(f"{component} supports float16, bfloat16 and float32, got {value.dtype}")
-        if value.layout != torch.strided:
-            raise ValueError(f"{component} requires strided inputs and parameters")
-    if hidden.numel() == 0:
-        raise ValueError(f"{component} requires nonempty input")
-    if norm_size is not None:
-        if hidden.ndim == 0 or hidden.shape[-1] != norm_size:
-            raise ValueError(f"{component} requires input feature width {norm_size}")
-        if any(value.shape != (norm_size,) for value in tensors[1:]):
-            raise ValueError(f"{component} requires one-dimensional norm parameters of length {norm_size}")
-    if any(value.device != tensors[0].device for value in tensors[1:]):
-        raise ValueError(f"{component} requires inputs and parameters on the same device")
-    if tensors[0].device.type != "cuda":
-        raise ValueError(f"{component} requires CUDA tensors, got {tensors[0].device}")
 
 
 def _validate_process_group(group: GroupSpec, process_group: Any) -> Any:

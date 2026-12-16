@@ -47,10 +47,11 @@ Implementation index (slot: attention; names are registry selections):
         p2p/all_gather/a2a; dropout=0; no FP8.
 
 Helpers: attention_reference_tokens maps global eager results to CP/SP token rows.
-_attention shares auto/SDPA/eager construction; _check_flash_attention_input
-and _check_flash_attention_tensor guard FA inputs; _check_flash_attention4_tensor
-adds FA4 checks. _causal_context_attention exchanges K/V for CP and joint TP × CP;
-_AttentionMesh validates and binds the TP rows and CP columns. Native TE preparation and
+_attention shares auto/SDPA/eager construction. _check_flash_attention_input
+validates local inputs before projection. Native FA preparation and QKV checks
+live in modeling/backends/flash_attention.py. _causal_context_attention exchanges
+K/V for CP and joint TP × CP. _AttentionMesh validates and binds the TP rows
+and CP columns. Native TE preparation and
 execution live in modeling/backends/transformer_engine.py. Training communication
 binding lives in training/adapters/parallel.py and transformer_engine.py.
 
@@ -71,6 +72,9 @@ from functools import partial
 from typing import Any, Callable, Mapping
 
 from ...config import GPTConfig
+from ....backends.flash_attention import (
+    flash_attention_device_issue, prepare_flash_attention, prepare_flash_attention4,
+)
 from ....backends.transformer_engine import TransformerEngineCPBackend
 from .....core.model_state import AttentionState, KVCacheSpec
 from .....core.parameter_layout import declare_parameter_layout
@@ -90,8 +94,6 @@ from ..utils import (
 
 
 CAUSAL_SOFTMAX_OPERATION = "causal_softmax_attention.v1"
-_FA2_CAPABILITY_MAJORS = (8, 9)
-_FA4_CAPABILITY_MAJORS = (9, 10)
 
 
 def _flash_config_issue(name: str, config: GPTConfig) -> str | None:
@@ -114,10 +116,8 @@ def check_attention_candidate(name: str, torch: Any, *, config: GPTConfig) -> tu
     issue = _flash_config_issue(name, config)
     if issue is not None:
         return "not_applicable", issue
-    majors = _FA2_CAPABILITY_MAJORS if name == "flash_attn" else _FA4_CAPABILITY_MAJORS
-    if torch.version.hip is not None or torch.cuda.get_device_capability()[0] not in majors:
-        return "unavailable", f"{name} requires NVIDIA CUDA with compute capability major in {majors}"
-    return None
+    issue = flash_attention_device_issue(name, torch)
+    return ("unavailable", issue) if issue else None
 
 
 def attention_state_shapes(config: GPTConfig) -> dict[str, tuple[int, ...]]:
@@ -624,18 +624,6 @@ def _check_flash_attention_input(name: str, hidden: Any, module: Any, config: GP
         raise ValueError(f"{name} attention requires nonempty floating-point [batch, sequence, hidden_size] input")
 
 
-def _check_flash_attention_tensor(qkv: Any) -> None:
-    """Validate the CUDA kernel boundary, after any projection autocast."""
-    import torch
-
-    if qkv.device.type != "cuda" or torch.version.hip is not None:
-        raise ValueError("flash_attn attention requires NVIDIA CUDA tensors")
-    if qkv.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("flash_attn attention requires FP16/BF16 QKV; use matching weights or autocast")
-    if torch.cuda.get_device_capability(qkv.device)[0] not in _FA2_CAPABILITY_MAJORS:
-        raise ValueError("flash_attn attention currently supports CUDA-capable NVIDIA GPUs")
-
-
 @register_component(
     "attention", "flash_attn", modes=("training", "prefill"), backend="flash_attn",
     comparisons=(CAUSAL_INFERENCE,),
@@ -668,13 +656,7 @@ def flash_attention(config: GPTConfig) -> Any:
     if issue is not None:
         raise ValueError(issue)
 
-    try:
-        from flash_attn import flash_attn_qkvpacked_func
-    except (ImportError, OSError) as error:
-        raise ImportError(
-            "flash_attn attention requires a compatible optional flash-attn >= 2.5.5 CUDA installation"
-        ) from error
-    import torch
+    attend = prepare_flash_attention()
     from torch import nn
 
     class FlashAttention(nn.Module):
@@ -687,11 +669,7 @@ def flash_attention(config: GPTConfig) -> Any:
             _check_flash_attention_input("flash_attn", hidden, self, config)
             batch, length, width = hidden.shape
             qkv = self.qkv(hidden).reshape(batch, length, 3, config.num_heads, head_size)
-            _check_flash_attention_tensor(qkv)
-            value = flash_attn_qkvpacked_func(
-                qkv, dropout_p=config.dropout if self.training else 0.0, causal=True,
-                deterministic=torch.are_deterministic_algorithms_enabled(),
-            )
+            value = attend(qkv, config.dropout if self.training else 0.0)
             return self.projection(value.reshape(batch, length, width))
 
     return declare_parameter_layout(FlashAttention(), "attention.qkv_projection.direct.v1")
@@ -1322,20 +1300,6 @@ def _build_tensor_parallel_attention(
     return declare_forward_rng(module, False)
 
 
-def _check_flash_attention4_tensor(qkv: Any) -> None:
-    """Check the native kernel boundary after projection/autocast."""
-    import torch
-
-    if qkv.device.type != "cuda" or torch.version.hip is not None:
-        raise ValueError("flash_attn4 attention requires NVIDIA CUDA tensors")
-    if qkv.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("flash_attn4 attention requires FP16/BF16 QKV; use matching weights or autocast")
-    if torch.cuda.get_device_capability(qkv.device)[0] not in _FA4_CAPABILITY_MAJORS:
-        raise ValueError("flash_attn4 attention currently supports CUDA-capable NVIDIA GPUs")
-    if qkv.device.index != torch.cuda.current_device():
-        raise ValueError("flash_attn4 attention requires the input device to be the current CUDA device")
-
-
 @register_component(
     "attention", "flash_attn4", modes=("training", "prefill"), backend="flash_attn4",
     comparisons=(CAUSAL_INFERENCE,),
@@ -1370,13 +1334,7 @@ def flash_attention4(config: GPTConfig) -> Any:
     if issue is not None:
         raise ValueError(issue)
 
-    try:
-        from flash_attn.cute import flash_attn_func
-    except (ImportError, OSError) as error:
-        raise ImportError(
-            "flash_attn4 attention requires a compatible optional flash-attn-4 >= 4.0.0b28 installation"
-        ) from error
-    import torch
+    attend = prepare_flash_attention4()
     from torch import nn
 
     class FlashAttention4(nn.Module):
@@ -1389,20 +1347,7 @@ def flash_attention4(config: GPTConfig) -> Any:
             _check_flash_attention_input("flash_attn4", hidden, self, config)
             batch, length, width = hidden.shape
             qkv = self.qkv(hidden).reshape(batch, length, 3, config.num_heads, head_size)
-            _check_flash_attention4_tensor(qkv)
-            q, k, v = qkv.unbind(2)
-            result = flash_attn_func(
-                q, k, v, causal=True,
-                deterministic=torch.are_deterministic_algorithms_enabled(),
-            )
-            # Do not unpack a Tensor: batch size two would silently appear to
-            # satisfy a two-value unpack after an incompatible upstream change.
-            if not isinstance(result, tuple) or len(result) != 2:
-                raise RuntimeError("flash_attn4 requires flash_attn.cute.flash_attn_func returning (output, logsumexp)")
-            value, _ = result
-            if (not isinstance(value, torch.Tensor) or value.shape != q.shape
-                    or value.dtype != q.dtype or value.device != q.device):
-                raise RuntimeError("flash_attn4 returned an incompatible output shape, dtype or device")
+            value = attend(qkv)
             return self.projection(value.reshape(batch, length, width))
 
     return declare_parameter_layout(FlashAttention4(), "attention.qkv_projection.direct.v1")

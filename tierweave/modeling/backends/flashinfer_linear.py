@@ -14,10 +14,12 @@ from importlib.metadata import version
 from typing import Any
 from weakref import ref
 
+from .device import device_capability, kernel_device
+
 
 def _check_device(torch: Any, device: Any) -> None:
     if (device.type != "cuda" or torch.version.hip is not None or not torch.cuda.is_available()
-            or torch.cuda.get_device_capability(device) != (10, 0)):
+            or device_capability(torch, device) != (10, 0)):
         raise ValueError("FlashInfer low-precision kernels currently require a supported NVIDIA GPU")
 
 
@@ -97,7 +99,7 @@ class FlashInferLinearBackend:
             raise ValueError("Projection input dtype is unsupported by the selected implementation")
         if input_dtype == encoded_dtype and in_features % 128:
             raise ValueError("Encoded projection input width must be a multiple of 128")
-        self.device, self.dtype = torch.device(device), dtype
+        self.device, self.dtype = kernel_device(torch, device), dtype
         _check_device(torch, self.device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())

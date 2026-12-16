@@ -12,8 +12,9 @@ import sys
 import textwrap
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from tierweave.modeling.backends.fla import check_fla_input
 from tierweave.modeling.gpt import GPTConfig, get_component_info
 from tierweave.modeling.gpt.components.attention import gated_delta
 
@@ -115,6 +116,27 @@ class GatedDeltaMetadataTests(unittest.TestCase):
             with self.assertRaisesRegex(ImportError, "flash-linear-attention") as error:
                 gated_delta.fla_gated_delta_attention(GPTConfig(vocab_size=19, hidden_size=32, num_heads=2))
         self.assertIsInstance(error.exception.__cause__, ImportError)
+
+    def test_explicit_architecture_is_reused_but_current_device_is_checked_each_call(self):
+        capability = Mock(side_effect=lambda index: (8, 0) if index == 1 else (7, 5))
+        current = Mock(return_value=1)
+        torch = SimpleNamespace(version=SimpleNamespace(hip=None), float16=object(), bfloat16=object(),
+                                cuda=SimpleNamespace(get_device_capability=capability, current_device=current))
+        hidden = SimpleNamespace(device=SimpleNamespace(type="cuda", index=1), dtype=torch.float16)
+        with patch.dict(sys.modules, {"torch": torch}):
+            check_fla_input(hidden)
+            current.return_value = 0
+            with self.assertRaisesRegex(ValueError, "current CUDA device"):
+                check_fla_input(hidden)
+            capability.assert_called_once_with(1)
+            hidden.device.index = 0
+            with self.assertRaisesRegex(ValueError, "supported CUDA"):
+                check_fla_input(hidden)
+            capability.assert_called_with(0)
+            hidden.dtype = object()
+            with self.assertRaisesRegex(ValueError, "FP16/BF16"):
+                check_fla_input(hidden)
+            self.assertEqual(capability.call_count, 2)
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed")
@@ -269,8 +291,9 @@ class GatedDeltaNumericsTests(unittest.TestCase):
     def test_real_kernel_guard_and_return_contract(self):
         torch = self.torch
         with self.assertRaisesRegex(ValueError, "NVIDIA CUDA"):
-            gated_delta._check_fla_input(torch.ones(1, 1, 32))
-        for bad in (lambda q, v: v, lambda q, v: (v, v), lambda q, v: (v[..., :1], None)):
+            check_fla_input(torch.ones(1, 1, 32))
+        for bad in (lambda q, v: v, lambda q, v: (v, v), lambda q, v: (v[..., :1], None),
+                    lambda q, v: (v.double(), None), lambda q, v: (v.to("meta"), None)):
             with _fla_substitute(torch, [], bad_output=bad):
                 module = gated_delta.fla_gated_delta_attention(self.config)
                 with self.assertRaisesRegex(RuntimeError, "FLA"):

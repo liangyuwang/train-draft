@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .device import device_capability, kernel_device
+
 
 class DeepGEMMGroupedLinear:
     """Bind a CUDA device and native alignment for grouped BF16 linear calls.
@@ -28,9 +30,9 @@ class DeepGEMMGroupedLinear:
                               "see docs/component_backends.md") from error
         if not callable(getattr(deep_gemm, "m_grouped_bf16_gemm_nt_contiguous", None)):
             raise ImportError("DeepGEMM must provide m_grouped_bf16_gemm_nt_contiguous")
-        device = torch.device(device)
+        device = kernel_device(torch, device)
         if (device.type != "cuda" or not torch.cuda.is_available()
-                or torch.cuda.get_device_capability(device)[0] not in (9, 10)):
+                or device_capability(torch, device)[0] not in (9, 10)):
             raise ValueError("DeepGEMM requires a supported CUDA-capable NVIDIA GPU")
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())

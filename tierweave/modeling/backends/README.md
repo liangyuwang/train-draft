@@ -9,6 +9,10 @@ These implementations do not depend on GPT configuration or own execution policy
 
 | Source | Responsibility |
 | --- | --- |
+| [device.py](device.py) | Kernel placement and CUDA architecture by concrete ordinal and provider. A bounded process-local cache holds up to 128 static readings. Ambient device selection and current streams remain dynamic. |
+| [flash_attention.py](flash_attention.py) | FlashAttention 2 and 4 native admission, packed QKV calls and result contracts |
+| [fla.py](fla.py) | FLA chunk Gated DeltaNet binding, device requirements and output checks |
+| [liger.py](liger.py) | Liger RMSNorm and SwiGLU kernels with native precision and layout checks |
 | [flashinfer_linear.py](flashinfer_linear.py) | `FlashInferLinearBackend`: FP8/NVFP4 projections, encoded tensor/scale layouts and prepared weight copies |
 | [flashinfer_moe.py](flashinfer_moe.py) | `FlashInferMoEBackend`: complete routed SwiGLU expert groups, native weight preparation and fused expert/combine calls |
 | [transformer_engine.py](transformer_engine.py) | `TransformerEngineCPBackend`: TE CP core construction, precision/device guards and complete Attention calls with auxiliary-stream ordering |

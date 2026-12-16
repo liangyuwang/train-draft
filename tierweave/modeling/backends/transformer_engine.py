@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .device import device_capability
+
 
 def _load_transformer_engine() -> tuple[Any, Any, str]:
     from importlib.metadata import version
@@ -34,7 +36,7 @@ def _check_qkv(qkv: Any, cp_stream: Any) -> None:
         raise ValueError("te_context_parallel requires NVIDIA CUDA tensors")
     if qkv.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("te_context_parallel requires FP16/BF16 QKV")
-    if torch.cuda.get_device_capability(qkv.device)[0] < 8:
+    if device_capability(torch, qkv.device)[0] < 8:
         raise ValueError("te_context_parallel requires a supported NVIDIA GPU supported by Transformer Engine")
     if qkv.device.index != torch.cuda.current_device() or qkv.device != cp_stream.device:
         raise ValueError("te_context_parallel input, current CUDA device and CP stream must use the same device")

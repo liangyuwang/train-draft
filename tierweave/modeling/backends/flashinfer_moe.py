@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 from weakref import ref
 
+from .device import kernel_device
 from .flashinfer_linear import _check_device, _require_flashinfer, _tensor_version
 
 
@@ -74,7 +75,7 @@ class FlashInferMoEBackend:
             raise ValueError("Low-precision MoE requires BF16 input and output")
         if type(quantized) is not bool:
             raise TypeError("quantized must be a bool")
-        self.device, self.dtype = torch.device(device), dtype
+        self.device, self.dtype = kernel_device(torch, device), dtype
         _check_device(torch, self.device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())

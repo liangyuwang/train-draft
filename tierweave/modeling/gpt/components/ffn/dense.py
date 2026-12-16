@@ -26,8 +26,8 @@ Implementation index (slot: mlp):
         input_scale/input_global_scale; activation, gating and output are floating.
 
 Only the tensor_parallel variants communicate. Whole MoE implementations use
-the same mlp slot but live in moe.py. Liger input validation is in ../utils.py;
-exact dependencies and dtype constraints are in each register_component record.
+the same mlp slot but live in moe.py. See modeling/backends/liger.py for Liger
+kernels and validation. Each registration lists dependencies and dtype constraints.
 Factories declare all projection weights, biases and quantized scale slots as
 direct contiguous parameters; a containing MoE may replace that arrangement.
 """
@@ -48,7 +48,7 @@ from ..precision_recipes import _channel, _matching_contracts
 from ..registry import ComponentBenchmark, ComponentComparison, register_component
 from ..utils import (
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
-    _validate_liger_tensors, _validate_process_group,
+    _validate_process_group,
 )
 
 
@@ -437,14 +437,7 @@ def _tensor_parallel_mlp(
 def liger_swiglu_mlp(config: GPTConfig) -> Any:
     """Fuse gate activation and multiplication, preserving gate/up/down parameters."""
     from torch import nn
-
-    try:
-        from liger_kernel.ops.swiglu import LigerSiLUMulFunction
-    except ImportError as error:
-        raise ImportError(
-            "mlp/liger_swiglu could not import LigerSiLUMulFunction; install a compatible "
-            "liger-kernel with its GPU dependencies."
-        ) from error
+    from ....backends.liger import prepare_swiglu_forward
 
     class LigerSwiGLU(nn.Module):
         def __init__(self):
@@ -453,9 +446,7 @@ def liger_swiglu_mlp(config: GPTConfig) -> Any:
             self.up = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
             self.down = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)
 
-        def forward(self, hidden):
-            _validate_liger_tensors("mlp/liger_swiglu", hidden, *_parameter_check_values(self))
-            return self.down(LigerSiLUMulFunction.apply(self.gate(hidden), self.up(hidden)))
+        forward = prepare_swiglu_forward(_parameter_check_values)
 
     return declare_parameter_layout(LigerSwiGLU(), "ffn.swiglu.direct.v1")
 

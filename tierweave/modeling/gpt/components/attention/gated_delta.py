@@ -23,9 +23,7 @@ Configure head_dim/value_head_dim, qk_norm_eps and scale with factory kwargs or
 partial. Dropout must be zero; external kernels load only when selected.
 Both factories declare all projections, decay parameters and output-norm scale
 as direct contiguous parameters; no physical parameter pack is required.
-The FLA contract was reviewed at flash-linear-attention commit
-4be5978b2636e0d59d364931fb790b88c71ff3ec, fla/ops/gated_delta_rule/chunk.py:
-B,T,H,D tensors, log-space g, post-sigmoid beta, no head_first argument.
+The optional chunk kernel and its device requirements live in modeling/backends/fla.py.
 """
 from __future__ import annotations
 
@@ -33,6 +31,7 @@ from functools import partial
 import math
 from typing import Any
 
+from ....backends.fla import check_fla_input as _check_fla_input, fla_device_issue, prepare_fla_gated_delta
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
@@ -87,8 +86,9 @@ def _gated_delta_inputs(shape, *, num_heads, bias, head_dim=None, value_head_dim
         if name == "fla_gated_delta":
             if head_dim not in _FLA_HEAD_DIMS or value_head_dim not in _FLA_HEAD_DIMS:
                 return "not_applicable", "fla_gated_delta requires head_dim and value_head_dim in {16,32,64,128}"
-            if torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 8:
-                return "unavailable", "fla_gated_delta requires NVIDIA CUDA with compute capability >= 8"
+            issue = fla_device_issue(torch)
+            if issue:
+                return "unavailable", issue
         return None
 
     def functional(torch, hidden, weights):
@@ -222,19 +222,6 @@ def _check_input(hidden: Any, module: Any, config: GPTConfig) -> None:
         raise ValueError("Gated DeltaNet requires explicit matching dtypes, without autocast")
 
 
-def _check_fla_input(hidden: Any) -> None:
-    import torch
-
-    if hidden.device.type != "cuda" or torch.version.hip is not None:
-        raise ValueError("fla_gated_delta requires NVIDIA CUDA tensors")
-    if hidden.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("fla_gated_delta requires FP16/BF16 inputs and parameters")
-    if torch.cuda.get_device_capability(hidden.device)[0] < 8:
-        raise ValueError("fla_gated_delta requires an supported CUDA-capable NVIDIA GPU")
-    if hidden.device.index != torch.cuda.current_device():
-        raise ValueError("fla_gated_delta requires the input device to be the current CUDA device")
-
-
 def _recurrent(q: Any, k: Any, v: Any, g: Any, beta: Any, scale: float) -> Any:
     """Independent autograd reference; retain FP64, accumulate lower dtypes in FP32."""
     import torch
@@ -258,6 +245,8 @@ def _build(config: GPTConfig, *, head_dim: int, value_head_dim: int,
     import torch
     from torch import nn
     from torch.nn import functional as F
+
+    recurrence = _recurrent if kernel is None else kernel
 
     class OutputNorm(nn.Module):
         def __init__(self):
@@ -305,18 +294,7 @@ def _build(config: GPTConfig, *, head_dim: int, value_head_dim: int,
             g = -self.A_log.to(arithmetic).exp() * F.softplus(
                 self.a_proj(hidden).to(arithmetic) + self.dt_bias.to(arithmetic))
             beta = self.b_proj(hidden).to(arithmetic).sigmoid()
-            if kernel is None:
-                attended = _recurrent(q, k, v, g, beta, scale)
-            else:
-                result = kernel(q=q, k=k, v=v.contiguous(), g=g.contiguous(), beta=beta.contiguous(),
-                                scale=scale, initial_state=None, output_final_state=False,
-                                use_qk_l2norm_in_kernel=False)
-                if not isinstance(result, tuple) or len(result) != 2 or result[1] is not None:
-                    raise RuntimeError("FLA chunk_gated_delta_rule must return (output, None) without final state")
-                attended = result[0]
-                if (type(attended) is not torch.Tensor or attended.shape != v.shape
-                        or attended.device != v.device or attended.dtype != v.dtype):
-                    raise RuntimeError("FLA gated delta returned incompatible output shape, dtype or device")
+            attended = recurrence(q, k, v, g, beta, scale)
             gate = self.g_proj(hidden).reshape(*shape, value_head_dim)
             gated = self.o_norm(attended, gate).reshape(batch, length, config.num_heads * value_head_dim)
             return self.o_proj(gated)
@@ -380,12 +358,8 @@ def fla_gated_delta_attention(config: GPTConfig, *, head_dim: int | None = None,
     head_dim, value_head_dim, scale = _configuration(config, head_dim, value_head_dim, qk_norm_eps, scale)
     if head_dim not in _FLA_HEAD_DIMS or value_head_dim not in _FLA_HEAD_DIMS:
         raise ValueError("fla_gated_delta supports head_dim and value_head_dim in {16,32,64,128}")
-    try:
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-    except (ImportError, OSError) as error:
-        raise ImportError("fla_gated_delta requires an external compatible flash-linear-attention CUDA installation") from error
     module = _build(config, head_dim=head_dim, value_head_dim=value_head_dim,
-                    qk_norm_eps=qk_norm_eps, scale=scale, kernel=chunk_gated_delta_rule)
+                    qk_norm_eps=qk_norm_eps, scale=scale, kernel=prepare_fla_gated_delta())
     return declare_parameter_layout(module, "attention.gated_delta.direct.v1")
 
 

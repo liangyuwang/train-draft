@@ -27,13 +27,13 @@ ROOT = Path(__file__).resolve().parents[1]
 @contextmanager
 def liger_substitutes(torch, *, allow_cpu=True):
     """Mirror the invoked APIs with PyTorch arithmetic and record the contract."""
-    from tierweave.modeling.gpt.components.utils import _validate_liger_tensors
+    from tierweave.modeling.backends.liger import _validate_tensors
 
     calls = {"rms_init": [], "rms": [], "swiglu": []}
 
-    def validate_cpu_substitute(component, *args, **kwargs):
+    def validate_cpu_substitute(torch_module, component, *args, **kwargs):
         try:
-            _validate_liger_tensors(component, *args, **kwargs)
+            _validate_tensors(torch_module, component, *args, **kwargs)
         except ValueError as error:
             # Keep every input check; only permit CPU for the substitute kernels.
             if str(error) != f"{component} requires CUDA tensors, got cpu":
@@ -75,11 +75,17 @@ def liger_substitutes(torch, *, allow_cpu=True):
         setattr(module, symbol, value)
         modules[name] = module
     with ExitStack() as stack:
-        stack.enter_context(patch.dict(sys.modules, modules))
+        # Training and inference may lazily register components inside this scope.
+        # Restore only the Liger modules so those registrations stay importable.
+        for name, module in modules.items():
+            if name in sys.modules:
+                stack.callback(sys.modules.__setitem__, name, sys.modules[name])
+            else:
+                stack.callback(sys.modules.pop, name, None)
+            sys.modules[name] = module
         if allow_cpu:
-            for component in ("norm.rms", "ffn.dense"):
-                stack.enter_context(patch(f"tierweave.modeling.gpt.components.{component}._validate_liger_tensors",
-                                          side_effect=validate_cpu_substitute))
+            stack.enter_context(patch("tierweave.modeling.backends.liger._validate_tensors",
+                                      validate_cpu_substitute))
         yield calls
 
 
@@ -94,6 +100,7 @@ class DenseBackendMetadataTests(unittest.TestCase):
                         if fullname == prefix or fullname.startswith(prefix + '.'):
                             raise AssertionError('Metadata imported ' + fullname)
             sys.meta_path.insert(0, ForbiddenImports())
+            from tierweave.modeling.backends.liger import build_rms_norm, prepare_swiglu_forward
             from tierweave.modeling.gpt import GPTComponents
             from tierweave.modeling.gpt.components import resolve_components
             for name in ('rms_norm', 'torch_rms_norm', 'liger_rms_norm'):
@@ -214,6 +221,26 @@ class DenseBackendNumericsTests(unittest.TestCase):
                 self.assertEqual(options, {"eps": self.config.norm_eps, "offset": 0.0,
                                            "casting_mode": "llama", "init_fn": "ones",
                                            "in_place": False})
+
+    def test_liger_binds_only_selected_kernels_and_reads_current_parameters(self):
+        torch = self.torch
+        hidden = torch.ones(2, 3, self.config.hidden_size)
+        with liger_substitutes(torch) as calls:
+            swiglu = "liger_kernel.ops.swiglu"
+            rms = "liger_kernel.transformers.rms_norm"
+            with patch.dict(sys.modules, {rms: None}):
+                mlp = liger_swiglu_mlp(self.config)
+            with patch.dict(sys.modules, {swiglu: None}):
+                norm = liger_rms_norm(self.config)
+            kernel = sys.modules[swiglu].LigerSiLUMulFunction
+            with patch.object(kernel, "apply", side_effect=AssertionError("Repeated kernel lookup")), \
+                    patch.dict(sys.modules, {swiglu: None, rms: None}):
+                mlp(norm(hidden))
+                mlp.down.to("meta")
+                with self.assertRaisesRegex(ValueError, "same device"):
+                    mlp(hidden)
+            self.assertEqual(len(calls["rms"]), 1)
+            self.assertEqual(len(calls["swiglu"]), 1)
 
     def test_liger_rmsnorm_rejects_mixed_dtype_instead_of_changing_output_promotion(self):
         with liger_substitutes(self.torch):

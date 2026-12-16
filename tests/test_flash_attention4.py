@@ -10,6 +10,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tierweave.modeling.backends import flash_attention as backend
 from tierweave.modeling.gpt import GPTConfig
 
 
@@ -149,7 +150,7 @@ class MockFlashAttention4Tests(unittest.TestCase):
         source = torch.randn(2, 16, 5).transpose(1, 2)
         self.assertFalse(source.is_contiguous())
         left, right = source.detach().requires_grad_(), source.detach().requires_grad_()
-        with patch.object(self.flash4, "_check_flash_attention4_tensor"):
+        with patch.object(backend, "_check_qkv"):
             reference, output = expected(left), actual(right)
             cotangent = torch.randn_like(output)
             reference.backward(cotangent)
@@ -167,7 +168,7 @@ class MockFlashAttention4Tests(unittest.TestCase):
     def test_training_and_eval_forward_deterministic_policy_without_dropout_argument(self):
         torch = self.torch
         actual = self.flash4.flash_attention4(CONFIG)
-        with patch.object(self.flash4, "_check_flash_attention4_tensor"), \
+        with patch.object(backend, "_check_qkv"), \
                 patch.object(torch, "are_deterministic_algorithms_enabled", return_value=True):
             actual(torch.zeros(2, 5, 16))
             actual.eval()(torch.zeros(2, 5, 16))
@@ -186,22 +187,34 @@ class MockFlashAttention4Tests(unittest.TestCase):
             actual(torch.zeros(2, 5, 16))
         self.assertEqual(self.calls, [])
         with self.assertRaisesRegex(ValueError, "FP16/BF16"):
-            self.flash4._check_flash_attention4_tensor(SimpleNamespace(
+            backend._check_qkv(torch, SimpleNamespace(
                 device=torch.device("cuda:0"), dtype=torch.float32,
-            ))
+            ), "flash_attn4")
         for capability in ((8, 0), (12, 0)):
             with self.subTest(capability=capability), \
                     patch.object(torch.cuda, "get_device_capability", return_value=capability), \
                     self.assertRaisesRegex(ValueError, "NVIDIA GPU"):
-                self.flash4._check_flash_attention4_tensor(SimpleNamespace(
+                backend._check_qkv(torch, SimpleNamespace(
                     device=torch.device("cuda:0"), dtype=torch.float16,
-                ))
+                ), "flash_attn4")
         with patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)), \
                 patch.object(torch.cuda, "current_device", return_value=1), \
                 self.assertRaisesRegex(ValueError, "current CUDA device"):
-            self.flash4._check_flash_attention4_tensor(SimpleNamespace(
+            backend._check_qkv(torch, SimpleNamespace(
                 device=torch.device("cuda:0"), dtype=torch.float16,
-            ))
+            ), "flash_attn4")
+
+    def test_architecture_follows_projection_device_but_current_device_is_checked_each_call(self):
+        torch = self.torch
+        qkv = SimpleNamespace(device=torch.device("cuda:0"), dtype=torch.float16)
+        with patch.object(torch.cuda, "get_device_capability", side_effect=[(9, 0), (10, 0)]) as capability, \
+                patch.object(torch.cuda, "current_device", side_effect=[0, 1, 1]):
+            backend._check_qkv(torch, qkv, "flash_attn4")
+            with self.assertRaisesRegex(ValueError, "current CUDA device"):
+                backend._check_qkv(torch, qkv, "flash_attn4")
+            qkv.device = torch.device("cuda:1")
+            backend._check_qkv(torch, qkv, "flash_attn4")
+        self.assertEqual([call.args for call in capability.call_args_list], [(0,), (1,)])
 
     def test_incompatible_backend_return_contract_fails_explicitly(self):
         torch = self.torch
@@ -209,7 +222,7 @@ class MockFlashAttention4Tests(unittest.TestCase):
             with self.subTest(shape=getattr(result, "shape", None)):
                 self.package.flash_attn_func = lambda *args, **kwargs: result
                 actual = self.flash4.flash_attention4(CONFIG)
-                with patch.object(self.flash4, "_check_flash_attention4_tensor"), self.assertRaises(RuntimeError):
+                with patch.object(backend, "_check_qkv"), self.assertRaises(RuntimeError):
                     actual(torch.zeros(2, 5, 16))
 
     def test_functional_meta_parameters_and_recompute_match_dense_gradients(self):
@@ -231,7 +244,7 @@ class MockFlashAttention4Tests(unittest.TestCase):
                                        accumulate=lambda key, value: gradients.__setitem__(key, value))
                 block = FunctionalBlock(blueprint, {key: key for key in weights}, activation_policy=policy)
                 self.calls.clear()
-                with patch.object(self.flash4, "_check_flash_attention4_tensor"):
+                with patch.object(backend, "_check_qkv"):
                     record = block.forward(hidden, lease, 0)
                     torch.testing.assert_close(record.output, expected)
                     gradient = block.backward(record, cotangent, lease, sink)

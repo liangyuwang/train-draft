@@ -13,7 +13,7 @@ Implementation index (slot: norm; all support training/prefill/decode):
         Liger/Triton RMSNorm; CUDA; matching input/weight dtype, safe backward.
 
 No communication or persistent buffers. Liger requires plain local tensors and
-first-order, one-backward-per-forward use; shared validation is in ../utils.py.
+first-order, one-backward-per-forward use. See modeling/backends/liger.py.
 Each factory declares its complete scale vector as a direct contiguous parameter.
 Exact dependencies and dtype constraints are in each register_component record.
 """
@@ -26,7 +26,6 @@ from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
 from ..registry import ComponentBenchmark, register_component
-from ..utils import _validate_liger_tensors
 
 
 RMS_NORM_OPERATION = "rms_norm.v1"
@@ -139,25 +138,9 @@ def torch_rms_norm(config: GPTConfig) -> Any:
 )
 def liger_rms_norm(config: GPTConfig) -> Any:
     """Liger RMSNorm with the reference weight/casting convention and safe backward."""
-    try:
-        from liger_kernel.transformers.rms_norm import LigerRMSNorm
-    except ImportError as error:
-        raise ImportError(
-            "norm/liger_rms_norm could not import LigerRMSNorm; install a compatible "
-            "liger-kernel with its GPU dependencies."
-        ) from error
+    from ....backends.liger import build_rms_norm
 
-    class LocalRMSNorm(LigerRMSNorm):
-        def forward(self, hidden):
-            # Liger's DTensor path gathers implicitly; communication must be declared separately.
-            _validate_liger_tensors("norm/liger_rms_norm", hidden, self.weight, norm_size=config.hidden_size)
-            if hidden.dtype != self.weight.dtype:
-                raise ValueError("norm/liger_rms_norm requires matching input and weight dtypes")
-            return super().forward(hidden)
-
-    return declare_parameter_layout(LocalRMSNorm(config.hidden_size, eps=config.norm_eps, offset=0.0,
-                                                 casting_mode="llama", init_fn="ones", in_place=False),
-                                    "norm.rms.direct.v1")
+    return declare_parameter_layout(build_rms_norm(config.hidden_size, config.norm_eps), "norm.rms.direct.v1")
 
 
 __all__ = ("rms_norm", "torch_rms_norm", "liger_rms_norm", "rms_norm_formula")

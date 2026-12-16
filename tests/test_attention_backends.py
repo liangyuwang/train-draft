@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tierweave.modeling.backends import flash_attention as backend
 from tierweave.modeling.gpt import GPTConfig
 
 
@@ -134,7 +135,7 @@ class MockFlashAttentionTests(unittest.TestCase):
         source = torch.randn(2, 8, 5).transpose(1, 2)
         self.assertFalse(source.is_contiguous())
         left, right = source.detach().requires_grad_(), source.detach().requires_grad_()
-        with patch.object(self.attention, "_check_flash_attention_tensor"):
+        with patch.object(backend, "_check_qkv"):
             reference, output = expected(left), actual(right)
             cotangent = torch.randn_like(output)
             reference.backward(cotangent)
@@ -153,7 +154,7 @@ class MockFlashAttentionTests(unittest.TestCase):
         torch = self.torch
         model = self.attention.flash_attention(replace(self.config, dropout=0.2))
         hidden = torch.zeros(2, 3, 8)
-        with patch.object(self.attention, "_check_flash_attention_tensor"), \
+        with patch.object(backend, "_check_qkv"), \
                 patch.object(torch, "are_deterministic_algorithms_enabled", return_value=True):
             model(hidden)
             model.eval()(hidden)
@@ -171,14 +172,14 @@ class MockFlashAttentionTests(unittest.TestCase):
             model(None)
         self.assertEqual(self.calls, [])
         with self.assertRaisesRegex(ValueError, "FP16/BF16"):
-            self.attention._check_flash_attention_tensor(SimpleNamespace(
+            backend._check_qkv(torch, SimpleNamespace(
                 device=torch.device("cuda"), dtype=torch.float32,
-            ))
+            ), "flash_attn")
         with patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)), \
                 self.assertRaisesRegex(ValueError, "NVIDIA GPU"):
-            self.attention._check_flash_attention_tensor(SimpleNamespace(
+            backend._check_qkv(torch, SimpleNamespace(
                 device=torch.device("cuda"), dtype=torch.float16,
-            ))
+            ), "flash_attn")
 
     def test_meta_injection_and_recompute_replay_match_retained_dropout_gradients(self):
         torch = self.torch
@@ -205,7 +206,7 @@ class MockFlashAttentionTests(unittest.TestCase):
                 block = FunctionalBlock(model, {key: key for key in weights}, activation_policy=policy)
                 self.calls.clear()
                 torch.manual_seed(199)
-                with patch.object(self.attention, "_check_flash_attention_tensor"):
+                with patch.object(backend, "_check_qkv"):
                     record = block.forward(hidden, lease, 0)
                     torch.testing.assert_close(record.output, expected)
                     self.assertTrue(torch.equal(torch.get_rng_state(), rng_after_forward))
