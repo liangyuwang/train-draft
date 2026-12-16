@@ -156,6 +156,12 @@ fields. Different parameters can bind different controls. Changing a fixed
 recipe requires coordinated store and engine reconstruction. Single-owner
 local updates still permit structurally compatible scalar replacements.
 
+The [training example](../examples/training/configs/README.md#optimizer-rules-and-learning-rate-groups)
+declares `optimizer.lr` and one `optimizer.<group>.lr` field per named schedule.
+Every training rank receives the full set, including ranks without a local
+match. [Training previews](public_interfaces.md) accept the same `StepBehavior`
+through `TrainingDescription.behavior` and resolve its default values.
+
 Legacy communicators without that topology cannot establish this per-step
 agreement and reject nonempty behavior declarations and no-update policies.
 Independent compilation does not replace collective agreement or full graph

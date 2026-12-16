@@ -39,8 +39,10 @@ def _offsets(splits: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(result)
 
 
-def _validate_coverage(shards: tuple[ParameterShard, ...]) -> None:
+def validate_optimizer_shard_coverage(shards: tuple[ParameterShard, ...]) -> None:
     """Require one exact canonical parameter, independently of task batching."""
+    if not shards:
+        raise ValueError("Optimizer shard coverage requires at least one shard")
     shape, axis = shards[0].global_shape, shards[0].axis
     if any(shard.global_shape != shape or shard.axis != axis for shard in shards):
         raise ValueError("Optimizer task shards must agree on global shape and axis")
@@ -150,7 +152,7 @@ class DistributedOptimizerTask:
         else:
             if any(item.shard.global_shape != shape for item in shards):
                 raise ValueError("Optimizer task shards must agree on global shape and axis")
-            _validate_coverage(tuple(item.shard for item in shards))
+            validate_optimizer_shard_coverage(tuple(item.shard for item in shards))
         object.__setattr__(self, "shape", shape)
         object.__setattr__(self, "math_shape", math_shape)
         object.__setattr__(self, "shards", shards)
@@ -328,7 +330,7 @@ class DistributedOptimizerPlan:
         for copy_tasks in copies.values():
             # Local batches retain canonical coordinates. Validate their union
             # exactly as strictly as the assembled whole-parameter path.
-            _validate_coverage(tuple(shard.shard for task in copy_tasks for shard in task.shards))
+            validate_optimizer_shard_coverage(tuple(shard.shard for task in copy_tasks for shard in task.shards))
         bound_by_key = {}
         for binding in bindings:
             bound_by_key.setdefault(binding.store_key, []).append(binding)
@@ -374,5 +376,5 @@ class DistributedOptimizerPlan:
                 "parameter_shards": [binding.signature for binding in self.parameter_shards]}
 
 
-__all__ = ["OptimizerParameterShard", "OptimizerTaskShard", "DistributedOptimizerTask",
+__all__ = ["validate_optimizer_shard_coverage", "OptimizerParameterShard", "OptimizerTaskShard", "DistributedOptimizerTask",
            "OptimizerShardRoute", "OptimizerRankTransfer", "OptimizerMicroGroup", "DistributedOptimizerPlan"]

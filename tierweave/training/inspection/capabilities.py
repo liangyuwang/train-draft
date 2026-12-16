@@ -91,6 +91,17 @@ _CAPABILITIES = CapabilityCatalog((
         evidence=_tests("tests/test_cpu_hierarchy.py") + _tests("tests/test_cpu_updates.py"),
     ),
     CapabilitySpec(
+        "training.optimizer_policy", "implemented",
+        "Resolve optimizer settings and matrix units from logical parameter names before placement.",
+        conditions=("The caller supplies canonical paths, aliases and global shapes.",
+                    "Explicit assignments to a shared parameter must agree.",
+                    "Distributed callers agree on the resolved recipe and bind all scheduled controls."),
+        limitations=("Unmatched rules refer only to the supplied inventory.",
+                     "Changing algorithms or unit geometry requires a compatible plan and optimizer state."),
+        evidence=(_tests("tests/test_optimizer_policy.py") + _tests("tests/test_nanogpt_training_parallel.py")
+                  + _tests("tests/test_nanogpt_checkpoint.py")),
+    ),
+    CapabilitySpec(
         "training.optimizer_algorithms", "implemented",
         "Registered optimizers compose declared elementwise, reduction and matrix phases over a shared lifecycle.",
         conditions=("Every participant registers the same versioned implementation before setup.",

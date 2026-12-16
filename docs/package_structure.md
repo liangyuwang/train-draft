@@ -125,7 +125,7 @@ tierweave/
     planning/              Placement, bucket/arena planning and profile-based costs
     compilation/           Block/update lowering, joint communication and step graph assembly
     pipeline/              Ordinary/VPP builders, schedule contracts and 1F1B policies
-    policy/                Engine configuration, offload and precision policies
+    policy/                Engine configuration, optimizer selection, offload and precision policies
     inspection/            Metadata preview, candidate validation and capability catalogue
     optimizers/            Optimizer contracts, registry, gradient statistics and phase math
     adapters/              Block protocols, model mapping and external-backend completion

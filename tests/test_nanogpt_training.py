@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-from examples.training.config import TrainConfig
+from examples.training.config import TrainConfig, optimizer_controls
 from examples.training.data import SyntheticTokens
 from examples.model.nanogpt import NanoGPTConfig, build_model
 from examples.training.session import causal_loss_sum, evaluate, make_session, optimizer_configs
@@ -80,8 +80,8 @@ class NanoGPTOptimizerConfigTests(unittest.TestCase):
         dimensions = {"embedding.token.weight": 2, "head.projection.weight": 2,
                       "blocks.0.mlp.up.weight": 2, "blocks.1.mlp.down.weight": 2,
                       "blocks.0.mlp.up.bias": 1, "head.norm.weight": 1}
-        parameters = {name: SimpleNamespace(ndim=ndim) for name, ndim in dimensions.items()}
-        model = SimpleNamespace(named_parameters=parameters.items)
+        parameters = {name: SimpleNamespace(shape=(4,) * ndim) for name, ndim in dimensions.items()}
+        model = SimpleNamespace(named_parameters=lambda remove_duplicate=True: parameters.items())
         for optimizer in ("adamw", "muon"):
             with self.subTest(optimizer=optimizer):
                 training = TrainConfig(optimizer=optimizer)
@@ -110,6 +110,61 @@ class NanoGPTTrainingTests(unittest.TestCase):
         previous = torch.get_num_threads()
         cls.addClassCleanup(torch.set_num_threads, previous)
         torch.set_num_threads(1)
+
+    def test_named_adamw_group_matches_dense_updates_with_one_tied_state(self):
+        import torch
+
+        model = NanoGPTConfig(vocab_size=17, block_size=4, n_layer=2, n_head=2, n_embd=8)
+        first, second = (f"blocks.{i}.attention.projection.weight" for i in range(2))
+        alias = "head.projection.weight"
+        pattern = "blocks.*.attention.projection.weight"
+        training = TrainConfig(batch_size=1, microbatches=1, lr_schedule="constant",
+            optimizer_rules=[{"pattern": pattern, "weight_decay": .02},
+                             {"pattern": first, "lr_group": "special", "weight_decay": 0.},
+                             {"pattern": alias, "lr_group": "special"}],
+            lr_groups={"special": {"learning_rate": .003, "lr_schedule": "cosine", "decay_steps": 1}})
+        torch.manual_seed(training.seed)
+        reference = build_model(model)
+        named = dict(reference.named_parameters())
+        optimizer = _adamw_reference(reference, training)
+        special = {"embedding.token.weight", first}
+        with make_session(model, training) as session:
+            choices = session.optimizer_policy.assignments
+            self.assertEqual(choices["embedding.token.weight"].winner, alias)
+            self.assertEqual(choices[first].shadowed, (pattern,))
+            self.assertEqual(choices[second].winner, pattern)
+            for step, rate in enumerate((.003, 0.)):
+                batch, = _batches(model, training, step=step)
+                for name, group in zip(named, optimizer.param_groups):
+                    group["lr"] = rate if name in special else training.learning_rate
+                    if name in (first, second):
+                        group["weight_decay"] = 0. if name == first else .02
+                optimizer.zero_grad(set_to_none=True)
+                (causal_loss_sum(reference(batch.input), batch.target) / model.block_size).backward()
+                torch.nn.utils.clip_grad_norm_(reference.parameters(), training.grad_clip)
+                optimizer.step()
+                session.engine.train_step([batch], causal_loss_sum, loss_scale=1 / model.block_size,
+                                          controls=optimizer_controls(training, step))
+                _check_parameters_and_adamw(session, reference, optimizer, step + 1)
+                cached, = session.engine._plan_cache.values()
+                if step == 0:
+                    template = cached.template
+                else:
+                    self.assertIs(cached.template, template)
+
+    def test_invalid_tied_and_head_rules_fail_before_store_creation(self):
+        from unittest.mock import patch
+        from tierweave.training import ParameterStore
+
+        model = NanoGPTConfig(vocab_size=17, block_size=4, n_layer=1, n_head=2, n_embd=8)
+        for rules, message in (
+            ([{"pattern": "embedding.token.weight", "weight_decay": .01},
+              {"pattern": "head.projection.weight", "weight_decay": .02}], "tied aliases"),
+            ([{"pattern": "blocks.*.mlp.up.weight", "optimizer": "muon", "muon_unit": "head"}], "mlp.up"),
+        ):
+            with self.subTest(rules=rules), patch.object(ParameterStore, "from_plan", side_effect=AssertionError):
+                with self.assertRaisesRegex(ValueError, message), make_session(model, TrainConfig(optimizer_rules=rules)):
+                    self.fail("Accepted an invalid optimizer choice")
 
     def test_integer_zero_rate_is_a_valid_session_default(self):
         import torch

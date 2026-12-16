@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import partial
 
 from examples.parallel import ParallelConfig
@@ -122,7 +122,49 @@ class CanonicalGradientBlock:
         return self.block.backward(record, grad_output, lease, Sink(), **kwargs)
 
 
-def build_local_model(model_config, config, parallel, rank, communicator, sequence_length):
+def _agree_optimizer_policy(model, config, parallel, rank, control_group):
+    """All participants decide on the same recipe before any rank drops parameters."""
+    from .optimizer import model_optimizer_policy
+
+    world_size = parallel.dp * parallel.tp * parallel.cp * parallel.pp
+    if world_size == 1:
+        return model_optimizer_policy(model, config)
+
+    import torch.distributed as dist
+    from tierweave.training.checkpointing.contracts import metadata_digest
+
+    if dist.get_world_size(control_group) != world_size or str(dist.get_backend(control_group)).lower() != "gloo":
+        raise ValueError("Optimizer setup requires a Gloo control group covering the training ranks")
+    # A rule may be invalid on just one worker. Exchange the error through
+    # the same collective as successful resolutions, including plain DP.
+    failure = None
+    try:
+        if dist.get_rank(control_group) != rank:
+            raise ValueError("Training rank does not match the optimizer control group")
+        policy = model_optimizer_policy(model, config)
+        # Agree on ordered rules and future schedule values as well as the
+        # installed choices. Rank-local memory budgets do not affect this vote.
+        fields = ("optimizer", "muon_unit", "optimizer_rules", "lr_groups",
+                  "learning_rate", "lr_schedule", "min_lr", "warmup_steps", "decay_steps",
+                  "optimizer_shard_size", "bucket_target_bytes", "optimizer_group_bytes",
+                  "dtype", "offload", "block_offload", "residency", "gradient_reduction_device")
+        settings = asdict(config)
+        digest = metadata_digest((asdict(parallel), {key: settings[key] for key in fields}, policy.to_dict()))
+        packet = digest, None
+    except Exception as error:
+        failure = error
+        packet = None, f"{type(error).__name__}: {error}"
+    packets = [None] * world_size
+    dist.all_gather_object(packets, packet, group=control_group)
+    errors = [f"rank {rank}: {message}" for rank, (_, message) in enumerate(packets) if message]
+    if errors:
+        raise ValueError("Invalid optimizer policy: " + "; ".join(errors)) from failure
+    if any(item != packets[0] for item in packets[1:]):
+        raise ValueError("Training settings or resolved optimizer policy differ across ranks")
+    return policy
+
+
+def build_local_model(model_config, config, parallel, rank, communicator, sequence_length, *, control_group=None):
     """Initialize distributed components from the canonical seeded dense weights."""
     import torch
     from examples.model.nanogpt import build_model
@@ -144,6 +186,7 @@ def build_local_model(model_config, config, parallel, rank, communicator, sequen
 
     torch.manual_seed(config.seed)
     model = build_model(model_config, attention=config.attention)
+    optimizer_policy = _agree_optimizer_policy(model, config, parallel, rank, control_group)
     options = {}
 
     def local_group(kind):
@@ -197,7 +240,7 @@ def build_local_model(model_config, config, parallel, rank, communicator, sequen
         shards[key] = region
         replicas[key] = (f"tp-copy/{rank % parallel.tp}{suffix}" if region.is_sharded else
                          f"expert-copy/{stage_rank % parallel.ep}{suffix}" if parallel.ep > 1 and ".experts." in name else "dp" + suffix)
-    return model, keys, shards, replicas
+    return model, keys, shards, replicas, optimizer_policy
 
 
 def sequence_partition(parallel, rank):

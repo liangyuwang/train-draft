@@ -2,8 +2,10 @@
 
 **Design proposal and migration plan.** The current contracts are
 [whole-parameter buckets](bucket_layout.md), [ZeRO-1 ownership](optimizer_sharding.md)
-and [optimizer tasks](optimizers.md#tp-task-execution). This proposal changes
-no defaults, checkpoint formats or public APIs. The [migration plan](#migration-plan)
+and [optimizer tasks](optimizers.md#tp-task-execution). The
+[name resolver](optimizers.md#select-optimizers-by-logical-name) is available
+on today's store. Default optimizer assignments and checkpoint formats remain
+unchanged. The [migration plan](#migration-plan)
 defines what to demonstrate before enabling each new path.
 
 **Proposed direction.** Keep one training compiler and one execution graph
@@ -342,12 +344,11 @@ then use measured costs for the target topology to compare feasible plans.
 
 ### Resolve names once, before placement
 
-[ParameterSpec](../tierweave/training/state/records.py) already supports
-different optimizers for same-shaped tensors. In Muon mode the
-[training example](../examples/training/session.py) selects two-dimensional
-parameters under `blocks.` and uses name suffixes for head layouts. This
-also selects a two-dimensional MoE router. A general name policy would
-make that choice explicit.
+The [name resolver](../tierweave/training/policy/optimizer.py) supplies
+[ParameterSpec](../tierweave/training/state/records.py) with separate choices
+for same-shaped tensors. In Muon mode the [nanoGPT default](../examples/training/optimizer.py)
+selects two-dimensional parameters under `blocks.`, including the MoE router.
+An explicit rule can place that router on AdamW.
 
 1. Build the logical parameter inventory with stable model paths, aliases,
    global shapes and any declared roles. Match before appending rank suffixes
@@ -362,15 +363,15 @@ make that choice explicit.
    `OptimizerUnitLayout`. Derive local specifications, state fields and task
    bindings from that one result. Reserve the planner's `optimizer_configs`
    argument for explicitly [managed units](../tierweave/training/planning/optimizer_tasks.py).
-   Keep model-specific defaults in the recipe. A shared resolver can live in
-   `training/policy` and return plain records to its caller.
+   Keep model-specific defaults in the recipe.
 4. Bind group-specific schedules through [step controls](step_behavior.md).
    Algorithm, field geometry and unit boundaries determine structure. Current
    learning rates are execution inputs. Keep parameter names out of mathematical
    kernels and batch by [compatible computations](optimizers.md#muon-matrix-batching).
 
 In this illustrative mixed recipe, each `*` stands for one path component.
-The configuration syntax remains open.
+See the [JSON configuration](../examples/training/configs/README.md#optimizer-rules-and-learning-rate-groups)
+and [framework API](optimizers.md#select-optimizers-by-logical-name).
 
 | Logical selection | Update | Unit or control |
 | --- | --- | --- |
@@ -642,10 +643,10 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stage 0 has a [CPU reference and scale record](validation.md#stage-0-training-baseline).**
-The remaining implementation stages are proposed. Name selection can ship
-on the current store while field mapping and collective support progress
-independently. The first distributed milestone is a complete AdamW step with
+**Stages 0 and 1 have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline)
+and [name selection checks](validation.md#stage-1-optimizer-selection).
+Stages 2–6 are proposed. Field mapping and collective admission can progress
+independently. The next distributed milestone is a complete AdamW step with
 two owners sharing one transfer group. Numbers refer to the migration stages.
 
 ```mermaid
@@ -710,9 +711,9 @@ CPU/Gloo can exercise the logical device path without establishing GPU costs.
 
 | Change | Implementation boundary | Evidence to merge |
 | --- | --- | --- |
-| 1a. Preserve the existing recipe | In [model construction](../examples/training/distribution.py), collect all names including aliases before model partitioning. In [session setup](../examples/training/session.py), derive optimizer settings and matrix units together from logical names and shapes. | [Existing nanoGPT updates](../tests/test_nanogpt_training.py) still match. The current two-dimensional router still selects Muon in Muon mode. Tied embedding and head have one update. Old default checkpoints resume. |
-| 1b. Add explicit overrides | Resolve [name rules](#resolve-names-once-before-placement) in [policy](../tierweave/training/policy/README.md). Expose the winning rule in inspection. Pass only managed units to the optimizer task planner. | Select AdamW for the router and Muon for a same-shaped matrix. Reject alias conflicts. Check TP, PP and EP with a rank that sees no local match. Agree on the metadata exchange across ranks even with a default of AdamW and a single Muon override. Reject conflicting declarations before merging rank records. |
-| 1c. Bind group schedules | Connect the resolved controls to [training](../examples/training/train.py), [GRPO](../examples/grpo/policy.py) and [OPD](../examples/opd/policy.py). Preserve `optimizer.lr` and the [resume signature](../examples/training/config.py) when no overrides are supplied. | Vary one group's learning rate on a warm plan. Verify the next update after restore and [controls on a compute rank without local weights](../tests/test_optimizer_runtime_distributed.py). |
+| 1a. Preserve the existing recipe | During [model construction](../examples/training/distribution.py), the [recipe](../examples/training/optimizer.py) collects names and aliases before partitioning and derives optimizer settings and matrix units together. | [Dense references](../tests/test_nanogpt_training.py) cover default updates and a tied embedding and head. The two-dimensional router still selects Muon in Muon mode. Old default checkpoints resume. |
+| 1b. Add explicit overrides | [Policy](../tierweave/training/policy/README.md) resolves [name rules](#resolve-names-once-before-placement). [Inspection](../tierweave/training/inspection/README.md) reports the winner. Only managed units enter task planning. | [Parallel tests](../tests/test_nanogpt_training_parallel.py) cover a single Muon override on an AdamW default, a same-shaped router and expert, TP, PP, EP, a rank without a local match and rank disagreement. [Resolver tests](../tests/test_optimizer_policy.py) reject tied conflicts. |
+| 1c. Bind group schedules | [Training](../examples/training/train.py), [GRPO](../examples/grpo/policy.py) and [OPD](../examples/opd/policy.py) use the same controls. With no overrides, `optimizer.lr` and the [resume signature](../examples/training/config.py) stay unchanged. | Tests vary a group's rate on a warm plan, compare the [next update after restore](../tests/test_nanogpt_checkpoint.py) and check [controls on a compute rank without local weights](../tests/test_optimizer_runtime_distributed.py). |
 
 ### 2. Prepare two independent changes for distributed execution
 

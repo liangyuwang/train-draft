@@ -5,13 +5,16 @@ import json
 import unittest
 from unittest.mock import patch
 
-from tierweave.core.communication import ParallelMesh
+from tierweave.core.communication import GroupRegistry, ParallelMesh, ParallelTopology
+from tierweave.core.parameter_sharding import ParameterShard
 from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.core.tensors import TensorSpec
 from tierweave.runtime.distributed import ProcessGroups
 from tierweave.runtime.weights import Residency
 from tierweave.training.engine.engine import EngineConfig, TrainingEngine
-from tierweave.training.optimizers import OptimizerConfig
+from tierweave.training import (LogicalParameter, OptimizerChoice, RuntimeOptimizerConfig,
+                                StepBehavior, StepField, resolve_optimizer_policy)
+from tierweave.training.optimizers import OptimizerConfig, OptimizerUnitLayout
 from tierweave.training.inspection.preview import InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, compile_training_preview
 
 
@@ -39,6 +42,82 @@ def description(stages=2, *, replicas=2, microbatches=3, device_type="cuda"):
 
 
 class TrainingPreviewTests(unittest.TestCase):
+    def test_optimizer_policy_reports_logical_names_and_checks_direct_recipes(self):
+        model = description(1, microbatches=1, device_type="cpu")
+        self.assertNotIn("optimizer_policy", compile_training_preview(model).to_dict()["metadata"])
+        weight, other = model.parameters
+        adam = OptimizerChoice(RuntimeOptimizerConfig(kind="adamw", bindings={"lr": "other.lr"}))
+        policy = resolve_optimizer_policy(
+            [LogicalParameter("stage0.weight", (4, 4)), LogicalParameter("global.other", (4, 4))],
+            {"global.*": adam, "unused": adam}, default=OptimizerChoice(weight.optimizer))
+        other = replace(other, optimizer=adam.optimizer, logical_shard=ParameterShard("global.other", (4, 4)))
+        model = replace(model, parameters=(weight, other), optimizer_policy=policy)
+        with self.assertRaisesRegex(ValueError, "Missing step control 'other.lr'"):
+            compile_training_preview(model)
+        model = replace(model, behavior=StepBehavior(runtime={"other.lr": StepField("float", 0.002)}))
+        metadata = json.loads(compile_training_preview(model).to_json())["metadata"]
+        self.assertEqual(metadata["step_behavior"]["runtime"]["other.lr"]["default"], 0.002)
+        report = metadata["optimizer_policy"]
+        self.assertEqual(report["logical_names"]["stage0.other"], "global.other")
+        self.assertEqual(report["assignments"]["global.other"]["winner"], "global.*")
+        self.assertEqual(report["assignments"]["global.other"]["optimizer"]["bindings"], {"lr": "other.lr"})
+        self.assertEqual(report["unmatched"], ["unused"])
+        with self.assertRaisesRegex(ValueError, "global.other.*stage0.other"):
+            compile_training_preview(replace(model, parameters=(weight, replace(other, optimizer=weight.optimizer))))
+        with self.assertRaisesRegex(ValueError, "local placement"):
+            replace(other, logical_shard=ParameterShard("global.other", (8, 4)))
+
+    def test_optimizer_policy_uses_global_shape_and_planned_units_for_managed_shards(self):
+        from tests.optimizer_task_fixtures import fixture, plan
+
+        parameters, groups, bindings = fixture(units=("qkv",))
+        unit = OptimizerUnitLayout(0, 2)
+        layout = plan(parameters, groups, bindings, optimizer_unit_layouts={"qkv": unit})
+        ranks = tuple(RankDescription(r, (InvocationDescription("tp", (f"qkv/storage/{r}",)),)) for r in range(2))
+        logical = LogicalParameter("qkv", (8, 4))
+        policy = resolve_optimizer_policy([logical], {"qkv": OptimizerChoice(OptimizerConfig(), unit)})
+        model = TrainingDescription(ParallelTopology(GroupRegistry(2, groups)),
+            tuple(ParameterDescription(p) for p in layout.placements), ranks, (),
+            layout_plan=layout, device_type="cpu", optimizer_policy=policy)
+        report = compile_training_preview(model).to_dict()["metadata"]["optimizer_policy"]
+        self.assertEqual(report["logical_names"], {"qkv/storage/0": "qkv", "qkv/storage/1": "qkv"})
+        wrong = resolve_optimizer_policy([logical], {"qkv": OptimizerChoice(OptimizerConfig())})
+        with self.assertRaisesRegex(ValueError, "qkv.*qkv/storage"):
+            compile_training_preview(replace(model, optimizer_policy=wrong))
+
+    def test_direct_shards_cannot_silently_split_a_matrix_update(self):
+        model = description(1, microbatches=1, device_type="cpu")
+        for kind in ("adamw", "muon"):
+            optimizer = OptimizerConfig(kind=kind)
+            policy = resolve_optimizer_policy([LogicalParameter("matrix", (8, 4))], {},
+                                              default=OptimizerChoice(optimizer))
+            parameters = tuple(replace(parameter, optimizer=optimizer,
+                logical_shard=ParameterShard("matrix", (8, 4), 0, ((i * 4, i * 4 + 4),)))
+                for i, parameter in enumerate(model.parameters))
+            candidate = replace(model, parameters=parameters, optimizer_policy=policy)
+            if kind == "muon":
+                for declaration in (policy, None):
+                    with self.assertRaisesRegex(ValueError, "matrix.*optimizer task.*stage0.weight"):
+                        compile_training_preview(replace(candidate, optimizer_policy=declaration))
+            else:
+                report = compile_training_preview(candidate).to_dict()["metadata"]["optimizer_policy"]
+                self.assertEqual(report["logical_names"], {"stage0.weight": "matrix", "stage0.other": "matrix"})
+
+    def test_direct_shards_require_one_complete_nonoverlapping_parameter(self):
+        model = description(1, microbatches=1, device_type="cpu")
+        optimizer = OptimizerConfig(kind="adamw")
+        for size, starts in ((8, (0, 0)), (12, (0, 8)), (4, (None, None))):
+            shape = (size, 4)
+            policy = resolve_optimizer_policy([LogicalParameter("matrix", shape)], {},
+                                              default=OptimizerChoice(optimizer))
+            parameters = tuple(replace(parameter, optimizer=optimizer, logical_shard=(
+                ParameterShard("matrix", shape) if start is None else
+                ParameterShard("matrix", shape, 0, ((start, start + 4),))))
+                for parameter, start in zip(model.parameters, starts))
+            for declaration in (policy, None):
+                with self.subTest(size=size, policy=bool(declaration)), self.assertRaisesRegex(ValueError, "matrix.*cover"):
+                    compile_training_preview(replace(model, parameters=parameters, optimizer_policy=declaration))
+
     def test_cpu_and_cuda_previews_resolve_transport_without_torch_or_process_groups(self):
         original_compile, original_import = TrainingEngine.compile_step, builtins.__import__
 

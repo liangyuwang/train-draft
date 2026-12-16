@@ -1,5 +1,42 @@
 # Validation boundaries
 
+## Stage 1 optimizer selection
+
+On 2026-12-16, [logical-name selection](training_sharding.md#1-deliver-name-selection-on-todays-storage)
+was tested on macOS arm64 with Python 3.11.10 and PyTorch 2.5.1 CPU.
+The full discovery run passed 3,075 tests and skipped 51 out of 3,126.
+The [resolver](../tests/test_optimizer_policy.py), [training preview](../tests/test_training_preview.py)
+and configuration and optimizer planning suites passed 61 checks with
+`-B -S`. Previews reject overlapping or incomplete direct shards and
+split matrix updates without optimizer tasks, with or without an attached
+policy. A focused run of the schedule and parallel training tests passed
+nine checks and skipped the eight-GPU case.
+
+- [Dense updates](../tests/test_nanogpt_training.py) checked separate AdamW
+  settings on same-shaped tensors and one update for a tied embedding and
+  head. The [JSON example](../examples/training/configs/README.md#optimizer-rules-and-learning-rate-groups)
+  ran for two CPU steps. Its exact first-layer QKV rule selected AdamW and
+  its second layer used head-wise Muon with `optimizer.qkv.lr`.
+- [Two-rank Gloo cases](../tests/test_nanogpt_training_parallel.py) exercised
+  DP, TP, PP and EP with a Muon override on an AdamW default. They checked a
+  same-shaped router and expert, ranks with no match, plan reuse and rejection
+  of divergent declarations before store creation. A third rollout-only rank
+  stayed outside the trainer group in the subgroup test. A separate two-rank
+  CPU check simulated a non-Gloo parent backend label and verified that both
+  setup exchanges used the default Gloo world.
+- [Entry point tests](../tests/test_nanogpt_optimizer_schedules.py) checked
+  the update indices in training, GRPO and OPD. GRPO accepted a zero main
+  rate with a positive named schedule. A [mixed checkpoint](../tests/test_nanogpt_checkpoint.py)
+  reproduced the next update and rejected changes to the recipe or schedule.
+  Separately, single-rank AdamW and Muon runs from `eb6571f` each saved steps
+  one and two. Resuming step one on this implementation produced a step-two
+  `data/__0_0.distcp` payload identical byte for byte to its respective baseline.
+
+These checks cover CPU correctness. No GPU execution, large-cluster startup
+cost or distributed throughput was measured. The example resolves the full
+inventory on each training rank. It exchanges a policy digest at setup and
+still gathers layout metadata when parallel execution or managed units require it.
+
 ## Stage 0 training baseline
 
 On 2026-12-16, the full suite ran 3,106 tests on macOS arm64 with

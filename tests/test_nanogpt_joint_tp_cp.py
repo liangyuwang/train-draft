@@ -65,8 +65,9 @@ def _worker(rank, rendezvous, device_type):
             data_group = dist.new_group(backend="nccl")
         groups = ProcessGroups.create(training_topology(config.parallel), backend="nccl" if data_group else "gloo",
                                       parent_group=data_group)
+        # The default Gloo world carries setup metadata even with a separate NCCL parent.
         with make_session(model, config, device=device, rank=rank, world_size=world,
-                          communicator=Communicator(groups), control_group=dist.group.WORLD) as session:
+                          communicator=Communicator(groups)) as session:
             if rank == 0:
                 torch.manual_seed(config.seed)
                 dense = build_model(model).to(device)

@@ -305,6 +305,26 @@ owns teacher inference, response-token alignment and the student objective.
 The training catalog lists built-in inference orchestration, distillation
 workflows and automatic tuning as unsupported.
 
+Use [logical optimizer selection](optimizers.md#select-optimizers-by-logical-name)
+before building placement records. `training.optimizer_policy` describes
+conditions for the resolver. `resolve_optimizer_policy(...).to_dict()` reports
+the winning rule and effective settings for each logical key. The caller
+supplies the global inventory and coordinates agreement across ranks.
+
+For an optional [preview](../tierweave/training/inspection/README.md), pass
+the resolved object as `TrainingDescription.optimizer_policy`. Managed units
+use the optimizer plan's bindings. For direct parameters whose storage key
+differs from the logical name or shape, set `ParameterDescription.logical_shard`
+to the corresponding `ParameterShard`. Follow `metadata.optimizer_policy.logical_names`
+from storage key to the entry in `assignments`. The preview checks declared
+shapes, recipes and units. Direct storage keys for one logical parameter
+must cover it exactly once, including when no policy report is requested.
+A declared split with matrix or reduction phases requires a managed optimizer
+task. When an optimizer binds runtime scalars, supply
+the engine's [StepBehavior](step_behavior.md) as `TrainingDescription.behavior`.
+The preview compiles with the declared defaults and reports the control
+schema in `metadata.step_behavior`. It does not test numerical updates.
+
 ## Describe mixed-residency PP
 
 This example declares two stages, each with resident and streamed parameters and

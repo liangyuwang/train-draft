@@ -18,7 +18,7 @@ from time import perf_counter
 from examples.model.nanogpt import NanoGPTConfig
 from examples.outputs import has_checkpoint_steps, inside_checkpoint
 from examples.parallel import ParallelConfig, load_role_config
-from .config import TrainConfig, learning_rate, resume_contract
+from .config import TrainConfig, optimizer_controls, resume_contract
 from .distribution import resolve_parallel, training_topology
 
 
@@ -36,7 +36,7 @@ def parse_args(argv=None):
     parser.add_argument("--resume", type=Path,
                         help="Run or checkpoint step directory. Use a new --out-dir for older steps")
     defaults = TrainConfig()
-    structured = {"parallel", "offload", "block_offload", "optimizer_shard_size"}
+    structured = {"parallel", "offload", "block_offload", "optimizer_shard_size", "optimizer_rules", "lr_groups"}
     for name in ("dp", "tp", "pp", "cp", "ep", "virtual_chunks"):
         parser.add_argument(f"--{name.replace('_', '-')}", type=int)
     parser.add_argument("--sequence-parallel", action=argparse.BooleanOptionalAction, default=None)
@@ -59,7 +59,7 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     try:
         training = {field.name: getattr(args, field.name) for field in fields(TrainConfig)
-                    if field.name not in {"parallel", "block_offload"} and getattr(args, field.name) is not None}
+                    if getattr(args, field.name, None) is not None}
         options = {f.name: getattr(args, f.name) for f in fields(ParallelConfig) if getattr(args, f.name) is not None}
         file_settings = load_role_config(args.config, "training")
         if options:
@@ -210,10 +210,13 @@ def run(args, model_options, config):
             if rank == 0:
                 try:
                     _check_output(manager.directory, session.resume_info)
-                    write_json(manager.directory / "config.json", {
+                    resolved = {
                         "model": asdict(model_config), "training": asdict(config),
                         "data": str(args.data_dir) if args.data_dir else "synthetic", "world_size": world_size,
-                    })
+                    }
+                    if config.optimizer_rules:
+                        resolved["optimizer_policy"] = session.optimizer_policy.to_dict()
+                    write_json(manager.directory / "config.json", resolved)
                 except Exception as error:
                     output_error = error
             propagate_error(output_error, world_size=world_size, control_group=control, operation="Output configuration")
@@ -232,12 +235,12 @@ def run(args, model_options, config):
                     "optimizer_matrix_batch_bytes": config.optimizer_matrix_batch_bytes,
                     "checkpoint_mode": config.checkpoint_mode}), flush=True)
             for step in range(start, config.steps):
-                rate = learning_rate(config, step)
+                controls = optimizer_controls(config, step)
                 batches = [Microbatch(*session.local_batch(*dataset.batch("train", config.batch_size, train_rng)))
                            for _ in range(config.microbatches)]
                 result = session.engine.train_step(batches, session.loss_fn,
                     loss_scale=1 / tokens_per_step, control_group=control,
-                    controls={"optimizer.lr": rate})
+                    controls=controls)
                 progress.update(step=result.version, consumed_tokens=result.version * tokens_per_step)
                 loss = torch.tensor(result.local_loss, dtype=torch.float64)
                 if world_size > 1:
@@ -245,7 +248,7 @@ def run(args, model_options, config):
                 loss /= session.loss_replication
                 if rank == 0:
                     print(json.dumps({"event": "train", "step": result.version, "loss": float(loss),
-                        "lr": rate, "seconds": result.execution.elapsed_seconds}), flush=True)
+                        "lr": controls["optimizer.lr"], "seconds": result.execution.elapsed_seconds}), flush=True)
                 if config.eval_interval and (result.version % config.eval_interval == 0 or result.version == config.steps):
                     losses = evaluate(session, dataset, config, eval_rng, rank=rank,
                                       world_size=world_size, control_group=control)

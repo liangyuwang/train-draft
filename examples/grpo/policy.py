@@ -30,7 +30,7 @@ def frozen_reference(session):
 def policy_steps(trainer, prompts, responses, old_log_probs, rewards):
     import torch
     import torch.distributed as dist
-    from examples.training.config import learning_rate
+    from examples.training.config import optimizer_controls
 
     session, args = trainer.session, trainer.args
     count, groups, length = responses.shape
@@ -79,9 +79,9 @@ def policy_steps(trainer, prompts, responses, old_log_probs, rewards):
     updates = []
     for _ in range(args.policy_epochs):
         observations.clear()
-        lr = learning_rate(trainer.placement.training, trainer.version)
         result = session.engine.train_step(batches, objective if session.loss_fn is not None else None,
-                loss_scale=1 / total, control_group=trainer.control, controls={"optimizer.lr": lr})
+                loss_scale=1 / total, control_group=trainer.control,
+                controls=optimizer_controls(trainer.placement.training, trainer.version))
         aggregates = torch.tensor([result.local_loss, 0., 0.], dtype=torch.float64)
         deviation = torch.zeros((), dtype=torch.float64)
         for fraction, metrics in observations:

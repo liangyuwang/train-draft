@@ -10,7 +10,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 
-from .config import TrainConfig
+from .config import TrainConfig, optimizer_controls
+from .optimizer import model_optimizer_policy
 
 
 def causal_loss_sum(logits, targets):
@@ -46,24 +47,9 @@ def bind_blocks(model, activation_policy, *, compile_options=None, keys=None, pa
 
 
 def optimizer_configs(model, config: TrainConfig):
-    from tierweave.training.optimizers import RuntimeOptimizerConfig
-
-    # Embeddings (including the tied output table), untied heads, RMS scales and
-    # biases use AdamW. Only internal attention/FFN matrices select Muon.
-    # Step admission resolves each immutable recipe once by identity.
-    recipes = {}
-    settings = {}
-    for name, value in model.named_parameters():
-        kind = "muon" if config.optimizer == "muon" and name.startswith("blocks.") and value.ndim == 2 else "adamw"
-        use_decay = value.ndim >= 2
-        key = (kind, use_decay)
-        if key not in recipes:
-            recipes[key] = RuntimeOptimizerConfig(
-                kind=kind, lr=config.learning_rate, weight_decay=config.weight_decay if use_decay else 0.,
-                beta1=config.beta1, beta2=config.beta2, bindings={"lr": "optimizer.lr"},
-            )
-        settings[name] = recipes[key]
-    return settings
+    """Return the dense reference's settings from the same logical recipe as training."""
+    policy = model_optimizer_policy(model, config)
+    return {name: item.optimizer for name, item in policy.assignments.items()}
 
 
 def progress_state(progress, *, tokens_per_step):
@@ -93,7 +79,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
     from tierweave.training import EngineConfig, ParameterLayoutSpec, ParameterSpec, ParameterStore, TrainingEngine
     from tierweave.training import StepBehavior, StepField
     from tierweave.training.adapters import collect_parameter_layouts
-    from tierweave.training.optimizers import OptimizerUnitLayout, get_optimizer
+    from tierweave.training.optimizers import get_optimizer
     from tierweave.training.optimizers.distributed import OptimizerParameterShard
     from tierweave.training.planning import plan_bucket_layout
     from tierweave.training.checkpointing import ParameterStoreState
@@ -112,12 +98,17 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
     pipelined = parallel.pp > 1 or parallel.virtual_chunks > 1
     if (distributed_blocks or pipelined) and communicator is None:
         raise ValueError("Model-parallel training requires a communicator")
+    if world_size > 1 and control_group is None and communicator is not None:
+        parent = communicator.groups.parent_group
+        if parent is not None and str(torch.distributed.get_backend(parent)).lower() == "gloo":
+            control_group = parent
     if batch_shape is None:
         batch_shape = (config.batch_size, model_config.block_size)
     if (len(batch_shape) != 2 or any(type(n) is not int or n < 1 for n in batch_shape)
             or batch_shape[1] > model_config.block_size):
         raise ValueError("batch_shape must be a positive (batch, sequence) within model context")
-    model, keys, shards, replicas = build_local_model(model_config, config, parallel, rank, communicator, batch_shape[1])
+    model, keys, shards, replicas, optimizer_policy = build_local_model(
+        model_config, config, parallel, rank, communicator, batch_shape[1], control_group=control_group)
     duplicates = (tuple(k for k, region in shards.items() if not region.is_sharded)
                   if parallel.tp > 1 and not parallel.sequence_parallel and rank % parallel.tp else ())
     split_blocks = sum(degree > 1 for degree in (parallel.tp, parallel.cp, parallel.ep)) > 1
@@ -145,8 +136,8 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
         replicas = {key: replicas[key] for key in locations}
         policy = {key: policy[key] for key in locations}
     initial = {keys[id(value)]: value.detach() for value in model.parameters() if keys[id(value)] in shards}
-    named_optimizers = optimizer_configs(model, config)
-    optimizers = {key: named_optimizers[region.key] for key, region in shards.items()}
+    assignments = optimizer_policy.assignments
+    optimizers = {key: assignments[region.key].optimizer for key, region in shards.items()}
     specs = {key: ParameterSpec(key, dtype=config.dtype, optimizer=optimizers[key], **{
         **placement, "residency": Residency(placement["residency"])}) for key, placement in policy.items()}
     ready = {}
@@ -157,23 +148,18 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
         dtype=config.dtype, ready_order=ready[key], **policy[key],
         state_names=get_optimizer(optimizers[key]).plan(tuple(value.shape), optimizers[key]).state_names)
         for key, value in initial.items())
-    unit_layouts, unit_configs, bindings = {}, {}, []
+    bindings = []
     for key, shard in shards.items():
-        name = shard.key
-        if optimizers[key].kind != "muon":
+        item = assignments[shard.key]
+        if item.unit_layout is None and not (shard.is_sharded and item.optimizer.kind == "muon"):
             continue
-        head = config.muon_unit == "head" and name.endswith((".attention.qkv.weight", ".attention.projection.weight"))
-        if not head and not shard.is_sharded:
-            continue
-        if head:
-            axis = 0 if name.endswith(".qkv.weight") else 1
-            unit_layouts[name] = OptimizerUnitLayout(axis, model_config.n_embd // model_config.n_head)
-        unit_configs[name] = optimizers[key]
         group = topology.registry.resolve(f"tp/{rank // parallel.tp}" if parallel.tp > 1 else replicas[key])
-        bindings.append(OptimizerParameterShard(name, key, rank, group, shard))
+        bindings.append(OptimizerParameterShard(shard.key, key, rank, group, shard))
     layouts = collect_parameter_layouts(calls)
-    packet = (descriptions, layouts, bindings, unit_configs, unit_layouts, tuple(call.plan for call in calls))
-    if world_size > 1 and (pipelined or distributed_blocks or config.optimizer == "muon"):
+    packet = (descriptions, layouts, bindings, tuple(call.plan for call in calls))
+    # The decision depends only on global declarations. An individual stage
+    # or expert lane can legitimately contribute no managed bindings.
+    if world_size > 1 and (pipelined or distributed_blocks or any(a.unit_layout for a in assignments.values())):
         import torch.distributed as dist
         packets = [None] * world_size
         dist.all_gather_object(packets, packet, group=control_group)
@@ -191,15 +177,17 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
     layouts = merge_records((v for p in packets for v in p[1]), lambda item: item.name)
     if distributed_blocks:
         descriptions = tuple(sorted(descriptions, key=lambda item: item.key))
+    bindings = tuple(binding for p in packets for binding in p[2])
+    managed = {binding.logical_key: assignments[binding.logical_key] for binding in bindings}
     replica_groups = tuple(topology.registry.resolve(name) for name in sorted({it.group for it in descriptions}))
     rank_stages = pipeline_layout.rank_stages if pipelined else dict.fromkeys(range(world_size), 0)
     plan = plan_bucket_layout(descriptions, topology.groups(), rank_stages=rank_stages,
         bucket_target_bytes=config.bucket_target_bytes, parameter_layouts=layouts,
         optimizer_shard_groups=optimizer_partitions(replica_groups, config.optimizer_shard_size),
         topology=cpu_gradient_topology(descriptions, world_size),
-        optimizer_parameter_shards=tuple(v for p in packets for v in p[2]),
-        optimizer_configs={k:v for p in packets for k,v in p[3].items()},
-        optimizer_unit_layouts={k:v for p in packets for k,v in p[4].items()},
+        optimizer_parameter_shards=bindings,
+        optimizer_configs={k: item.optimizer for k, item in managed.items()},
+        optimizer_unit_layouts={k: item.unit_layout for k, item in managed.items() if item.unit_layout is not None},
         optimizer_group_bytes=config.optimizer_group_bytes)
     with ExitStack() as stack:
         communicator = stack.enter_context(plan_communicator(plan, communicator))
@@ -239,7 +227,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
                     loss_fn = None
             engine_options = dict(pipeline=PipelineConfig(boundaries, plan.placements, layout=pipeline_layout))
             if distributed_blocks:
-                engine_options.update(block_plans={i: p[5] for i, p in enumerate(packets)}, scheduling=SchedulingPolicy())
+                engine_options.update(block_plans={i: p[3] for i, p in enumerate(packets)}, scheduling=SchedulingPolicy())
         def local_batch(tokens, targets):
             if pipelined and tuple(tokens.shape) != batch_shape:
                 raise ValueError("Microbatch shape differs from the pipeline boundary")
@@ -255,8 +243,9 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
             engine = TrainingEngine(store, calls, Executor(backend),
                 config=EngineConfig(check_finite=True, max_grad_norm=config.grad_clip or None),
                 communicator=communicator, **engine_options,
-                behavior=StepBehavior(runtime={"optimizer.lr": StepField("float", float(config.learning_rate))}))
+                behavior=StepBehavior(runtime={k: StepField("float", v) for k, v in optimizer_controls(config).items()}))
             yield SimpleNamespace(model=model, calls=calls, store=store, engine=engine, backend=backend,
+                                  optimizer_policy=optimizer_policy,
                                   checkpoint_states=checkpoint_states, resume_info=resume_info, parameter_shards=shards,
                                   pipeline_layout=pipeline_layout, loss_fn=loss_fn, loss_replication=parallel.tp if not parallel.sequence_parallel else 1,
                                   local_batch=local_batch, parallel=parallel)

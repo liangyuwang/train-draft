@@ -34,8 +34,13 @@ def sampled_loss_sum(logits, target, *, positions, temperature):
     return -(advantage.detach() * student_logp).sum()
 
 
-def update_student(session, tokens, behavior, teacher, temperature, *, microbatches=1, control_group=None, lr=None):
+def update_student(session, tokens, behavior, teacher, temperature, *, microbatches=1, control_group=None,
+                   lr=None, controls=None):
     """Update once from a global batch and return the committed version and global mean loss."""
+    if lr is not None:
+        if controls is not None:
+            raise ValueError("Provide either lr or controls for a student update")
+        controls = {"optimizer.lr": lr}
     rank, parallel = session.store.rank, session.parallel
     total, response_length = behavior.shape
     prompt_length = tokens.shape[1] - response_length
@@ -52,8 +57,7 @@ def update_student(session, tokens, behavior, teacher, temperature, *, microbatc
         batches.append(Microbatch(local_input, target))
     objective = partial(sampled_loss_sum, positions=logits_slice, temperature=temperature)
     result = session.engine.train_step(batches, objective if session.loss_fn is not None else None,
-            loss_scale=1 / behavior.numel(), control_group=control_group,
-            controls={"optimizer.lr": lr} if lr is not None else None)
+            loss_scale=1 / behavior.numel(), control_group=control_group, controls=controls)
     loss = torch.tensor(result.local_loss if rank % session.loss_replication == 0 else 0., dtype=torch.float64)
     if control_group is not None:
         dist.all_reduce(loss, group=control_group)

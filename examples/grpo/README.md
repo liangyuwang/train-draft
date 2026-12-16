@@ -65,6 +65,10 @@ parallel settings to `{"dp": 1}`.
   selects the width. By default all rollout ranks form one TP replica.
 - [Training settings](../training/README.md) control dtype, optimizer,
   learning-rate schedule, clipping, component offload and optimizer sharding.
+  Each policy epoch evaluates the [named learning-rate groups](../training/configs/README.md#optimizer-rules-and-learning-rate-groups)
+  at the actor's current version. The main rate can be zero if at least one
+  named schedule has a positive learning rate. A zero rate still permits
+  optimizer state updates.
   The online batch comes from `num_prompts × group_size`, with at least one
   response per DP replica in each training microbatch. Set the microbatch count
   with `training.microbatches`. The product of `rounds` and `policy_epochs`

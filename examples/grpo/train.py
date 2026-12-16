@@ -102,9 +102,10 @@ def parse_args(argv=None):
         parser.error("Round, epoch, prompt and length counts must be positive")
     if args.group_size < 2 or args.seed < 0:
         parser.error("Group size must be at least two and seed must be nonnegative")
-    if not (0 <= args.clip_eps < 1 and math.isfinite(args.kl_beta) and args.kl_beta >= 0
-            and math.isfinite(args.learning_rate) and args.learning_rate > 0):
-        parser.error("Expected clip-eps in [0, 1), nonnegative finite kl-beta and positive finite learning-rate")
+    if not (0 <= args.clip_eps < 1 and math.isfinite(args.kl_beta) and args.kl_beta >= 0):
+        parser.error("Expected clip-eps in [0, 1) and nonnegative finite kl-beta")
+    if args.learning_rate == 0 and not any(group.learning_rate > 0 for group in args.training.lr_groups.values()):
+        parser.error("GRPO requires a positive learning rate for the main schedule or a named group")
     if args.rollout_tp_size is not None and args.rollout_tp_size < 1:
         parser.error("rollout-tp-size must be positive")
     if args.max_staleness is None:

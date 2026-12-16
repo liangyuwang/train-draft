@@ -17,7 +17,8 @@ implementation owners.
 | [train.py](train.py) | CLI overrides, distributed setup, run directory checks, training/evaluation loop and checkpoint cadence |
 | [distribution.py](distribution.py) | Data, tensor, sequence, context and expert layouts, gradient ownership and optimizer groups |
 | [pipeline.py](pipeline.py) | Stage-local training and evaluation for PP and virtual chunks |
-| [session.py](session.py) | TierWeave block adapter, optimizer policy, parameter ownership and evaluation |
+| [optimizer.py](optimizer.py) | Canonical parameter names, tied aliases, optimizer defaults, named overrides and Muon units |
+| [session.py](session.py) | TierWeave block adapter, optimizer task bindings, parameter ownership and evaluation |
 | [data.py](data.py) | Read-only token files and repeatable synthetic token batches |
 | [prepare.py](prepare.py) | Convert local UTF-8 text into character tokens and vocabulary metadata |
 | [launch.sh](launch.sh) | `torchrun` launcher for one or more CPU/GPU workers |
@@ -42,12 +43,28 @@ Weight decay applies to matrix parameters. Normalization scales and biases have
 no decay. CLI flags override the selected JSON settings. Run
 `python -m examples.training.train --help` to list all options.
 
-Selecting `--optimizer muon` uses Muon for internal attention/MLP matrices, while
+Selecting `--optimizer muon` uses Muon for internal attention/MLP matrices
+including a two-dimensional MoE router, while
 embeddings, the output head, normalization scales and biases continue to use
 AdamW. Q/K/V rows and output-projection columns default to independent head
 units. MLP matrices retain whole-matrix Muon. `--muon-unit whole` selects whole
 attention matrices too. Head units preserve their mathematical boundaries when
 batched; they are a different update policy from whole-matrix Muon.
+
+To override the defaults, supply [optimizer rules and learning-rate groups](configs/README.md#optimizer-rules-and-learning-rate-groups)
+in training JSON. The [recipe](optimizer.py) resolves global names before
+partitioning, including both names of a tied embedding and head. Inspect
+`session.optimizer_policy.to_dict()` on any rank. The training CLI also saves
+the result in `config.json` when rules are present. A rule that matches no
+global key appears in `unmatched` and changes no weights.
+
+All training ranks compare a digest of the policy, schedules and parallel
+layout at setup. A stage without a local match still joins the exchange.
+For distributed sessions, pass a Gloo `control_group` covering the trainers.
+If omitted, setup uses the communicator's Gloo parent when available,
+otherwise the default world group must use Gloo and cover exactly the trainers.
+Direct updates stay on the current store. Independent heads and split Muon
+matrices use the [optimizer task planner](../../docs/optimizers.md#tp-task-execution).
 
 Use `--gradient-reduction-device cpu` to reduce device-accumulated gradients on the CPU.
 The example places master weights and optimizer state on CPU and defaults to device gradient reduction.
@@ -70,16 +87,16 @@ optimizer microgroup. The default is zero. A resumed run can select a new
 budget. Keep the budget fixed when comparing numerical reproducibility.
 It also applies with `--compile-optimizer`. See the [batching rules](../../docs/optimizers.md#muon-matrix-batching).
 
-Both Muon and its accompanying AdamW parameters use the selected LR schedule;
-warmup and cosine decay are the default. `--lr-schedule constant` is also available.
+By default Muon and AdamW share the selected LR schedule. Warmup and cosine
+decay are the default. `--lr-schedule constant` is also available.
 The schedule supplies the `optimizer.lr` step control as a float, including
 when the JSON file uses an integer such as `"min_lr": 0`. The original values
 remain in the resume metadata. Before creating training subgroups, all workers
 compare the resume contract, current settings and resolved paths using the
 checkpoint metadata digest. Object key order can differ. Use the same JSON
 number representation on every worker, since `0` and `0.0` have different
-digests. Parameters with the same optimizer and decay
-policy share an immutable `RuntimeOptimizerConfig` within a session. Each
+digests. Parameters with the same optimizer, decay
+and LR binding share an immutable `RuntimeOptimizerConfig` within a session. Each
 step resolves the current rate while retaining task layouts, state allocations
 and training graphs. Resume continues the schedule at the restored training step.
 See the [runtime optimizer contract](../../docs/optimizers.md#runtime-hyperparameters)

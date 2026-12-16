@@ -6,6 +6,7 @@ metadata constraints. Start with [config.py](config.py) for engine settings.
 | File | Responsibility |
 | --- | --- |
 | [config.py](config.py) | `EngineConfig` using registered defaults and validation |
+| [optimizer.py](optimizer.py) | Logical parameter names, tied aliases, optimizer selection and independent matrix units |
 | [step_behavior.py](step_behavior.py) | Phase-owned scalar control schema and explicit optimizer-update policy |
 | [options.py](options.py) | Engine/offload option schemas, effects and constraints |
 | [contracts.py](contracts.py) | Precision policies, adapter profiles and resolved records |
@@ -30,3 +31,24 @@ inspect parameter/layout and adapter metadata. It must not construct an engine
 or perform distributed execution. Candidate previews belong to
 [inspection](../inspection/README.md); generic registry mechanics remain in
 `tierweave.configuration`.
+
+## Resolve optimizer names
+
+Call `resolve_optimizer_policy` on the complete inventory of `LogicalParameter`
+records before adding rank suffixes or packing tensors. Each record carries a
+canonical name, global shape, any other names for the same tensor and an
+optional role. The ordered rules map dotted paths to an `OptimizerChoice`
+or a function of that record. A choice keeps the original optimizer config,
+its runtime bindings and an optional `OptimizerUnitLayout`.
+
+An exact name wins over patterns. Among patterns the first match wins and
+each `*` matches one component. Resolve every alias against the same record.
+Conflicting explicit winners fail. Supply `default=` for parameters with no
+matching path. The registered optimizer validates the resulting math shape.
+
+Read `result.assignments[name]` by canonical name. `result.to_dict()` reports
+effective choices, winning rules and shadowed matches. A default has a null
+winner. `result.unmatched` lists rules matching no path in the supplied
+inventory. A partial stage can have no matches. Use the full inventory for
+global reporting and agreement. Model-specific defaults and distributed
+agreement stay with the caller. See the [training sharding design](../../../docs/training_sharding.md#resolve-names-once-before-placement).

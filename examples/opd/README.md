@@ -44,6 +44,10 @@ Each CUDA process binds its local device. Use `--device cpu` to run on Gloo.
 | Student sampling | `inference.parallel`, `opd.placement.rollout_ranks` | DP replicas with TP, dense forward PP, MoE EP or same-group TP + EP. Sampling uses the student's training dtype and committed version. |
 | Frozen teacher | `opd.teacher_parallel`, `opd.teacher_dtype`, `opd.placement.teacher_ranks` | The same [inference layouts](../inference/README.md), independently sized. The teacher can reuse any student ranks or run on dedicated ranks. |
 
+The student evaluates [optimizer rules and learning-rate groups](../training/configs/README.md#optimizer-rules-and-learning-rate-groups)
+from the training section. Each update uses the current student version.
+Teacher and sampling roles receive no optimizer state.
+
 For example, [dp2-tp2.json](../configs/dp2-tp2.json) assigns training to
 ranks 0–3 and sampling to ranks 4–7. Each role has two TP2 replicas. The
 TP2 teacher shares ranks 0–1 with the trainer. From the repository root, run

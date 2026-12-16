@@ -15,12 +15,14 @@ from typing import Any, Mapping
 from ...compiler.preview import ExecutionPlanPreview, describe_execution_plan
 from ..adapters.contracts import BlockCommunication, BlockPlan, Invocation
 from ...core.communication import ParallelLayout, ParallelMesh, ParallelTopology
+from ...core.parameter_sharding import ParameterShard
 from ...core.pipeline_layout import PipelineLayout
 from ...core.graph import Lane
 from ...core.fused import SchedulingPolicy
 from ..state.ownership import ParameterPlacement
 from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..state.optimizer_buckets import cpu_adamw_split
+from ..optimizers.distributed import validate_optimizer_shard_coverage
 from ..optimizers.runtime import plain_optimizer_settings
 from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE, MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE, ParameterPrecision, ResolvedBlockPrecision, _GradientReductionPlacement, cpu_optimizer_inputs
 from ...core.tensors import TensorSpec
@@ -29,6 +31,8 @@ from ...runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
 from ...runtime.backends.device import get_device_capabilities
 from ...communication.backends.torch_distributed import default_group_backend
 from ..policy.config import EngineConfig
+from ..policy.optimizer import ResolvedOptimizerPolicy
+from ..policy.step_behavior import StepBehavior
 from ..compilation.contracts import Microbatch
 from ..pipeline.config import PipelineConfig
 from ..engine.engine import TrainingEngine
@@ -61,10 +65,16 @@ class ParameterDescription(_GradientReductionPlacement):
     optimizer_state_residency: str = "cpu"
     grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
     gradient_reduction_device: str | None = None
+    logical_shard: ParameterShard | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.placement, ParameterPlacement):
             raise TypeError("placement must be a ParameterPlacement")
+        if self.logical_shard is not None:
+            if not isinstance(self.logical_shard, ParameterShard):
+                raise TypeError("logical_shard must be a ParameterShard")
+            if self.logical_shard.local_shape != self.placement.shape:
+                raise ValueError(f"Logical shard must match the local placement for {self.placement.key!r}")
         if not isinstance(self.residency, Residency):
             raise TypeError("residency must be a Residency value")
         if not isinstance(self.optimizer, OptimizerConfig):
@@ -165,10 +175,14 @@ class TrainingDescription:
     chunks: tuple[tuple[tuple[str, ...], ...], ...] = ()
     pipeline_layout: PipelineLayout | None = None
     stage_costs: tuple[tuple[float, float], ...] = ()
+    optimizer_policy: ResolvedOptimizerPolicy | None = None
+    behavior: StepBehavior | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mesh, (ParallelMesh, ParallelTopology)):
             raise TypeError("mesh must be a ParallelTopology or ParallelMesh")
+        if self.behavior is not None and not isinstance(self.behavior, StepBehavior):
+            raise TypeError("behavior must be a StepBehavior or None")
         if self.scheduling is not None and not isinstance(self.scheduling, SchedulingPolicy):
             raise TypeError("scheduling must be a SchedulingPolicy or None")
         _integer(self.microbatches, "microbatches", positive=True)
@@ -278,6 +292,56 @@ class TrainingDescription:
         object.__setattr__(self, "boundaries", boundaries)
         object.__setattr__(self, "gradient_boundaries", gradients)
         object.__setattr__(self, "parameter_order", order)
+
+
+def _optimizer_policy_metadata(description: TrainingDescription) -> dict | None:
+    """Link the caller's resolved policy to storage without inferring names from rank suffixes."""
+    policy = description.optimizer_policy
+    if policy is None and not any(p.logical_shard for p in description.parameters):
+        return None
+    if policy is not None and not isinstance(policy, ResolvedOptimizerPolicy):
+        raise TypeError("optimizer_policy must be the result of resolve_optimizer_policy")
+    tasks = description.layout_plan.optimizer_plan if description.layout_plan is not None else None
+    managed = {b.store_key: b for b in tasks.parameter_shards} if tasks else {}
+    managed_names = {binding.logical_key for binding in managed.values()}
+    names, direct = {}, {}
+    for parameter in description.parameters:
+        key = parameter.placement.key
+        shard = parameter.logical_shard
+        if key in managed:
+            binding = managed[key]
+            if shard is not None and shard != binding.shard:
+                raise ValueError(f"Conflicting optimizer shard declarations for {key!r}")
+            name, shape = binding.logical_key, binding.shard.global_shape
+            layout = tasks.tasks_by_key[key][0].unit_layout
+        else:
+            shard = shard or ParameterShard(key, parameter.placement.shape)
+            name, shape = shard.key, shard.global_shape
+            layout = None
+            if name in managed_names:
+                raise ValueError(f"Parameter {name!r} cannot mix direct updates and optimizer tasks")
+            direct.setdefault(name, []).append(shard)
+            if shard.is_sharded:
+                # Local matrix math or reductions would silently redefine the global unit.
+                plan = get_optimizer(parameter.optimizer).plan(shape, parameter.optimizer)
+                if any(phase.kind != "elementwise" for phase in plan.phases):
+                    raise ValueError(f"Split parameter {name!r} needs an optimizer task for storage key {key!r}")
+        if policy is not None:
+            choice = policy.assignments.get(name)
+            if (choice is None or choice.parameter.shape != shape or choice.optimizer != parameter.optimizer
+                    or choice.unit_layout != layout):
+                raise ValueError(f"Optimizer policy for {name!r} disagrees with storage key {key!r}")
+        names[key] = name
+    for name, shards in direct.items():
+        try:
+            validate_optimizer_shard_coverage(tuple(shards))
+        except ValueError as error:
+            raise ValueError(f"Invalid direct shards for {name!r}: {error}") from error
+    if policy is None:
+        return None
+    if set(names.values()) != policy.assignments.keys():
+        raise ValueError("Optimizer policy contains logical parameters missing from this training description")
+    return {**policy.to_dict(), "logical_names": names}
 
 
 @dataclass(frozen=True)
@@ -637,6 +701,7 @@ def compile_training_preview(
     if not isinstance(config, EngineConfig):
         raise TypeError("config must be an EngineConfig")
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
+    policy = _optimizer_policy_metadata(description)
     backend = default_group_backend(description.device_type)
     mesh = description.mesh
     pipeline = PipelineConfig(description.boundaries,
@@ -685,7 +750,7 @@ def compile_training_preview(
         engine = TrainingEngine(store, invocations, _NoExecution(), config=config,
             communicator=None if local_cpu else Communicator(groups),
             pipeline=None if local_cpu else pipeline, parameter_order=description.parameter_order,
-            block_plans=block_plans, scheduling=description.scheduling)
+            block_plans=block_plans, scheduling=description.scheduling, behavior=description.behavior)
         stage = mesh.stage_of(rank.rank)
         # These objects carry no tensors or model values and cannot leave this
         # compiler adapter. Only the endpoint that consumes a value gets one.
@@ -724,6 +789,7 @@ def compile_training_preview(
         "optimizer_execution_mode": "eager",
         "optimizer_group_bytes": getattr(description.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
         "parameters": [{**asdict(parameter.placement), "residency": parameter.residency.value,
+                        **({"logical_shard": asdict(parameter.logical_shard)} if parameter.logical_shard else {}),
                         "gradient_residency": parameter.gradient_residency,
                         "gradient_reduction_device": parameter.effective_gradient_reduction_device,
                         "master_weight_residency": parameter.master_weight_residency,
@@ -779,6 +845,16 @@ def compile_training_preview(
             "Duration annotations are supplied estimates; physical communication overlap is unmeasured.",
         ),
     }
+    if policy is not None:
+        metadata["optimizer_policy"] = policy
+    if description.behavior is not None:
+        behavior = description.behavior
+        metadata["step_behavior"] = {
+            "runtime": {key: {"dtype": spec.dtype, "default": spec.default, "choices": spec.choices}
+                        for key, spec in behavior.runtime.items()},
+            "structural": dict(behavior.structural),
+            "update_parameters": behavior.update_parameters,
+        }
     if config.coalescing_mode != "off":
         metadata["coalescing"] = {
             "requested": config.coalescing_mode,

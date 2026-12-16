@@ -15,7 +15,7 @@ from examples.model.nanogpt.checkpoint import read_checkpoint
 from examples.outputs import check_export_args
 from examples.parallel import ParallelConfig, load_role_sections
 from examples.placement import local_phase, training_groups
-from examples.training.config import TrainConfig, learning_rate
+from examples.training.config import TrainConfig, optimizer_controls
 from examples.training.data import SyntheticTokens, TokenDataset
 from examples.training.session import make_session
 from examples.weight_handoff import prepare_weight_export
@@ -203,7 +203,7 @@ def run(args):
                 if student is not None:
                     step, loss = update_student(student, tokens, behavior, scores, args.temperature,
                                                 microbatches=placement.training.microbatches, control_group=control,
-                                                lr=learning_rate(placement.training, version))
+                                                controls=optimizer_controls(placement.training, version))
                     if rank == primary:
                         print(json.dumps({"event": "train", "step": step, "rollout_version": version, "loss": loss,
                                           "sampled_reverse_kl": (behavior - scores).mean().item()}), flush=True)

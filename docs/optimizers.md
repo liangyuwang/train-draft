@@ -6,6 +6,7 @@ placement, complete-unit owners, communication, temporary leases, acceptance of 
 gradient statistics, and versioned publication.
 
 Navigation: [contracts](#contracts-and-common-logic), [TP task execution](#tp-task-execution),
+[name selection](#select-optimizers-by-logical-name),
 [runtime hyperparameters](#runtime-hyperparameters),
 [Muon matrix batching](#muon-matrix-batching),
 [optional compilation](#optional-optimizer-computation-compilation),
@@ -72,6 +73,46 @@ gradient and execute the same algorithm, recipe and optimizer step. The
 canonical owner alone contributes that logical parameter's norm term. State
 copies consume additional memory and optimizer work; they do not change Muon's
 matrix dimensions or introduce optimizer-internal collectives.
+
+## Select optimizers by logical name
+
+Resolve a complete, pre-partition inventory with the
+[optimizer policy](../tierweave/training/policy/README.md#resolve-optimizer-names).
+The caller supplies the model recipe. This example keeps the router on
+AdamW and applies Muon to a same-shaped expert matrix.
+
+```python
+from tierweave.training import (
+    LogicalParameter, OptimizerChoice, OptimizerConfig, RuntimeOptimizerConfig,
+    resolve_optimizer_policy,
+)
+
+parameters = [
+    LogicalParameter("blocks.0.mlp.router.weight", (16, 4)),
+    LogicalParameter("blocks.0.mlp.experts.0.up.weight", (16, 4)),
+    LogicalParameter("embedding.token.weight", (128, 4), aliases=("head.projection.weight",)),
+]
+adam = OptimizerChoice(OptimizerConfig(kind="adamw", lr=0.001))
+expert = OptimizerChoice(RuntimeOptimizerConfig(kind="muon", bindings={"lr": "expert.lr"}))
+policy = resolve_optimizer_policy(
+    parameters, {"blocks.*.mlp.experts.*.up.weight": expert}, default=adam,
+)
+report = policy.to_dict()
+```
+
+Use the canonical assignment's `optimizer` in each corresponding local
+`ParameterSpec`. Bind `expert.lr` as a float in the step behavior below.
+For explicit optimizer tasks, pass the same config and any `unit_layout`
+under the global key to the [task planner](#tp-task-execution). Keep direct
+updates out of its managed-unit map. A shared tensor has one assignment
+even when separate invocations use different aliases.
+
+Name matching is a setup operation. Changing algorithms can change moment
+fields, workspaces and communication. Rebuild and validate the plan and
+checkpoint compatibility before using a different recipe. For a rate change
+within a fixed binding, supply a new value at step admission. See the
+[nanoGPT configuration](../examples/training/configs/README.md#optimizer-rules-and-learning-rate-groups)
+for an ordered JSON recipe with independent schedules.
 
 ## Runtime hyperparameters
 

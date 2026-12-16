@@ -24,6 +24,7 @@ parallelism and other feature contracts.
 | Turn a selected training plan into one task graph | [compilation](compilation/README.md) | `compile_training_step` |
 | Change ordinary/VPP scheduling or boundary transfers | [pipeline](pipeline/README.md) | `PipelineGraphBuilder` |
 | Declare or resolve precision, offload and engine options | [policy](policy/README.md) | `EngineConfig`, `OffloadPolicy`, `apply_block_config` |
+| Select optimizer recipes before placement | [logical parameter rules](policy/README.md#resolve-optimizer-names) | `LogicalParameter`, `OptimizerChoice`, `resolve_optimizer_policy` |
 | Change algorithm behavior on selected steps | [step behavior](../../docs/step_behavior.md) | `StepBehavior`, `StepField`, `register_phase`, `controls` |
 | Schedule optimizer hyperparameters without replanning tasks | [runtime hyperparameters](../../docs/optimizers.md#runtime-hyperparameters) | `RuntimeOptimizerConfig`, `controls` |
 | Inspect a configuration without executing tensors | [inspection](inspection/README.md) | `compile_training_preview` |

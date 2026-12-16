@@ -21,6 +21,7 @@ from .adapters import FunctionalBlock, ForwardRecord
 
 from .compilation.contracts import CompiledStep, Microbatch, StepResult
 from .policy.config import EngineConfig
+from .policy.optimizer import LogicalParameter, OptimizerChoice, resolve_optimizer_policy
 from .policy.step_behavior import StepBehavior, StepField
 from .pipeline.config import PipelineConfig
 from .engine.engine import TrainingEngine, suggested_parameter_order
@@ -80,6 +81,9 @@ __all__ = [
 
     "CompiledStep",
     "EngineConfig",
+    "LogicalParameter",
+    "OptimizerChoice",
+    "resolve_optimizer_policy",
     "StepBehavior",
     "StepField",
     "Microbatch",

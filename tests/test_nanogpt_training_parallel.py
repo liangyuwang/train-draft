@@ -1,4 +1,5 @@
 """CPU/Gloo nanoGPT training recipes agree with unsharded updates and global loss."""
+from contextlib import closing, nullcontext
 import importlib.util
 import os
 from pathlib import Path
@@ -6,6 +7,93 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+
+def _check_optimizer_rules(rank):
+    """Resolve one global Muon override, even on ranks without a matching parameter."""
+    import torch
+    import torch.distributed as dist
+    from examples.model.nanogpt import NanoGPTConfig, build_model
+    from examples.parallel import ParallelConfig
+    from examples.training.config import TrainConfig, optimizer_controls
+    from examples.training.distribution import training_topology
+    from examples.training.session import make_session
+    from tierweave.runtime import Communicator, ProcessGroups
+    from tierweave.training import Microbatch, ParameterStore
+    from tierweave.training.optimizers import OptimizerUnitLayout
+
+    qkv = "blocks.0.attention.qkv.weight"
+    for parallel, target, ranks_with_target in (
+        (ParallelConfig(dp=2), qkv, {0, 1}),
+        (ParallelConfig(tp=2), qkv, {0, 1}),
+        (ParallelConfig(pp=2), "blocks.1.attention.qkv.weight", {1}),
+        (ParallelConfig(dp=2, ep=2), "blocks.0.mlp.experts.15.up.weight", {1}),
+    ):
+        # Both the router and each expert's up matrix have shape [16, 4].
+        experts = 16 if parallel.ep > 1 else 0
+        model = NanoGPTConfig(vocab_size=13, block_size=4, n_layer=parallel.pp, n_head=2, n_embd=4,
+                              tie_weights=parallel.pp == 1, bias=True, num_experts=experts, top_k=experts or 1)
+        shapes = {key: tuple(value.shape) for key, value in build_model(model).named_parameters()}
+        if experts:
+            assert shapes["blocks.0.mlp.router.weight"] == shapes[target] == (16, 4)
+        pattern = "blocks.*.attention.qkv.weight" if target == qkv else target
+        config = TrainConfig(parallel=parallel, batch_size=1, microbatches=1, lr_schedule="constant",
+            optimizer_rules=[{"pattern": pattern, "optimizer": "muon", "lr_group": "fast"}],
+            lr_groups={"fast": {"learning_rate": .002, "lr_schedule": "cosine", "warmup_steps": 0,
+                                "decay_steps": 1, "min_lr": 0.}})
+        with closing(ProcessGroups.create(training_topology(parallel), backend="gloo")) as groups:
+            options = dict(rank=rank, world_size=2, communicator=Communicator(groups), control_group=dist.group.WORLD)
+            with make_session(model, config, **options) as session:
+                policy = session.optimizer_policy
+                assert policy.assignments.keys() == shapes.keys() and policy.unmatched == ()
+                for name, choice in policy.assignments.items():
+                    assert choice.parameter.shape == shapes[name], name
+                    assert choice.winner == (pattern if name == target else None), name
+                    assert choice.optimizer.kind == ("muon" if name == target else "adamw"), name
+                    control = "optimizer.fast.lr" if name == target else "optimizer.lr"
+                    assert dict(choice.optimizer.bindings)["lr"] == control, name
+                unit = None if experts else OptimizerUnitLayout(0, 2)
+                assert policy.assignments[target].unit_layout == unit
+                managed = {task.unit_key for task in session.store.optimizer_tasks.values()}
+                assert managed == (set() if experts else {target})
+                local = {shard.key: session.store.entries[k] for k, shard in session.parameter_shards.items()}
+                assert (target in local) == (rank in ranks_with_target)
+                for name, entry in local.items():
+                    assert entry.spec.optimizer == policy.assignments[name].optimizer, name
+
+                # Stop only the named group's weights on a warm plan. Every rank supplies both controls.
+                other = ("blocks.0.mlp.router.weight" if experts else
+                         f"blocks.{rank if parallel.pp > 1 else 0}.attention.projection.weight")
+                tokens = torch.arange(4).reshape(1, 4) + (rank if parallel.dp > 1 else 0)
+                batch = Microbatch(*session.local_batch(tokens, tokens + 1))
+                for step, rate in enumerate((.002, 0.)):
+                    controls = optimizer_controls(config, step)
+                    assert controls == {"optimizer.lr": config.learning_rate, "optimizer.fast.lr": rate}
+                    before = {k: local[k].backing.clone() for k in (target, other) if k in local}
+                    guard = patch.object(session.engine, "_compile_step", side_effect=AssertionError("Recompiled"))
+                    with (guard if step else nullcontext()):
+                        session.engine.train_step([batch], session.loss_fn, loss_scale=1 / (4 * parallel.dp),
+                                                  controls=controls, control_group=dist.group.WORLD)
+                    session.store.weights.materialize_backing()
+                    assert not torch.equal(before[other], local[other].backing)
+                    if target in local:
+                        assert torch.equal(before[target], local[target].backing) == (rate == 0.), target
+
+            if parallel == ParallelConfig(dp=2):
+                # Only rank 1 changes its declarations. Both ranks must stop
+                # before either chooses a different subgroup creation path.
+                for override, error in (
+                    ({"optimizer_shard_size": 1}, "(?i)optimizer.*differ"),
+                    ({"optimizer_rules": [{"pattern": qkv, "optimizer": "muon"}]}, "(?i)optimizer.*differ"),
+                    ({"optimizer_rules": [{"pattern": "blocks.0.attention.qkv.bias", "optimizer": "muon"}]},
+                     "(?i)optimizer.*rank 1.*muon"),
+                ):
+                    invalid = TrainConfig(parallel=parallel, **(override if rank else {}))
+                    with (patch.object(ParameterStore, "from_plan", side_effect=AssertionError("Allocated store")),
+                          unittest.TestCase().assertRaisesRegex(ValueError, error),
+                          make_session(model, invalid, **options)):
+                        raise AssertionError("Accepted inconsistent optimizer declarations")
 
 
 def _worker(rank, world_size, rendezvous):
@@ -61,8 +149,8 @@ def _worker(rank, world_size, rendezvous):
                 optimizer = torch.optim.AdamW(
                     [{"params": [value], "weight_decay": policies[name].weight_decay}
                      for name, value in parameters.items()], lr=config.learning_rate, betas=(config.beta1, config.beta2))
-                with make_session(model, config, rank=rank, world_size=trainers, communicator=Communicator(groups),
-                                  control_group=parent if parent is not None else dist.group.WORLD) as session:
+                # A rollout-only rank never joins the training setup collective.
+                with make_session(model, config, rank=rank, world_size=trainers, communicator=Communicator(groups)) as session:
                     for step in range(2):
                         generator = torch.Generator().manual_seed(420 + step)
                         tokens, targets = torch.randint(17, (2, parallel.dp * 2, length), generator=generator)
@@ -91,6 +179,8 @@ def _worker(rank, world_size, rendezvous):
                                 msg=lambda message: f"{parallel}, step={step}, {key}: {message}")
             finally:
                 groups.close()
+        if world_size == 2:
+            _check_optimizer_rules(rank)
     finally:
         if parent is not None:
             dist.destroy_process_group(parent)

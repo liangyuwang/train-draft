@@ -1,5 +1,6 @@
 """NanoGPT uses the framework checkpoint protocol for stateful training resume."""
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import timedelta
 import importlib.util
 import os
@@ -11,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from examples.training.config import TrainConfig, learning_rate, resume_contract
+from examples.training.config import TrainConfig, learning_rate, optimizer_controls, resume_contract
 from examples.training.data import SyntheticTokens
 from examples.model.nanogpt import NanoGPTConfig
 from examples.training.session import causal_loss_sum, make_session, progress_state
@@ -104,6 +105,47 @@ def _distributed_worker(rank, rendezvous, directory):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is required")
 class NanoGPTCheckpointTests(unittest.TestCase):
+    def test_named_muon_schedule_resumes_next_update_and_rejects_recipe_changes(self):
+        import torch
+        from tierweave.training import Microbatch, ParameterStore
+        from tierweave.training.checkpointing import CheckpointManager
+
+        model = NanoGPTConfig(vocab_size=17, block_size=4, n_layer=1, n_head=2, n_embd=8)
+        key = "blocks.0.attention.qkv.weight"
+        rule = {"pattern": key, "optimizer": "muon", "lr_group": "heads"}
+        schedule = {"learning_rate": .004, "lr_schedule": "cosine", "warmup_steps": 2, "decay_steps": 4}
+        config = TrainConfig(batch_size=1, microbatches=1, optimizer_rules=[rule], lr_groups={"heads": schedule})
+        data = SyntheticTokens(model.vocab_size, model.block_size)
+        contract = resume_contract(model, config, data, 1, "cpu")
+
+        def advance(session):
+            step = session.engine.version
+            batch = Microbatch(*data.batch("train", 1, torch.Generator().manual_seed(501 + step)))
+            controls = optimizer_controls(config, step)
+            self.assertEqual(controls["optimizer.heads.lr"], (.002, .004)[step])
+            session.engine.train_step([batch], causal_loss_sum, loss_scale=1 / model.block_size, controls=controls)
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = CheckpointManager(directory)
+            with make_session(model, config) as session:
+                advance(session)
+                saved = manager.save(step=1, states=session.checkpoint_states, compatibility=contract)
+                advance(session)
+                expected = session.store.state_dict()
+            with make_session(model, config, checkpoint_manager=manager, resume=saved,
+                              compatibility=contract) as session:
+                self.assertEqual(session.engine.version, 1)
+                advance(session)
+                _equal_state(session.store.state_dict(), expected)
+
+            for changed in (replace(config, lr_groups={"heads": {**schedule, "decay_steps": 5}}),
+                            replace(config, optimizer_rules=[{**rule, "optimizer": "adamw"}])):
+                other = resume_contract(model, changed, data, 1, "cpu")
+                with (patch.object(ParameterStore, "load_state_dict", side_effect=AssertionError),
+                      self.assertRaisesRegex((ValueError, RuntimeError), "compatibility contract differs"),
+                      make_session(model, changed, checkpoint_manager=manager, resume=saved, compatibility=other)):
+                    self.fail("Restored a different optimizer recipe")
+
     def test_recipe_progress_requires_matching_step_and_global_tokens(self):
         state = {"step": 2, "consumed_tokens": 128}
         provider = progress_state(state, tokens_per_step=64)
