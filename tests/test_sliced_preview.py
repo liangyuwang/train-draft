@@ -4,6 +4,7 @@ from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
+from tierweave.core import MemoryDomain, ResourceTopology
 from tierweave.core.communication import GroupRegistry, GroupSpec, ParallelTopology
 from tierweave.core.fused import SchedulingPolicy
 from tierweave.training import (
@@ -17,14 +18,17 @@ GROUP = "copies"
 MIB = 1 << 20
 
 
-def description(*shapes, size=2, capacity=160, device="cpu"):
+def description(*shapes, size=2, capacity=160, device="cpu", master="device", moments="device",
+                reduction=None, topology=None):
     ranks = tuple(range(size))
     mesh = ParallelTopology(GroupRegistry(size, (GroupSpec(GROUP, "replica", ranks),)))
-    fields = dict(master_weight_residency="device", optimizer_state_residency="device")
+    fields = dict(master_weight_residency=master, optimizer_state_residency=moments,
+                  gradient_reduction_device=reduction)
     specs = tuple(ParameterLayoutSpec(f"w{i}", shape, 0, GROUP, dtype="float32", owner_rank=size - 1,
                                      state_names=("first_moment", "second_moment"), **fields)
                   for i, shape in enumerate(shapes))
-    plan = plan_bucket_layout(specs, mesh.groups(), rank_stages=dict.fromkeys(ranks, 0), bucket_target_bytes=24)
+    plan = plan_bucket_layout(specs, mesh.groups(), rank_stages=dict.fromkeys(ranks, 0),
+                              bucket_target_bytes=24, topology=topology)
     params = tuple(ParameterDescription(p, optimizer=OptimizerConfig(kind="adamw", lr=.01 * (i + 1)), **fields)
                    for i, p in enumerate(plan.placements))
     calls = tuple(InvocationDescription(s.key, (s.key,)) for s in specs)
@@ -51,6 +55,84 @@ class SlicedPreviewTests(unittest.TestCase):
         limits[0] = 96
         with self.assertRaisesRegex(ValueError, "96 bytes on rank 0"):
             compile_training_preview(replace(model, layout_plan=layout), optimizer_partition="sliced")
+
+    def test_cpu_domain_charges_private_slices_to_the_new_owner(self):
+        def model(limit):
+            topology = ResourceTopology({0: 0, 1: 0}, (
+                MemoryDomain("left", (0,), capacity_bytes=limit), MemoryDomain("right", (1,))))
+            return description((5, 3), master="cpu", moments="cpu", topology=topology)
+
+        # The new owner needs 96 bytes for AdamW in addition to the
+        # 60-byte backing already admitted in the base layout.
+        with self.assertRaisesRegex(ValueError, "left.*156 persistent bytes"):
+            compile_training_preview(model(155), optimizer_partition="sliced")
+        meta = compile_training_preview(model(156), optimizer_partition="sliced").to_dict()["metadata"]
+        self.assertEqual(meta["bucket_layout"]["cpu_bytes_by_domain"], {"left": 60, "right": 240})
+        self.assertEqual(meta["sliced_cpu_bytes_by_domain"], {"left": 156, "right": 144})
+        self.assertEqual(meta["sliced_cpu_bytes_by_location"], {"0": 156, "1": 144})
+        with self.assertRaisesRegex(ValueError, "device gradients"):
+            compile_training_preview(description((5, 3), master="cpu", moments="cpu", reduction="cpu"),
+                                     optimizer_partition="sliced")
+
+    def test_only_valid_offloaded_fields_use_one_bidirectional_slot(self):
+        for master, moments, host, scratch, chain in (
+            ("device", "device", 0, 3, ("apply",)),
+            ("cpu", "device", 1, 3, ("stage", "compute", "download", "commit", "load_master")),
+            ("device", "cpu", 2, 5, ("stage", "load", "compute", "download", "commit")),
+            ("cpu", "cpu", 1, 1, ("stage", "download", "commit", "load_master")),
+        ):
+            with self.subTest(master=master, moments=moments):
+                model = description((2, 3), (3, 3), device="cuda", master=master, moments=moments)
+                budget = 8 * host * 4
+                if budget:
+                    with self.assertRaisesRegex(ValueError, f"at least {budget} bytes"):
+                        compile_training_preview(model, optimizer_partition="sliced", max_pinned_bytes=budget - 1)
+                result = compile_training_preview(model, optimizer_partition="sliced",
+                                                  max_pinned_bytes=max(1, budget)).to_dict()
+                meta = result["metadata"]
+                fields = meta["field_map"]
+                self.assertTrue(all(t["device_publication"] for t in fields["transfers"]))
+                precision = meta["invocations"][0]["calls"][0]["precision"]["parameters"][0]["roles"]
+                self.assertEqual(precision["optimizer_state"]["math"]["device"],
+                                 "cpu" if master == moments == "cpu" else "cuda")
+                for rank, n in enumerate((8, 7)):
+                    r = meta["resources"][rank]
+                    self.assertEqual(r["cpu_owner_master_bytes"], 4 * n if master == "cpu" else 0)
+                    self.assertEqual(r["cpu_owner_optimizer_state_bytes"], 8 * n if moments == "cpu" else 0)
+                    self.assertEqual(r["temporary_device_transfer_slot_capacity_bytes"], 4 * scratch * n)
+                    self.assertEqual(r["preallocated_device_transfer_slot_bytes"], 0)
+                    for name in ("compiler_required_staging_bytes", "sliced_optimizer_h2d_bytes",
+                                 "sliced_optimizer_d2h_bytes"):
+                        self.assertEqual(r[name], 4 * host * n)
+                    for arena, location in (("master", master), ("state/first_moment", moments),
+                                            ("state/second_moment", moments)):
+                        field = fields["arenas"][f"sliced/{rank}/{arena}"]
+                        self.assertEqual(field["location"], location)
+                        self.assertEqual(field["cpu_locations"], [rank] if location == "cpu" else [])
+                    tasks = {task["id"]: task for task in result["ranks"][rank]["tasks"]}
+                    prefix = f"step0/optimizer/sliced/{GROUP}/"
+                    copies = [t["lane"] for key, t in tasks.items() if key.startswith(prefix)
+                              and t["lane"] in ("d2h", "h2d")]
+                    self.assertCountEqual(copies, ["d2h", "h2d"] if host else [])
+                    previous = "step0/accept_gradients"
+                    for op in chain:
+                        self.assertIn(previous, tasks[prefix + op]["dependencies"])
+                        previous = prefix + op
+                    self.assertIn(previous, tasks[f"step0/publish/sliced/{GROUP}"]["dependencies"])
+                    if master == "cpu":
+                        self.assertIn(previous, tasks[prefix + "release"]["dependencies"])
+
+    def test_empty_cpu_owner_participates_without_copies_or_staging(self):
+        for master, moments in (("cpu", "device"), ("device", "cpu"), ("cpu", "cpu")):
+            model = description((1, 1), master=master, moments=moments)
+            result = compile_training_preview(model, optimizer_partition="sliced").to_dict()
+            idle = result["metadata"]["resources"][1]
+            self.assertEqual(idle["compiler_required_staging_bytes"], 0)
+            self.assertEqual(idle["sliced_optimizer_h2d_bytes"], 0)
+            self.assertEqual(idle["sliced_optimizer_d2h_bytes"], 0)
+            self.assertNotIn("sliced_update", idle["transfer_slots"]["host"])
+            self.assertIn(f"step0/optimizer/sliced/{GROUP}/apply",
+                          [task["id"] for task in result["ranks"][1]["tasks"]])
 
     def test_embedding_keeps_full_gradients_and_counts_only_local_optimizer_fields(self):
         original_import = builtins.__import__

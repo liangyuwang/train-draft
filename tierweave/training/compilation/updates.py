@@ -24,7 +24,7 @@ from ..state.store import ParameterStore
 from .bindings import require_step_bindings
 from .cpu_optimizer import lower_cpu_optimizer_work, lower_cpu_update, respect_publication_order
 from .joint import bucket_collective_call
-from .owner_transfer import OwnerTransfer, gather_weights, reduce_gradients
+from .owner_transfer import OwnerTransfer, gather_weights, lower_sliced_update, reduce_gradients
 from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
 from ..optimizers.norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
 from ..optimizers import get_optimizer
@@ -538,7 +538,7 @@ class UpdateGraphBuilder:
             acceptance_id = add("accept_gradients", Lane.CPU, accept, (host_stats,))
 
         optimizer_phase: str | None = None
-        if self.update_parameters and any(
+        if self.sliced is None and self.update_parameters and any(
                 self.local_owners[bucket.id] == self.store.rank and bucket.optimizer_state_residency == "cpu"
                 for bucket in self.buckets):
             optimizer_phase = add("optimizer_phase_ready", Lane.CPU, TaskValue(),
@@ -593,14 +593,11 @@ class UpdateGraphBuilder:
         if self.sliced is not None:
             # One optimizer slot covers all local segments. No bucket can
             # wait for an earlier commit because they share this update.
-            def apply_slices(ctx: TaskContext) -> Any:
-                coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
-                return self.store.apply_sliced_update(coefficient, self._version(ctx), ctx)
-
             update = "sliced" if len(self.sliced.transfers) > 1 else self.owner_transfers[0].id
-            local_update = add(f"optimizer/{update}/apply", Lane.AUX_COMPUTE, apply_slices,
-                (begin_id, *reductions.values(), *((acceptance_id,) if acceptance_id is not None else ()),
-                 *(task for readers in releases.values() for task in readers), *commit_dependencies))
+            local_update = lower_sliced_update(self.store, add=add, prefix=f"optimizer/{update}",
+                version=self._version, acceptance_id=acceptance_id, cleanup=cleanup,
+                ready=(begin_id, *reductions.values(), *((acceptance_id,) if acceptance_id is not None else ()),
+                       *(task for readers in releases.values() for task in readers), *commit_dependencies))
         independent_commit = cache(independent_optimizer_commit)
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
@@ -796,7 +793,7 @@ class UpdateGraphBuilder:
                 commits.append(committed)
                 continue
 
-            if bucket.device_publication:
+            if self.sliced is not None or bucket.device_publication:
                 loaded_pub = add(f"publish/{key}/device", Lane.AUX_COMPUTE,
                     lambda ctx, key=key: self.store.prepare_device_bucket_publication(key, self._version(ctx) + 1, ctx),
                     publication_deps)

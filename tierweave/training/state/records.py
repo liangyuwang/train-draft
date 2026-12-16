@@ -325,4 +325,31 @@ class ComponentOptimizerUpdate(_StatePacket):
     consumed: bool = False
 
 
+@dataclass
+class SlicedUpdate(_StatePacket):
+    """One rank's valid intervals share a single bidirectional staging lease."""
+
+    version: int
+    coefficient: float
+    controls: tuple[tuple[OptimizerConfig, int], ...]
+    host: HostBatch
+    bindings: Any
+    phase: str = "staged"
+    inputs: dict[str, Any] = field(default_factory=dict)
+    results: tuple[Any, ...] = ()
+    cancel_retirement: Callable[[], None] | None = None
+
+    def discard(self) -> None:
+        """Release after the final DMA or after the backend confirms a drain."""
+        self._require_owner()
+        self.host.release()
+        self.inputs.clear()
+        self.results = ()
+        self.bindings = None
+        self.phase = "released"
+        if self.cancel_retirement is not None:
+            self.cancel_retirement()
+            self.cancel_retirement = None
+
+
 __all__ = ('ParameterSpec', 'ParameterEntry', 'OptimizerStaging', 'DeviceOptimizerState', 'DeviceUpdate', 'HostUpdate', 'GradientTransfer', 'CpuOptimizerUpdate', 'ComponentOptimizerUpdate')

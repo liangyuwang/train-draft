@@ -47,6 +47,7 @@ from .optimizer_compilation import _OptimizerCompilation
 from .optimizer_tasks import _OptimizerTasks
 from .publication import _PublicationLifecycle
 from .sliced import SlicedPlan, plan_optimizer_partition
+from .sliced_updates import _SlicedUpdates
 from .snapshots import _StateSnapshots, _tensor_fingerprint
 
 
@@ -56,7 +57,16 @@ class _TransferRetirement(Protocol):
     def discard(self) -> None: ...
 
 
-class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilation, _OptimizerTasks,
+def _matches_placement(spec: ParameterSpec, bucket: BucketLayout) -> bool:
+    return (spec.dtype == bucket.dtype and spec.residency.value == bucket.residency
+            and spec.gradient_residency == bucket.gradient_residency
+            and spec.host_gradient_reduction == bucket.host_gradient_reduction
+            and spec.master_weight_residency == bucket.master_weight_residency
+            and spec.optimizer_state_residency == bucket.optimizer_state_residency
+            and spec.grad_storage_dtype == bucket.grad_storage_dtype)
+
+
+class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _SlicedUpdates, _OptimizerCompilation, _OptimizerTasks,
                      _PublicationLifecycle, _StateSnapshots):
     """One rank's training state, with weights delegated to WeightStore.
 
@@ -91,6 +101,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self.layout_plan: BucketLayoutPlan | None = None
         self._sliced_plan: SlicedPlan | None = None
         self._sliced_master = None
+        self._sliced_moments: dict[str, Any] = {}
         self._sliced_version = 0
         self._sliced_storage: dict[str, tuple[Any, ...]] = {}
         self.buckets: dict[str, BucketLayout] = {}
@@ -295,8 +306,19 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         failure = None
         try:
             store._sliced_plan = plan_optimizer_partition(optimizer_partition, plan)
-            if store.sliced_plan is not None and rank not in store.sliced_plan.ranks:
-                raise ValueError("The store rank is not in the sliced replica group")
+            sliced = store.sliced_plan
+            if sliced is not None:
+                if rank not in sliced.ranks:
+                    raise ValueError("The store rank is not in the sliced replica group")
+                if optimizer_compile_options is not None and any(
+                        sliced.cpu_master(r) and sliced.cpu_moments(r) for r in sliced.ranks):
+                    raise ValueError("Sliced CPU master and moments require eager AdamW")
+                # Admit the actual private allocations, including ranks that
+                # owned no whole bucket in the original plan.
+                local_buffers = tuple(b for b in local_buffers if b.kind not in {"master", "state"})
+                sliced_buffers = sliced.buffers(rank)
+            else:
+                sliced_buffers = ()
             store._set_optimizer_matrix_batch_bytes(optimizer_matrix_batch_bytes)
             store._prepare_optimizer_compilation(plan, optimizer_compile_options)
             providers: dict[str, SharedMemoryBackend] = {"posix": PosixSharedMemoryBackend()}
@@ -311,7 +333,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                     if not all(callable(getattr(provider, method, None)) for method in ("validate", "create")):
                         raise TypeError("Shared-memory backends must implement validate() and create()")
                     providers[name] = provider
-            for buffer in local_buffers:
+            for buffer in (*local_buffers, *sliced_buffers):
                 if buffer.location != "cpu":
                     continue
                 target = buffer.cpu_location(rank)
@@ -360,12 +382,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 if (not isinstance(initial, torch.Tensor) or initial.device.type != "cpu"
                         or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
                     raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
-                if (spec.dtype != bucket.dtype or spec.residency.value != bucket.residency
-                        or spec.gradient_residency != bucket.gradient_residency
-                        or spec.host_gradient_reduction != bucket.host_gradient_reduction
-                        or spec.master_weight_residency != bucket.master_weight_residency
-                        or spec.optimizer_state_residency != bucket.optimizer_state_residency
-                        or spec.grad_storage_dtype != bucket.grad_storage_dtype):
+                if not _matches_placement(spec, bucket):
                     raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
                 if key in store.optimizer_task_keys:
                     tasks = store.optimizer_plan.tasks_by_key[key]
@@ -459,13 +476,14 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             sliced = store.sliced_plan
             if sliced is not None:
                 fields = {}
-                for buffer in sliced.buffers(rank):
+                for buffer in sliced_buffers:
                     if buffer.id in store.arenas:
                         raise ValueError(f"Sliced buffer id collision: {buffer.id}")
                     allocate(buffer)
                     fields[buffer.state_name] = store.arenas[buffer.id]
                 store._sliced_master = (fields.pop(None) if fields else
                                         torch.empty(0, dtype=torch.float32, device=store.device))
+                store._sliced_moments = fields
                 parts = {part.key: part for part in sliced.slices(rank)}
             for key in (key for key in plan.parameter_order if key in local_keys):
                 spec, initial = specs[key], initial_values[key]
@@ -770,6 +788,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         for bucket in self.buckets.values():
             for region in bucket.regions:
                 entry = self.entries[region.key]
+                if self.sliced_plan is not None and not _matches_placement(entry.spec, bucket):
+                    raise ValueError(f"Sliced optimizer placement changed for {region.key!r}")
                 if entry.weight is not self.weights.entries.get(region.key):
                     raise ValueError(f"Parameter {region.key!r} lost its registered weight entry")
                 for name, views in fields:
@@ -841,6 +861,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             self._owner_reduced_buckets.clear()
             self._owner_reduced_gradients.clear()
             self._sliced_master = None
+            self._sliced_moments.clear()
             self._sliced_storage.clear()
             self._bucket_residents.clear()
             self._gradient_arenas.clear()

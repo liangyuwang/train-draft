@@ -20,14 +20,15 @@ def _worker(rank, rendezvous):
                             timeout=timedelta(seconds=55))
     try:
         mesh = ParallelMesh.from_logical_shape(pp_degree=2, expert_dp_degree=2, rank_order=(2, 3, 0, 1))
-        for chunks, disagreement in ((1, False), (2, False), (2, True)):
+        for chunks, offload, disagreement in ((1, False, False), (2, False, False),
+                                               (2, True, False), (2, False, True)):
             with closing(ProcessGroups.create(mesh, backend="gloo", warmup=False)) as groups:
-                _run(rank, mesh, chunks, groups, disagreement)
+                _run(rank, mesh, chunks, groups, offload, disagreement)
     finally:
         dist.destroy_process_group()
 
 
-def _run(rank, mesh, chunks, groups, disagreement):
+def _run(rank, mesh, chunks, groups, offload, disagreement):
     import torch
     import torch.distributed as dist
     from torch import nn
@@ -54,6 +55,10 @@ def _run(rank, mesh, chunks, groups, disagreement):
         replica = mesh.group_for_rank("dense_dp", mesh.rank(0, stage % 2, 0))
         choices[replica.name] = {"reduce_scatter": "torch_all_reduce_slice",
                                  "all_gather_into_tensor": "torch_all_gather_concat"}
+        if offload:
+            # One physical stage moves its master, the other its moments.
+            placement.update(master_weight_residency="cpu" if stage % 2 else "device",
+                             optimizer_state_residency="device" if stage % 2 else "cpu")
         params.append(ParameterLayoutSpec(key, (3, 3), stage, replica.name, ready_order=count - stage,
             owner_rank=replica.ranks[0], state_names=("first_moment", "second_moment"), **placement))
         settings = dict(lr=.005 * (stage + 1), weight_decay=.02 * stage)

@@ -84,6 +84,8 @@ def plan_buffer_slots(
             invocation_keys, optimizer_configs=optimizer_configs, cpu_optimizer_work=work, **options)
         return BufferSlotPlan(layouts, work)
 
+    if options.get("sliced_plan") is not None:
+        return estimate(())
     if installed_work is not None:
         return estimate(installed_work)
     if optimizer_configs is None:
@@ -215,7 +217,7 @@ def buffer_slot_layouts(
     reduction_receives: dict[str, int] = {}
     transform_in: dict[str, int] = {}
     transform_out: dict[str, int] = {}
-    work = cpu_optimizer_work
+    work = cpu_optimizer_work if sliced_plan is None else ()
     if work is None:
         work = (plan_cpu_optimizer_work(buckets, rank, optimizer_configs.get, target_bytes=optimizer_group_bytes)
                 if optimizer_configs is not None else ())
@@ -225,7 +227,9 @@ def buffer_slot_layouts(
     component_device_out: dict[str, int] = {}
     publications_in: dict[str, int] = {}
     publications_out: dict[str, int] = {}
-    for bucket in buckets:
+    # Sliced updates publish via AG into resident views even with CPU masters.
+    # Their rank-local slots are sized from valid segments below.
+    for bucket in buckets if sliced_plan is None else ():
         cpu_gradient = bucket.gradient_residency == "cpu"
         if bucket.host_gradient_reduction:
             dtype = bucket.grad_storage_dtype
@@ -234,7 +238,7 @@ def buffer_slot_layouts(
             publications_in[bucket.dtype] = max(publications_in.get(bucket.dtype, 0), bucket.numel)
         if not cpu_gradient and not bucket.device_publication:
             publications_out[bucket.dtype] = max(publications_out.get(bucket.dtype, 0), bucket.numel)
-        if sliced_plan is None and bucket.owner_for(rank) == rank:
+        if bucket.owner_for(rank) == rank:
             if any(key in managed for key in bucket.keys):
                 if not all(key in managed for key in bucket.keys):
                     raise ValueError("Optimizer task parameters require independent buckets")
@@ -336,10 +340,22 @@ def buffer_slot_layouts(
             host[group_name] = device[group_name] = (sizes, optimizer_window)
     if gradient_receives:
         host["gradients"] = (gradient_receives, grad_transfer_window)
-    if sliced_plan is not None and sliced_plan.valid_numel(rank):
-        # One update for the entire transfer. The task owns its candidate
-        # direction and two moments until completion, without a staging copy.
-        device["optimizer_task_compute"] = ({"float32": 3 * sliced_plan.valid_numel(rank)}, 1)
+    valid = sliced_plan.valid_numel(rank) if sliced_plan is not None else 0
+    if valid:
+        # One update across local chunks. Copies in opposite directions
+        # reuse a pinned slot after the previous transfer has completed.
+        cpu_master, cpu_moments = sliced_plan.cpu_master(rank), sliced_plan.cpu_moments(rank)
+        compute = 3 * valid  # candidate direction and two new moments
+        if cpu_master:
+            host["sliced_update"] = ({"float32": valid}, 1)
+            # CPU AdamW needs only the publication master on device. With
+            # device moments, candidates retire before loading that master.
+            if cpu_moments:
+                compute = valid
+        elif cpu_moments:
+            host["sliced_update"] = ({"float32": 2 * valid}, 1)
+            compute += 2 * valid  # loaded moments alongside the candidates
+        device["optimizer_task_compute"] = ({"float32": compute}, 1)
     if optimizer_task_plan is not None:
         by_key = {key: bucket for bucket in buckets for key in bucket.keys}
         state_elements = state_slots = direction_elements = compute_elements = 0

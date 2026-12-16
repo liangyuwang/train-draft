@@ -27,11 +27,17 @@ def _worker(rank, size, rendezvous, directory):
             restored = _run(rank, group, groups, manager, resume=True)
             if size == 2:
                 torch.testing.assert_close(restored, continued, rtol=0, atol=0)
+        if size == 3:
+            # CPU group bindings include the placement signature.
+            with (closing(ProcessGroups.create(mesh, backend="gloo", warmup=False)) as groups,
+                  CheckpointManager(directory, rank=rank, world_size=size, control_group=dist.group.WORLD) as manager):
+                offloaded = _run(rank, group, groups, manager, resume=True, moments="cpu")
+                torch.testing.assert_close(restored, offloaded, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 
 
-def _run(rank, group, groups, manager, *, resume):
+def _run(rank, group, groups, manager, *, resume, moments="device"):
     import torch
     import torch.distributed as dist
     from torch import nn
@@ -50,7 +56,7 @@ def _run(rank, group, groups, manager, *, resume):
     size = group.size
     sliced = size > 1
     placement = dict(dtype="float32", gradient_residency="device", grad_storage_dtype="float32",
-                     master_weight_residency="device", optimizer_state_residency="device")
+                     master_weight_residency="device", optimizer_state_residency=moments)
     layout = plan_bucket_layout([ParameterLayoutSpec("w", shape, 0, group.name, owner_rank=0,
         state_names=("first_moment", "second_moment"), **placement)], (group,),
         rank_stages=dict.fromkeys(group.ranks, 0))

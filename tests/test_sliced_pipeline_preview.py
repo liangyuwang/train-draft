@@ -18,20 +18,24 @@ from tierweave.training.state.sliced import plan_optimizer_partition
 from tests.test_whole_owner_transfer import predecessors
 
 
-def description(chunks=2):
+def description(chunks=2, *, cpu_stages=()):
     paths = (PipelinePath((2, 1), "wire/a"), PipelinePath((0, 3), "wire/b"))
     groups = (GroupSpec("wire/a", "pp", (1, 2)), GroupSpec("wire/b", "pp", (0, 3)),
               GroupSpec("even", "dp", (0, 2)), GroupSpec("odd", "dp", (1, 3)),
               GroupSpec("alias", "dp", (0, 2)))
     mesh = ParallelTopology(GroupRegistry(4, groups), paths)
     stages = {r: tuple(range(mesh.stage_of(r), 2 * chunks, 2)) for r in range(4)}
-    fields = dict(master_weight_residency="device", optimizer_state_residency="device")
+
+    def fields(stage):
+        location = "cpu" if stage in cpu_stages else "device"
+        return dict(master_weight_residency=location, optimizer_state_residency=location)
+
     specs = tuple(ParameterLayoutSpec(
         f"w{i}", (1, 3 if i < 2 else 5), i, "even" if i % 2 == 0 else "odd",
-        dtype="float32", state_names=("first_moment", "second_moment"), **fields,
+        dtype="float32", state_names=("first_moment", "second_moment"), **fields(i),
     ) for i in range(2 * chunks))
     layout = plan_bucket_layout(specs, mesh.groups(), rank_stages=stages)
-    params = tuple(ParameterDescription(p, optimizer=OptimizerConfig(kind="adamw"), **fields)
+    params = tuple(ParameterDescription(p, optimizer=OptimizerConfig(kind="adamw"), **fields(p.stage))
                    for p in layout.placements)
     ranks = tuple(RankDescription(rank, tuple(InvocationDescription(f"block{i}", (f"w{i}",)) for i in hosted))
                   for rank, hosted in stages.items())
@@ -43,6 +47,22 @@ def description(chunks=2):
 
 
 class SlicedPipelinePreviewTests(unittest.TestCase):
+    def test_placement_can_differ_across_ranks_but_not_across_local_chunks(self):
+        model = description(cpu_stages=(0, 2))
+        result = compile_training_preview(model, optimizer_partition="sliced", max_pinned_bytes=20).to_dict()
+        for rank, size in enumerate((20, 0, 12, 0)):
+            resource = result["metadata"]["resources"][rank]
+            self.assertEqual(resource["compiler_required_staging_bytes"], size)
+            self.assertEqual(resource["sliced_optimizer_h2d_bytes"], size)
+            self.assertEqual(resource["sliced_optimizer_d2h_bytes"], size)
+            slots = resource["transfer_slots"]["host"]
+            if size:
+                self.assertEqual(slots["sliced_update"]["count"], 1)
+            else:
+                self.assertNotIn("sliced_update", slots)
+        with self.assertRaisesRegex(ValueError, "uniform"):
+            compile_training_preview(description(cpu_stages=(0,)), optimizer_partition="sliced")
+
     def test_pp_and_vpp_join_only_after_their_own_reductions_and_reader_releases(self):
         def wire(rank):
             return [{k: v for k, v in c.items() if k != "order"} for c in rank["manifest"]

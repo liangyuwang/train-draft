@@ -53,7 +53,9 @@ class _PublicationLifecycle:
         with self.lock:
             self._validate_bucket_bindings()
             bucket = self.buckets[bucket_id]
-            if not bucket.device_publication:
+            # Sliced AG reads its device source after the local update, even
+            # when that update uploaded an authoritative CPU master.
+            if not bucket.device_publication and self.sliced_plan is None:
                 raise ValueError("Bucket placement requires host publication")
             if self.sliced_plan is not None and self._sliced_version != version:
                 raise RuntimeError("Sliced update must precede device publication")
@@ -80,7 +82,8 @@ class _PublicationLifecycle:
         """CPU task after device publication and any replica broadcast finish."""
         with self.lock:
             bucket = self.buckets[bucket_id]
-            if not bucket.device_publication or tensor is not self._bucket_residents[bucket_id]:
+            if ((not bucket.device_publication and self.sliced_plan is None)
+                    or tensor is not self._bucket_residents[bucket_id]):
                 raise ValueError("Device publication must commit its fixed resident arena")
             self._validate_bucket_publication(bucket_id, version, path="device")
             owner = self.sliced_plan is None and bucket.owner_for(self.rank) == self.rank

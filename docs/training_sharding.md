@@ -331,8 +331,10 @@ Set `optimizer_partition="sliced"` on `ParameterStore.from_plan` and use
 the same choice for `compile_training_preview`. The default `"bucket"`
 keeps whole owners. Both functions reject unknown values. The engine
 takes the cuts from the store. Rebuild storage to change the partition.
-Use a replica group of at least two ranks per transfer, resident FP32 fields
-on the compute device, direct AdamW and explicitly selected sum RS and AG.
+Use a replica group of at least two ranks per transfer, resident FP32
+compute weights, FP32 device accumulation and reduction, direct AdamW and
+explicitly selected sum RS and AG. Choose the [master and moment locations](#sliced-optimizer-placement)
+independently.
 Bind all groups consistently on every rank. The whole-owner
 switch cannot be combined with sliced storage. Explicit state memory
 limits in bytes must admit both the base layout and the resulting local
@@ -348,6 +350,35 @@ The Gloo RS reference needs another `B` for the input clone. Inspect
 `metadata.sliced_transfer` for wire order and padding, the optional
 `field_map` for logical coordinates, and per-rank resources for the
 full gradient, valid fields and staging.
+
+#### Sliced optimizer placement
+
+Set `master_weight_residency` and `optimizer_state_residency` on both the
+parameter description and the bucket layout. Each field must have one
+location across the keys hosted by a rank. Physical pipeline stages on
+different ranks can choose different locations. Both moments move together.
+Use the following budgets for a rank owning `n` valid FP32 elements in total.
+
+| Master | Moments | Download to host | Upload to device | Pinned bytes |
+| --- | --- | --- | --- | ---: |
+| device | device | none | none | 0 |
+| device | CPU | updated moments | previous moments | 8n |
+| CPU | device | direction | updated master | 4n |
+| CPU | CPU | reduced gradient | updated master | 4n |
+
+A single pinned slot serves both directions in order. An empty owner skips
+the slot and joins the collectives. When both fields live on CPU, use eager
+CPU AdamW. The [transfer tasks](../tierweave/training/compilation/owner_transfer.py)
+wait for acceptance and reader retirement. Device AG publishes the new
+compute weights even for CPU masters. Inspect per-rank
+`sliced_optimizer_h2d_bytes` and `sliced_optimizer_d2h_bytes` for payload
+in each direction. These exclude inputs, statistics and checkpoint staging.
+
+Host optimizer slices are private to their owners. Validate their actual
+sizes against the configured CPU memory domains, including formerly empty
+owners. [Shared CPU gradient accumulation](cpu_offload.md) remains a
+whole-bucket option. A shared partial sum needs a single contributor per
+domain before any future sliced RS.
 
 #### Sliced pipeline execution
 
@@ -750,14 +781,15 @@ lifetime choices, with its own validation before exposure.
 
 ## Development sequence and acceptance cases
 
-**Stages 0–3d have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
+**Stages 0–3e have CPU coverage.** See the [reference and scale record](validation.md#stage-0-training-baseline),
 [name selection](validation.md#stage-1-optimizer-selection),
 [field and collective checks](validation.md#stage-2-field-maps-and-shard-collectives),
 [shared transfers](validation.md#stage-3a-whole-owner-transfer),
 [sliced AdamW](validation.md#stage-3b-sliced-adamw),
-[checkpoint recovery](validation.md#stage-3c-sliced-recovery) and
-[pipeline execution](validation.md#stage-3d-sliced-pipelines).
-The next milestone is Stage 3e, optional mixed placement.
+[checkpoint recovery](validation.md#stage-3c-sliced-recovery),
+[pipeline execution](validation.md#stage-3d-sliced-pipelines) and
+[optional placement](validation.md#stage-3e-sliced-placement).
+The next milestone is Stage 4, sharded Muon momentum.
 
 ```mermaid
 flowchart TD

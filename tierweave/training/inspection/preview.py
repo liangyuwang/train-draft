@@ -701,6 +701,17 @@ def _resource_metadata(
         local = plan.for_rank(store.rank)
         report["optimizer_slices"] = [asdict(part) for part in plan.slices(store.rank)]
         report["wire_padding_bytes"] = sum(t.width - t.valid_numel(store.rank) for t in local) * 4
+        # One pinned slot carries valid data in both directions. With both
+        # fields on CPU, only the gradient and updated master cross devices.
+        if cpu_masters:
+            size, upload = cpu_masters, "updated master"
+            download = "reduced gradient" if cpu_states else "update direction"
+        elif cpu_states:
+            size, upload, download = cpu_states, "moments", "updated moments"
+        else:
+            size, upload, download = 0, "none", "none"
+        report["sliced_optimizer_h2d_bytes"] = size
+        report["sliced_optimizer_d2h_bytes"] = size
         if len(plan.transfers) > 1:
             report["optimizer_segments"] = [
                 {"stage": t.stage, "group": t.group, "offset": t.offset(store.rank),
@@ -711,6 +722,8 @@ def _resource_metadata(
             "optimizer_units": "valid flat intervals with per-key AdamW settings",
             "resident_publication": "gather padded owner segments and copy valid weights to resident views",
             "device_master_backing_d2h": "refresh host mirrors only at an explicit snapshot boundary",
+            "sliced_optimizer_h2d": upload,
+            "sliced_optimizer_d2h": download,
         }
     return report
 
@@ -758,6 +771,10 @@ def compile_training_preview(
               for rank in description.ranks}
     cpu_optimizer_keys = set()
     for store in stores.values():
+        if sliced_plan is not None:
+            if sliced_plan.cpu_master(store.rank) and sliced_plan.cpu_moments(store.rank):
+                cpu_optimizer_keys.update(store.entries)
+            continue
         for bucket in store.buckets.values():
             if bucket.optimizer_unit is None and cpu_optimizer_inputs(bucket):
                 cpu_optimizer_keys.update(bucket.keys)
@@ -905,7 +922,6 @@ def compile_training_preview(
             metadata["sliced_transfer" if sliced_plan is not None else "whole_owner_transfer"] = reports[0]
         else:
             metadata["sliced_transfers"] = reports
-            metadata["optimizer_window_unit"] = "rank_local_update"
         # Keep per-bucket lookup available to inspection without assigning
         # multiple graph tasks to one communication ordinal.
         for transfer in transfers:
@@ -913,7 +929,13 @@ def compile_training_preview(
                 for bucket in transfer.buckets:
                     update_orders[f"{phase}/{bucket.id}"] = update_orders[f"{phase}/{transfer.id}"]
     if sliced_plan is not None:
+        metadata["optimizer_window_unit"] = "rank_local_update"
         metadata["bucket_layout_scope"] = "base replica layout before slicing optimizer fields"
+        layout = description.layout_plan
+        metadata["sliced_cpu_bytes_by_location"] = {
+            str(location): size for location, size in sliced_plan.cpu_bytes_by_location(layout).items()}
+        metadata["sliced_cpu_bytes_by_domain"] = (
+            sliced_plan.cpu_bytes_by_domain(layout) if layout.topology is not None else None)
         metadata["gradient_statistics"].update(
             parameter_counting="valid_owner_slices", norm_parameter_counting="valid_owner_slices",
             finite_parameter_counting="valid_owner_slices",

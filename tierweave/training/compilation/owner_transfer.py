@@ -4,10 +4,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import hashlib
 import json
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from ...core.communication import CommunicationCall, SHARD_COLLECTIVES
-from ...core.graph import TaskContext
+from ...core.graph import Lane, TaskContext
 from ...runtime.distributed import Communicator
 from ..optimizers.runtime import plain_optimizer_settings
 from ..state.layout import BucketLayout, BucketLayoutPlan
@@ -175,6 +175,48 @@ def reduce_gradients(
         store.optimizer_gradient(region.key).copy_(local.narrow(0, region.offset, region.numel))
 
 
+def lower_sliced_update(
+    store: ParameterStore, *, add: Callable[..., str], prefix: str, ready: tuple[str, ...],
+    version: Callable[[TaskContext], int], acceptance_id: str | None, cleanup: list[str],
+) -> str:
+    """Return the task whose device master feeds every local publication AG."""
+    plan = store.sliced_plan
+    cpu_master, cpu_moments = plan.cpu_master(store.rank), plan.cpu_moments(store.rank)
+    offload = (cpu_master or cpu_moments) and plan.valid_numel(store.rank) > 0
+
+    def start(ctx: TaskContext) -> Any:
+        coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+        action = store.stage_sliced_update if offload else store.apply_sliced_update
+        return action(coefficient, version(ctx), ctx)
+
+    if not offload:
+        return add(f"{prefix}/apply", Lane.AUX_COMPUTE, start, ready)
+
+    # A CPU master receives the direction, or the gradient when both fields
+    # live on CPU. With only CPU moments, load them before device computation.
+    current = add(f"{prefix}/stage", Lane.CPU, start, ready)
+    if not cpu_master:
+        current = add(f"{prefix}/load", Lane.H2D,
+            lambda ctx, src=current: store.load_sliced_update(ctx.get(src), ctx), (current,))
+    if not (cpu_master and cpu_moments):
+        current = add(f"{prefix}/compute", Lane.AUX_COMPUTE,
+            lambda ctx, src=current: store.compute_sliced_update(ctx.get(src), ctx), (current,))
+    copied = add(f"{prefix}/download", Lane.D2H,
+        lambda ctx: store.download_sliced_update(ctx.get(current), ctx), (current,))
+    committed = add(f"{prefix}/commit", Lane.CPU,
+        lambda ctx: store.commit_sliced_update(ctx.get(copied), ctx), (copied,))
+    if not cpu_master:
+        return committed
+
+    # The H2D task produces independent device storage for AG. Retire the
+    # reused host slot only after that copy completes, even on a CPU backend.
+    loaded = add(f"{prefix}/load_master", Lane.H2D,
+        lambda ctx: store.load_sliced_master(ctx.get(committed), ctx), (committed,))
+    cleanup.append(add(f"{prefix}/release", Lane.CPU,
+        lambda ctx: store.release_sliced_update(ctx.get(committed)), (loaded, committed), priority=20))
+    return loaded
+
+
 def gather_weights(
     ctx: TaskContext, transfer: OwnerTransfer, rank: int, communicator: Communicator,
     call: CommunicationCall, prepared: tuple[str, ...], local_update: str | None,
@@ -187,6 +229,9 @@ def gather_weights(
     else:
         part = transfer.sliced
         master = ctx.get(local_update).narrow(0, part.offset(rank), part.valid_numel(rank))
+        # A CPU master's temporary device view may cross from the H2D lane.
+        # Keep its storage through completion of the pack on this queue.
+        ctx.retain(master)
         source = master.new_empty(call.shape)
         source[:master.numel()].copy_(master)
         source[master.numel():].zero_()

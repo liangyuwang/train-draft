@@ -1,5 +1,29 @@
 # Validation boundaries
 
+## Stage 3e sliced placement
+
+Four disjoint unittest batches covered all 350 test modules on macOS arm64
+with Python 3.11 and PyTorch 2.5.1 CPU. Of 3,198 tests, 3,147 passed and 51 were skipped.
+
+On 2026-12-16, [two Gloo ranks](../tests/test_sliced_adamw_gloo.py)
+compared the all-device control and each of the three [host placement
+choices](training_sharding.md#sliced-optimizer-placement) against a single
+AdamW reference. The test covers uneven and empty owners, keys with
+different settings, clipping, runtime learning rates, invalid gradients,
+warm route changes and zero outstanding staging leases. The
+[four-rank pipeline test](../tests/test_sliced_pipeline_gloo.py) also placed
+masters on CPU on one physical stage and moments on CPU on the other.
+After a two-to-three rank [restore](../tests/test_sliced_checkpoint_gloo.py),
+the third update matched the all-device control exactly with CPU moments.
+
+[State tests](../tests/test_sliced_update_state.py) rejected copied and
+foreign packets, changed placements and replaced moment regions. Aborting
+between a device update and its host commit released the slot on backend
+drain and prevented a checkpoint of mixed epochs. [Preview tests](../tests/test_sliced_preview.py)
+checked staging and domain capacity, including empty owners. CPU tests
+exercise the declared copy order and logical byte counts. They do not
+measure GPU DMA completion, overlap or allocator peaks.
+
 ## Stage 3d sliced pipelines
 
 Four disjoint unittest batches covered all 349 test modules on macOS arm64

@@ -140,7 +140,9 @@ class TrainingFieldMap:
             for transfer in transfers:
                 owners = sorted({part["rank"] for key in transfer["keys"]
                                  for part in entries[key]["owner_slices"]})
-                transfer.update(owners=owners, norm_owner=None, norm_owners=owners)
+                # Even a CPU master returns its valid interval to the device
+                # before the all-gather publishes resident compute weights.
+                transfer.update(owners=owners, norm_owner=None, norm_owners=owners, device_publication=True)
         for arena in buffers:
             arenas[arena.id] = {
                 "kind": arena.kind, "state_name": arena.state_name, "dtype": arena.dtype,

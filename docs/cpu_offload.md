@@ -25,6 +25,12 @@ while clipping or another independent optimizer update is in flight. The host
 receive window is bounded by `optimizer_window`. Authoritative updates wait for
 gradient acceptance and reader retirement.
 
+[Sliced ZeRO-1](training_sharding.md#sliced-optimizer-placement) packs
+only valid local master and moment intervals. Its training gradients
+remain on device. The shared CPU gradient protocol below applies to
+whole buckets. Each sliced owner has one staging window regardless of
+the number of virtual pipeline chunks on that rank.
+
 For optimizers with device computation, selecting `optim_state` sets the GPU
 temporary-storage lifetime. Owner state transfers wait for local
 forward/backward completion, including final
