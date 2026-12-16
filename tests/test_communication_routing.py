@@ -9,21 +9,13 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.core.communication import GroupSpec
+from tierweave.communication.backends.deep_ep import combine, dispatch
+from tierweave.communication.collectives.moe_routing import bind_deep_ep
 from tierweave.communication.contracts import CommunicationConditions, CommunicationImplementation
 from tierweave.communication.registry import register_communication_implementation
 
 
-def _dispatch(bound, tensor, indices=None, gates=None, *, handle=None):
-    from tierweave.communication.collectives.moe_routing import _dispatch as execute
-    return execute(bound, tensor, indices, gates, handle=handle)
-
-
-def _combine(bound, tensor, handle, *, gates=None):
-    from tierweave.communication.collectives.moe_routing import _combine as execute
-    return execute(bound, tensor, handle, gates=gates)
-
-
-for _operation, _execute in (("dispatch", _dispatch), ("combine", _combine)):
+for _operation, _execute in (("dispatch", dispatch), ("combine", combine)):
     register_communication_implementation(CommunicationImplementation(
         name=f"test.routing.{_operation}", operation=_operation, provider="test.cpu",
         conditions=(CommunicationConditions("nccl", ("cpu",), ("float32",), async_modes=(False,)),),
@@ -33,9 +25,9 @@ for _operation, _execute in (("dispatch", _dispatch), ("combine", _combine)):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
 class CommunicationRoutingTests(unittest.TestCase):
-    def bind(self):
-        from tierweave.communication.collectives.moe_routing import bind_deep_ep
-        group, runtime, calls = object(), object(), []
+    def bind(self, *, world=None, backend="nccl", ranks=(0, 1), rank=0):
+        group = object() if world is None else None
+        runtime, calls = object(), []
 
         def dispatch(tensor, indices=None, gates=None, **kwargs):
             calls.append(("dispatch", kwargs))
@@ -48,13 +40,33 @@ class CommunicationRoutingTests(unittest.TestCase):
 
         buffer = SimpleNamespace(group=group, runtime=runtime, dispatch=dispatch, combine=combine)
         with ExitStack() as stack:
-            stack.enter_context(patch("torch.distributed.get_backend", return_value="nccl"))
-            stack.enter_context(patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]))
-            stack.enter_context(patch("torch.distributed.get_rank", return_value=0))
+            if world is not None:
+                stack.enter_context(patch("torch.distributed.group", SimpleNamespace(WORLD=world)))
+            stack.enter_context(patch("torch.distributed.get_backend", return_value=backend))
+            stack.enter_context(patch("torch.distributed.get_process_group_ranks", return_value=ranks))
+            stack.enter_context(patch("torch.distributed.get_rank", return_value=rank))
             bound = bind_deep_ep(buffer, group_spec=GroupSpec("ep", "module", (0, 1)),
                 num_experts=4, max_tokens_per_rank=8, expert_alignment=16,
                 implementations={name: f"test.routing.{name}" for name in ("dispatch", "combine")})
         return bound, calls
+
+    def test_binding_rejects_incompatible_transport_rank_order_and_nonmember(self):
+        for case in (dict(backend="gloo"), dict(ranks=(1, 0)), dict(rank=2)):
+            with self.subTest(**case), self.assertRaisesRegex(ValueError, "declared NCCL process group"):
+                self.bind(**case)
+
+    def test_world_alias_lease_rejects_group_replacement_before_backward(self):
+        import torch
+        world = object()
+        bound, calls = self.bind(world=world)
+        self.assertIs(bound.group, world)
+        self.assertIsNone(bound.buffer.group)
+        received, _, _ = bound.dispatch(torch.randn(3, 4, requires_grad=True),
+                                        torch.zeros(3, 2, dtype=torch.int64), torch.ones(3, 2))
+        bound.buffer.group = world
+        with self.assertRaisesRegex(RuntimeError, "destroyed or rebound"):
+            received.sum().backward()
+        self.assertEqual([name for name, _ in calls], ["dispatch"])
 
     def test_dispatch_combine_adjoints_and_synchronous_flags_are_preserved(self):
         import torch

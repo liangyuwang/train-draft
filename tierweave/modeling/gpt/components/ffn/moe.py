@@ -55,6 +55,7 @@ from functools import partial
 from typing import Any, Callable, Mapping
 
 from ...config import ComponentFactory, GPTConfig
+from ....backends.local_moe import prepare_scattermoe, prepare_sonicmoe, sonicmoe_device_supported
 from .dense import dense_formula, dense_functional, dense_macs, dense_state_shapes, gelu_mlp, swiglu_mlp
 from ..contracts import ComponentCommunication, ComponentContract
 from ..declarations import low_precision_comparison, matmul_metrics
@@ -173,9 +174,8 @@ def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
 
     def check_candidate(name, torch):
         if name == "sonicmoe" and (
-                torch.version.hip is not None or torch.cuda.get_device_capability() not in ((9, 0), (10, 0))
-                or width % 16 or config.intermediate_size % 16 or num_experts > 32768
-                or batch * length * top_k >= 2**31):
+                width % 16 or config.intermediate_size % 16 or num_experts > 32768
+                or batch * length * top_k >= 2**31 or not sonicmoe_device_supported(torch)):
             return "not_applicable", "SonicMoE requires a compatible NVIDIA device and expert dimensions"
         return None
 
@@ -859,15 +859,7 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
     from torch import nn
     from torch.nn import functional as F
 
-    try:
-        from scattermoe.parallel_experts import flatten_sort_count, parallel_linear
-    except ModuleNotFoundError as error:
-        if error.name == "scattermoe":
-            raise ImportError(
-                "The scattermoe component requires optional dependency scattermoe "
-                "with its 0.3 functional API; install it before selecting this component"
-            ) from error
-        raise
+    prepare_inputs, project_up, project_down = prepare_scattermoe(config.hidden_size, num_experts, top_k)
 
     class ScatterMoE(nn.Module):
         def __init__(self):
@@ -881,27 +873,18 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
                 self._parameter_layouts_cache = _gelu_parameter_layouts(config, self.experts)
             return self._parameter_layouts_cache
 
+        def _projection_parameters(self, name):
+            weights = get_parameter_view(self, f"{name}.weight")
+            if weights is None:
+                weights = torch.stack([getattr(expert, name).weight
+                                       for expert in self.experts.values()]).transpose(1, 2)
+            biases = get_parameter_view(self, f"{name}.bias") if config.bias else None
+            if config.bias and biases is None:
+                biases = torch.stack([getattr(expert, name).bias for expert in self.experts.values()])
+            return weights, biases
+
         def forward(self, hidden):
-            if type(hidden) not in (torch.Tensor, nn.Parameter):
-                raise TypeError("ScatterMoE input must be a plain local Tensor or Parameter")
-            if hidden.layout != torch.strided:
-                raise ValueError("ScatterMoE input must use strided layout")
-            if hidden.ndim not in (2, 3) or hidden.shape[-1] != config.hidden_size:
-                raise ValueError("ScatterMoE expects [tokens, hidden] or [batch, sequence, hidden]")
-            if not hidden.is_cuda or hidden.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-                raise ValueError("ScatterMoE requires CUDA float16, bfloat16 or float32 input")
-            if torch.is_autocast_enabled("cuda"):
-                raise ValueError("ScatterMoE requires explicit matching dtypes, without CUDA autocast")
-            for name, parameter in _named_parameter_checks(self):
-                if type(parameter) not in (torch.Tensor, nn.Parameter):
-                    raise TypeError(f"ScatterMoE parameter {name} must be a plain local Tensor or Parameter")
-                if parameter.layout != torch.strided:
-                    raise ValueError(f"ScatterMoE parameter {name} must use strided layout")
-                if parameter.dtype != hidden.dtype:
-                    raise ValueError(f"ScatterMoE input and parameter dtypes must match: {name}")
-                if parameter.device != hidden.device:
-                    raise ValueError(f"ScatterMoE input and parameter devices must match: {name}")
-            flat = hidden.reshape(-1, config.hidden_size)
+            flat = prepare_inputs(hidden, _named_parameter_checks(self))
             if not flat.shape[0]:
                 # Avoid zero-grid Triton launches while retaining zero gradients
                 # for every optimizer unit and the empty input.
@@ -909,21 +892,10 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
                 return (flat + anchor).reshape(hidden.shape)
             selected, expert_ids = self.router(flat).float().topk(top_k, dim=-1)
             gates = selected.softmax(dim=-1).to(flat.dtype)
-            sorted_ids, scattered_ids, offsets = flatten_sort_count(expert_ids, num_experts)
-
-            def project(inputs, name, fan_out, **options):
-                weights = get_parameter_view(self, f"{name}.weight")
-                if weights is None:
-                    weights = torch.stack([getattr(expert, name).weight
-                                           for expert in self.experts.values()]).transpose(1, 2)
-                biases = get_parameter_view(self, f"{name}.bias") if config.bias else None
-                if config.bias and biases is None:
-                    biases = torch.stack([getattr(expert, name).bias for expert in self.experts.values()])
-                return parallel_linear(inputs, weights, fan_out, sorted_ids, scattered_ids,
-                                       offsets, expert_biases=biases, **options)
-
-            activated = F.gelu(project(flat, "up", top_k, grouped_out=True))
-            result = project(activated, "down", 1, grouped_in=True, gates=gates)
+            projected, routes = project_up(flat, expert_ids, *self._projection_parameters("up"))
+            activated = F.gelu(projected)
+            del projected
+            result = project_down(activated, routes, gates, *self._projection_parameters("down"))
             return result.reshape(hidden.shape)
 
     module = ScatterMoE()
@@ -981,15 +953,7 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
     import torch
     from torch import nn
 
-    try:
-        from sonicmoe.functional import moe_TC_softmax_topk_layer
-    except ModuleNotFoundError as error:
-        if error.name == "sonicmoe":
-            raise ImportError(
-                "The sonicmoe component requires optional dependency sonic-moe>=0.1.2,<0.2 "
-                "with its public autograd API; install a compatible CUDA build before selecting it"
-            ) from error
-        raise
+    prepare_inputs, run_experts = prepare_sonicmoe(config.hidden_size, top_k)
 
     class SonicMoE(nn.Module):
         def __init__(self):
@@ -1004,36 +968,7 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
             return self._parameter_layouts_cache
 
         def forward(self, hidden):
-            if type(hidden) not in (torch.Tensor, nn.Parameter):
-                raise TypeError("SonicMoE input must be a plain local Tensor or Parameter")
-            if hidden.layout != torch.strided:
-                raise ValueError("SonicMoE input must use strided layout")
-            if hidden.ndim not in (2, 3) or hidden.shape[-1] != config.hidden_size:
-                raise ValueError("SonicMoE expects [tokens, hidden] or [batch, sequence, hidden]")
-            if not hidden.is_cuda or torch.version.hip is not None:
-                raise ValueError("SonicMoE requires NVIDIA CUDA tensors")
-            if hidden.dtype not in (torch.float16, torch.bfloat16):
-                raise ValueError("SonicMoE requires float16 or bfloat16 input")
-            if torch.cuda.get_device_capability(hidden.device) not in ((9, 0), (10, 0)):
-                raise ValueError("SonicMoE currently supports compatible NVIDIA GPUs")
-            if hidden.device.index != torch.cuda.current_device():
-                raise ValueError("SonicMoE input must use the current CUDA device")
-            if torch.is_autocast_enabled("cuda"):
-                raise ValueError("SonicMoE requires explicit matching dtypes, without CUDA autocast")
-            if torch.compiler.is_compiling():
-                raise ValueError("SonicMoE adapter does not support torch.compile")
-            for name, parameter in _named_parameter_checks(self):
-                if type(parameter) not in (torch.Tensor, nn.Parameter):
-                    raise TypeError(f"SonicMoE parameter {name} must be a plain local Tensor or Parameter")
-                if parameter.layout != torch.strided:
-                    raise ValueError(f"SonicMoE parameter {name} must use strided layout")
-                if parameter.dtype != hidden.dtype:
-                    raise ValueError(f"SonicMoE input and parameter dtypes must match: {name}")
-                if parameter.device != hidden.device:
-                    raise ValueError(f"SonicMoE input and parameter devices must match: {name}")
-            flat = hidden.reshape(-1, config.hidden_size).contiguous()
-            if flat.shape[0] * top_k >= 2 ** 31:
-                raise ValueError("SonicMoE routed token count exceeds int32 metadata capacity")
+            flat = prepare_inputs(hidden, _named_parameter_checks(self))
             if not flat.shape[0]:
                 anchor = sum(parameter.reshape(-1)[0] * 0 for parameter in _parameter_check_values(self))
                 return (flat + anchor).reshape(hidden.shape)
@@ -1054,12 +989,7 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
             b2 = get_parameter_view(self, "down.bias") if config.bias else None
             if config.bias and b2 is None:
                 b2 = torch.stack([expert.down.bias for expert in experts])
-            output, _, _ = moe_TC_softmax_topk_layer(
-                flat, self.router.weight.contiguous(), w1, b1, w2, b2, top_k,
-                torch.cuda.current_stream(hidden.device).cuda_stream,
-                activation_type="swiglu", is_inference_mode_enabled=not torch.is_grad_enabled(),
-                is_softmax_over_topk=True, norm_topk_probs=False, concat_layout=True,
-            )
+            output = run_experts(flat, self.router.weight, w1, b1, w2, b2)
             return output.reshape(hidden.shape)
 
     module = SonicMoE()
@@ -1139,27 +1069,28 @@ def build_deep_ep_deepgemm_moe(
         raise ValueError("deep_ep_deepgemm requires bias=False and widths divisible by 128")
     import torch
     from torch import nn
-    import torch.distributed as dist
     from torch.nn import functional as F
     from .dense import swiglu_mlp
     from ....backends.deep_gemm import DeepGEMMGroupedLinear
-    from .....communication.collectives.moe_routing import bind_deep_ep, validate_deep_ep_buffer
+    from .....communication.backends.deep_ep import validate_deep_ep_buffer
+    from .....communication.backends.torch_distributed import require_nccl_device
+    from .....communication.collectives.moe_routing import bind_deep_ep
 
     process_group = _validate_process_group(group, process_group)
-    if dist.get_backend(process_group) != "nccl":
-        raise ValueError("deep_ep_deepgemm requires NCCL")
+    device = require_nccl_device(process_group, "DeepEP invocations")
     index_dtype = validate_deep_ep_buffer(buffer, process_group, max_tokens_per_rank=max_tokens_per_rank,
                                           hidden_size=config.hidden_size, top_k=top_k)
-    grouped_linear = DeepGEMMGroupedLinear(device="cuda")
+    grouped_linear = DeepGEMMGroupedLinear(device=device)
     device, alignment = grouped_linear.device, grouped_linear.alignment
     local_count = num_experts // group.size
-    first_expert = dist.get_rank(process_group) * local_count
     runtime = buffer.runtime
 
     routing = bind_deep_ep(buffer, group_spec=group, num_experts=num_experts,
         max_tokens_per_rank=max_tokens_per_rank, expert_alignment=alignment,
         implementations=routing_implementations)
     communication = bind_communication(process_group, group_spec=group, operations=("all_gather",))
+
+    first_expert = communication.local_rank * local_count
 
     class DeepEPDeepGEMMMoE(nn.Module):
         def __init__(self):
@@ -1358,82 +1289,18 @@ def build_flash_comm_moe(
 
     import torch
     from torch import nn
-    import torch.distributed as dist
-    from torch.nn import functional as F
-    from torch.autograd.function import once_differentiable
+    from ....backends.flash_comm import prepare_flash_comm
 
     process_group = _validate_process_group(group, process_group)
-    if dist.get_backend(process_group) != "nccl":
-        raise ValueError("flash_comm requires an explicit NCCL process group")
-    try:
-        from flash_comm.ep_overlap import EPOverlapKernels
-    except ImportError as error:
-        raise ImportError("Install the reviewed external FlashComm EPOverlapKernels build; "
-                          "see docs/component_backends.md") from error
-    if not isinstance(kernels, EPOverlapKernels):
-        raise TypeError("kernels must be a caller-owned FlashComm EPOverlapKernels")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((9, 0), (10, 0)):
-        raise ValueError("flash_comm requires a supported CUDA-capable NVIDIA GPU")
-    device_index = torch.cuda.current_device()
-    control_device = torch.device("cuda", device_index)
-    rank = dist.get_rank(process_group)
-    local_count, first_expert = num_experts // group.size, rank * (num_experts // group.size)
-
-    def context_signature():
-        if getattr(kernels, "_finalized", False) or kernels.ep_group is not process_group:
-            raise ValueError("FlashComm context must be live and use the supplied process group")
-        cfg = kernels.config
-        expected = (config.hidden_size, top_k, num_experts, group.size, group.size, 1, rank,
-                    torch.bfloat16, torch.float32, torch.int32)
-        actual = (cfg.hidden, cfg.topk, cfg.num_experts, cfg.world_size, cfg.local_world_size,
-                  cfg.nnodes, cfg.rank, cfg.token_dtype, cfg.weight_dtype, cfg.offset_dtype)
-        if actual != expected or type(cfg.max_m) is not int or cfg.max_m < 1:
-            raise ValueError("FlashComm context must match the single-node BF16 model/group and token capacity")
-        tile = EPOverlapKernels.cluster_tile_m
-        if kernels.expert_alignment < tile or kernels.expert_alignment % tile:
-            raise ValueError("FlashComm expert_alignment must be a multiple of cluster_tile_m")
-        if type(kernels.num_worst_tokens) is not int or kernels.num_worst_tokens > 0:
-            raise ValueError("FlashComm requires num_worst_tokens<=0 and CPU-polled receive counts")
-        return (actual, cfg.max_m, kernels.expert_alignment, kernels.num_worst_tokens,
-                kernels.check_num_worst_tokens, kernels.capacity_coeff)
-
-    bound_context = context_signature()
     communication = bind_communication(process_group, group_spec=group,
         operations=("all_gather", "all_reduce", "all_to_all", "differentiable_all_to_all"))
-
-    class FlashForward(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, hidden, indices, gates, w1, w2):
-            projected, received_gates, layout = kernels.dispatch_group_gemm(
-                hidden, indices.to(torch.int32), w1.permute(1, 2, 0), None, topk_weights=gates,
-            )
-            # Both metadata and padding may be context-owned or uninitialized.
-            # Consume them immediately; never use a numeric multiply to mask NaN.
-            valid = layout.token_src_rank_topk_and_indices != -1
-            gate, up = projected.chunk(2, -1)
-            safe_gate = torch.where(valid[:, None], gate, torch.zeros_like(gate))
-            safe_up = torch.where(valid[:, None], up, torch.zeros_like(up))
-            safe_weights = torch.where(valid, received_gates, torch.zeros_like(received_gates))
-            activated = (F.silu(safe_gate).float() * safe_up.float() * safe_weights[:, None])
-            output, _ = kernels.group_gemm_combine(
-                activated.to(hidden.dtype).contiguous(), w2.permute(1, 2, 0), layout, run_reduce=True,
-            )
-            ctx.save_for_backward(hidden, indices, gates, w1, w2)
-            return output
-
-        @staticmethod
-        @once_differentiable
-        def backward(ctx, grad_output):
-            hidden, indices, gates, w1, w2 = ctx.saved_tensors
-            with torch.enable_grad():
-                variables = tuple(value.detach().requires_grad_() for value in (hidden, gates, w1, w2))
-                output = _flash_comm_reference_replay(
-                    variables[0], indices, variables[1], variables[2], variables[3],
-                    process_group, group.size, first_expert, communication=communication,
-                )
-                dx, dgates, dw1, dw2 = torch.autograd.grad(output, variables, grad_output,
-                                                         create_graph=False, retain_graph=False)
-            return dx, None, dgates, dw1, dw2
+    local_count = num_experts // group.size
+    first_expert = communication.local_rank * local_count
+    replay = partial(_flash_comm_reference_replay, process_group=process_group, group_size=group.size,
+                     first_expert=first_expert, communication=communication)
+    bound_context, validate, apply = prepare_flash_comm(
+        kernels, communication, hidden_size=config.hidden_size, top_k=top_k,
+        num_experts=num_experts, replay=replay)
 
     class FlashCommMoE(nn.Module):
         def __init__(self):
@@ -1463,29 +1330,9 @@ def build_flash_comm_moe(
         def forward(self, hidden):
             if self.parallel_communication is not communication:
                 raise RuntimeError("FlashComm communication binding changed; rebuild the component")
-            if context_signature() != bound_context or self.parallel_buffer is not kernels:
-                raise ValueError("FlashComm context changed after module construction")
             if _validate_process_group(group, process_group) is not process_group:
                 raise ValueError("FlashComm process-group binding changed")
-            parameters = _parameter_check_values(self)
-            local = (type(hidden) in (torch.Tensor, nn.Parameter) and hidden.layout == torch.strided
-                     and hidden.ndim in (2, 3) and hidden.shape[-1] == config.hidden_size
-                     and hidden.is_cuda and hidden.dtype == torch.bfloat16
-                     and hidden.device.index == device_index == torch.cuda.current_device()
-                     and not torch.is_autocast_enabled("cuda") and not torch.compiler.is_compiling())
-            if local:
-                local = (0 < hidden.numel() // config.hidden_size <= bound_context[1]
-                         and all(type(value) in (torch.Tensor, nn.Parameter)
-                                 and value.layout == torch.strided and value.dtype == hidden.dtype
-                                 and value.device == hidden.device for value in parameters))
-            # Never take the control tensor device from the tensors being
-            # validated: a malformed injected router can live on CPU or meta.
-            validity = torch.tensor([int(local)], device=control_device, dtype=torch.int32)
-            checks = [torch.empty_like(validity) for _ in range(group.size)]
-            communication.all_gather(checks, validity)
-            if any(not check.item() for check in checks):
-                raise ValueError("flash_comm ranks require nonempty plain matching BF16 CUDA tensors within token capacity, "
-                                 "on the bound current device without autocast or torch.compile")
+            validate(hidden, _parameter_check_values(self), self.parallel_buffer)
             flat = hidden.reshape(-1, config.hidden_size).contiguous()
             selected, indices = self.router(flat).float().topk(top_k, dim=-1)
             # All ranks inspect the same global counts and therefore take the
@@ -1504,7 +1351,7 @@ def build_flash_comm_moe(
             w2 = get_parameter_view(self, "down.weight")
             if w2 is None:
                 w2 = torch.stack([expert.down.weight for expert in self.experts.values()])
-            output = FlashForward.apply(flat, indices.contiguous(), gates, w1, w2)
+            output = apply(flat, indices.contiguous(), gates, w1, w2)
             return output.reshape(hidden.shape)
 
     module = FlashCommMoE()

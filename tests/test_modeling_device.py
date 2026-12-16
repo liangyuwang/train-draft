@@ -28,4 +28,7 @@ class ArchitectureTests(unittest.TestCase):
             for name in ("cuda:255", "cuda:256"):
                 with self.assertRaises(ValueError):
                     kernel_device(torch, name)
+            narrowed = SimpleNamespace(type="cuda", index=-2)
+            with self.assertRaises(ValueError):
+                kernel_device(SimpleNamespace(device=lambda value: value), narrowed)
             self.assertEqual(kernel_device(torch, "cuda:1"), torch.device("cuda:1"))

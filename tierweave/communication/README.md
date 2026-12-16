@@ -28,7 +28,7 @@ For the subdirectory guides, see [transport backends](backends/README.md) and
 | [collectives/p2p.py](collectives/p2p.py) | Explicit global-peer sends and receives |
 | [collectives/barrier.py](collectives/barrier.py) | Group synchronization |
 | [collectives/coalesced.py](collectives/coalesced.py) | Ordered NCCL batch registration and comparison using the [native manager](backends/coalescing.py) |
-| [collectives/moe_routing.py](collectives/moe_routing.py) | Paired expert dispatch/combine operations; DeepEP expanded routing implementation |
+| [collectives/moe_routing.py](collectives/moe_routing.py) | Paired expert dispatch/combine operations and adjoints using the [DeepEP adapter](backends/deep_ep.py) |
 
 Files are named for communication functionality. All-reduce and reduce have
 different result placement and are separate operations. MoE dispatch and combine

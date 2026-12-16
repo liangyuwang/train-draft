@@ -29,13 +29,22 @@ class MoEDeclarationTests(unittest.TestCase):
 
     def test_sonicmoe_limits_do_not_apply_to_other_implementations(self):
         declaration = get_benchmark(gpt, "ffn.moe.swiglu").declaration
-        torch = SimpleNamespace(version=SimpleNamespace(hip=None),
-                                cuda=SimpleNamespace(get_device_capability=lambda: (9, 0)))
         for shape in ((1, 1, 7), (2**30, 1, 64)):
             check = declaration.inputs(shape, intermediate_size=128, num_experts=4, top_k=2,
                                        bias=True)["check_candidate"]
-            self.assertEqual(check("sonicmoe", torch)[0], "not_applicable")
-            self.assertIsNone(check("routed", torch))
+            self.assertEqual(check("sonicmoe", None)[0], "not_applicable")
+            self.assertIsNone(check("routed", None))
+
+    def test_sonicmoe_checks_the_current_trial_device_after_geometry(self):
+        inputs = get_benchmark(gpt, "ffn.moe.swiglu").declaration.inputs
+        check = inputs((1, 2, 64), intermediate_size=128, num_experts=4, top_k=2, bias=False)["check_candidate"]
+        torch = SimpleNamespace(version=SimpleNamespace(hip="6.0"))
+        self.assertEqual(check("sonicmoe", torch)[0], "not_applicable")
+        torch.version.hip = None
+        torch.cuda = SimpleNamespace(get_device_capability=lambda: (8, 0))
+        self.assertEqual(check("sonicmoe", torch)[0], "not_applicable")
+        torch.cuda.get_device_capability = lambda: (9, 0)
+        self.assertIsNone(check("sonicmoe", torch))
 
     def test_invalid_routes_and_shapes_are_rejected_before_execution(self):
         for options in ({"num_experts": 0}, {"num_experts": True}, {"num_experts": 2, "top_k": 3},

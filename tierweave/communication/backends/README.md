@@ -8,6 +8,7 @@ operations.
 | File | Responsibility and entry points |
 | --- | --- |
 | [torch_distributed.py](torch_distributed.py) | Builtin backend declarations, `describe_group_backend`, `default_group_backend`, `group_device`, endpoint and process-group device binding, explicit availability checks and native group creation/destruction |
+| [deep_ep.py](deep_ep.py) | Borrowed EPBuffer validation, group and capacity binding, native dispatch and combine |
 | [coalescing.py](coalescing.py) | PyTorch collective manager access, batch launch and aggregate Work completion |
 | [nccl.py](nccl.py) | `CommunicationCapability`, `prepare_nccl_environment`, and loaded-library/group-hook checks for NCCL ordering and coalescing |
 

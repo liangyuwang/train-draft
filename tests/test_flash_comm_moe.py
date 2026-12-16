@@ -229,6 +229,14 @@ def _flash_worker(rank, rendezvous):
                     assert "ranks require" in str(error)
                 else:
                     raise AssertionError("invalid input or empty source must reject collectively")
+            # A changed current device on just one rank rejects the whole launch.
+            with mock.patch("torch.cuda.current_device", return_value=1 if rank else None):
+                try:
+                    torch.func.functional_call(module, real_parameters, (base[:2],), strict=True)
+                except ValueError as error:
+                    assert "ranks require" in str(error)
+                else:
+                    raise AssertionError("one wrong current device must reject collectively")
             # A malformed parameter must not determine the NCCL control device.
             wrong_device = dict(real_parameters)
             if rank:

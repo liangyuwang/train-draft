@@ -8,9 +8,9 @@ from typing import Any, Callable
 def kernel_device(torch: Any, value: Any) -> Any:
     """Check explicit kernel placement before consulting the native runtime."""
     device = torch.device(value)
-    if isinstance(value, str) and ":" in value and str(device) != value:
-        raise ValueError("Kernel device index cannot be represented by PyTorch")
-    if isinstance(value, int) and device.index != value:
+    if ((device.index is not None and device.index < 0)
+            or (isinstance(value, str) and ":" in value and str(device) != value)
+            or (isinstance(value, int) and device.index != value)):
         raise ValueError("Kernel device index cannot be represented by PyTorch")
     return device
 

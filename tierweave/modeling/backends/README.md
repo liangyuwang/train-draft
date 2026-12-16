@@ -16,6 +16,8 @@ These implementations do not depend on GPT configuration or own execution policy
 | [flashinfer_linear.py](flashinfer_linear.py) | `FlashInferLinearBackend`: FP8/NVFP4 projections, encoded tensor/scale layouts and prepared weight copies |
 | [flashinfer_moe.py](flashinfer_moe.py) | `FlashInferMoEBackend`: complete routed SwiGLU expert groups, native weight preparation and fused expert/combine calls |
 | [transformer_engine.py](transformer_engine.py) | `TransformerEngineCPBackend`: TE CP core construction, precision/device guards and complete Attention calls with auxiliary-stream ordering |
+| [local_moe.py](local_moe.py) | ScatterMoE and SonicMoE bindings for local experts. SonicMoE reads the current stream on each call. |
+| [flash_comm.py](flash_comm.py) | Borrowed EP context checks and the fused FlashComm expert calls. Backward invokes the component's differentiable replay. |
 | [deep_gemm.py](deep_gemm.py) | `DeepGEMMGroupedLinear`: BF16 grouped GEMMs, native alignment/contiguity and mathematical backward with FP32 reference weight gradients |
 | [__init__.py](__init__.py) | Inert backend package entry |
 
