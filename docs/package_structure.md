@@ -155,7 +155,9 @@ tierweave/
     metrics.py             Comparable rates, observations and rankings
     history.py             Validate and compare saved reports
     report.py              Format timing and accuracy results as plain text
-    torch_support.py       Torch device binding, RNG, completion, event timing and allocator probes
+    torch_support.py       Compatibility imports for existing workloads
+    backends/
+      torch.py             Torch device binding, RNG, completion, event timing and allocator probes
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
     discovery.py           Discover module, tensor and group comparisons from a caller-supplied registry

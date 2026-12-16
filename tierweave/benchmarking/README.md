@@ -22,7 +22,7 @@ The runner imports no model or training code.
 | Choose a [timing profile](../../docs/benchmarking.md#timing-profiles) | `Measurement` | [measurement.py](measurement.py) |
 | Declare and rank [comparable metrics](../../docs/benchmark_metrics.md) | `Metric`, `metric_values`, `rank_metrics` | [metrics.py](metrics.py) |
 | Format a single report | `format_report` | [report.py](report.py) |
-| Resolve targets, bind device scope and completion, prepare event and allocator probes | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
+| Resolve targets, bind device scope and completion, prepare event and allocator probes | `target_device`, `device_metadata` | [backends/torch.py](backends/torch.py) |
 | Exclude an unsupported configuration or unavailable dependency during preparation | `BenchmarkNotApplicable`, `BenchmarkUnavailable` | [errors.py](errors.py) |
 | Record measured costs and estimate graph execution | `ProfileDatabase`, `simulate` | [database.py](database.py), [simulation.py](simulation.py) |
 

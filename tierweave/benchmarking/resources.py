@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 
-from .torch_support import prepare_cuda_peaks
+from .backends.torch import prepare_cuda_peaks
 
 
 def _add(section, counts, prefix=""):

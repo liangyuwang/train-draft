@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def arguments(argv=None):
     from tierweave.benchmarking import Measurement
-    from tierweave.benchmarking.torch_support import validate_device
+    from tierweave.benchmarking.backends.torch import validate_device
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="case", required=True)

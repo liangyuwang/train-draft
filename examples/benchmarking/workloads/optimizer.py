@@ -8,7 +8,7 @@ from tierweave.core.comparison import parameter_rate
 from tierweave.benchmarking import (
     BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
 )
-from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
+from tierweave.benchmarking.backends.torch import device_metadata, target_device, validate_device
 from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore, get_optimizer
 from tierweave.training.state.optimizer_buckets import plan_cpu_optimizer_work
 

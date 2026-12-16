@@ -11,7 +11,7 @@ from examples.training.data import SyntheticTokens
 from examples.training.session import causal_loss_sum
 from ._metrics import gpt_metrics
 from tierweave.benchmarking import BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors
-from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
+from tierweave.benchmarking.backends.torch import device_metadata, target_device, validate_device
 
 
 _SMOKE = Path(__file__).resolve().parents[2] / "model/nanogpt/configs/smoke.json"

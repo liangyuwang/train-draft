@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import math
 from statistics import mean, median, stdev
 
-from .torch_support import validate_device
+from .backends.torch import validate_device
 
 
 @dataclass(frozen=True)

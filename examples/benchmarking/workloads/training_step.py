@@ -14,7 +14,7 @@ from ._metrics import gpt_metrics
 from tierweave.benchmarking import (
     AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
 )
-from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
+from tierweave.benchmarking.backends.torch import device_metadata, target_device, validate_device
 from tierweave.core import GroupSpec
 from tierweave.modeling.gpt import GPTConfig
 from tierweave.runtime import ExecutionResult, Executor, TorchBackend

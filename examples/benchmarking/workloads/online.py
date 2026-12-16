@@ -9,7 +9,7 @@ from time import perf_counter
 from tierweave.benchmarking import (
     AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, Metric, PreparedBenchmark, compare_tensors,
 )
-from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
+from tierweave.benchmarking.backends.torch import device_metadata, target_device, validate_device
 from tierweave.inference import (
     InferenceEngine, InferenceServing, SamplingParams, ScoreSelection, TokenScores, gpt_adapter,
 )

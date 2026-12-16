@@ -13,6 +13,7 @@ CPU-only checkpointing remains supported; see the
 
 ## Contents
 
+- [Backend ownership rule](#backend-ownership-rule)
 - [Runtime execution and memory](#runtime-execution-and-memory)
 - [Communication and TP placement](#communication-and-tp-placement)
 - [Modeling and fused adapters](#modeling-and-fused-adapters)
@@ -20,9 +21,29 @@ CPU-only checkpointing remains supported; see the
 - [Support declarations and remaining assumptions](#support-declarations-and-remaining-assumptions)
 - [Maintaining this map](#maintaining-this-map)
 
+## Backend ownership rule
+
+Put new CUDA and NCCL integration code in the owning package's `backends/`
+directory. Reuse an existing adapter when its contract and layer dependencies
+allow it. This rule applies to benchmarking as well as runtime, modeling,
+inference and communication.
+
+- Backend adapters own native imports, availability and capability probes,
+  device and transport binding, streams, events, synchronization, allocator
+  counters and device-specific RNG operations. Load optional dependencies
+  only when the caller selects the corresponding execution path.
+- Shared code can describe supported devices, validate configuration syntax
+  and consume prepared operations. Keep workload semantics, reference formulas,
+  measurement policy and reporting with their owners. Keep imports, discovery,
+  configuration inspection and CPU execution free of CUDA probes and initialization.
+- Resolve capabilities during preparation. Ordinary training and inference
+  must incur no benchmark imports, instrumentation, per-step checks or extra
+  synchronization. Test CPU behavior and unavailable targets when adding a
+  backend. Record remaining exceptions and migration work in this map.
+
 ## Runtime execution and memory
 
-The [benchmark device adapter](../tierweave/benchmarking/torch_support.py)
+The [benchmark device adapter](../tierweave/benchmarking/backends/torch.py)
 owns CUDA selection, index checks before narrowing, BF16 support, RNG isolation,
 completion, current-stream events and process-wide allocator peak counters.
 [Module](../tierweave/benchmarking/modules.py), [tensor](../tierweave/benchmarking/tensors.py)

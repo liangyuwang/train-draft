@@ -11,7 +11,7 @@ from typing import Any, Protocol
 
 from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
 from .runner import BenchmarkCase, PreparedBenchmark, compare_tensors
-from .torch_support import (
+from .backends.torch import (
     TORCH_DEVICES, device_metadata, device_scope, module_rng, require_bfloat16, target_device, validate_device,
 )
 from ..core.parameter_layout import get_parameter_layout_contract

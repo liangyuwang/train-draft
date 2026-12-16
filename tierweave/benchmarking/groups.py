@@ -9,7 +9,7 @@ import json
 
 from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
 from .runner import AccuracyCheck, BenchmarkCase, PreparedBenchmark, compare_tensors
-from .torch_support import TORCH_DEVICES, device_metadata, device_scope, target_device
+from .backends.torch import TORCH_DEVICES, device_metadata, device_scope, target_device
 
 
 class _Participants:

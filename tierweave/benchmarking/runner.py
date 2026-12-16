@@ -14,7 +14,7 @@ from typing import Any, ContextManager, Protocol
 from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
 from .measurement import Measurement, variability, warm_up
 from .metrics import Metric, metric_values, rank_metrics
-from .torch_support import prepare_events
+from .backends.torch import prepare_events
 
 
 def _text(value: str, field_name: str) -> None:

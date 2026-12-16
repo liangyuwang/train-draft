@@ -10,7 +10,7 @@ from examples.model.nanogpt import NanoGPTConfig
 from ._metrics import gpt_metrics
 from tierweave.benchmarking import BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark
 from tierweave.benchmarking.modules import local_contract, operation_candidates
-from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
+from tierweave.benchmarking.backends.torch import device_metadata, target_device, validate_device
 from tierweave.core.parameter_layout import get_parameter_layout_contract
 from tierweave.modeling import gpt
 from tierweave.modeling.gpt import get_component_info

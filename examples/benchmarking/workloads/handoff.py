@@ -5,7 +5,7 @@ from dataclasses import asdict
 
 from tierweave.core.comparison import logical_bandwidth
 from tierweave.benchmarking.groups import group_case
-from tierweave.benchmarking.torch_support import validate_device
+from tierweave.benchmarking.backends.torch import validate_device
 from tierweave.core.comparison import Trial
 from tierweave.inference import gpt_adapter, load_weights, weight_target
 from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt

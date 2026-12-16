@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from tierweave.core.comparison import Metric, logical_bandwidth
 from tierweave.benchmarking import BenchmarkNotApplicable
 from tierweave.benchmarking.groups import group_case
-from tierweave.benchmarking.torch_support import validate_device
+from tierweave.benchmarking.backends.torch import validate_device
 from tierweave.compiler import certify_distributed_graphs
 from tierweave.core import (
     CommunicationCall, GroupRegistry, GroupSpec, Lane, ParallelTopology, SchedulingPolicy, Task, TaskGraph,

@@ -21,7 +21,7 @@ from examples.training.session import causal_loss_sum, make_session, optimizer_c
 from ._metrics import gpt_metrics
 from tierweave.benchmarking import compare_tensors
 from tierweave.benchmarking.groups import group_case
-from tierweave.benchmarking.torch_support import validate_device
+from tierweave.benchmarking.backends.torch import validate_device
 from tierweave.core.comparison import Trial
 
 from .training_step import _training_bytes

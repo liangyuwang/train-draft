@@ -12,7 +12,7 @@ from .registry import BenchmarkPoint, BenchmarkRegistry
 from .runner import BenchmarkCase
 from .schema import Scalar, _identifier
 from .tensors import tensor_case
-from .torch_support import validate_device
+from .backends.torch import validate_device
 
 
 class _Declaration(Protocol):
