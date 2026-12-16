@@ -15,7 +15,7 @@ For the subdirectory guides, see [transport backends](backends/README.md) and
 | [catalog.py](catalog.py) | Inert registration storage used by implementation modules |
 | [registry.py](registry.py) | Builtin loading, metadata listing/filtering and explicit selection |
 | [binding.py](binding.py) | Immutable per-group selections and dynamic payload validation |
-| [comparisons.py](comparisons.py) | Operation-owned comparison declarations, local equations and trial contracts |
+| [comparisons.py](comparisons.py) | Comparison and trial contracts, registration and shared bandwidth conversion |
 | [group_inputs.py](group_inputs.py) | Discover candidates, validate settings and prepare private rank-local operands |
 | [backends/torch_distributed.py](backends/torch_distributed.py) | Shared NCCL/Gloo declarations, device defaults/placement, explicit availability probes and native group lifecycle |
 | [backends/nccl.py](backends/nccl.py) | NCCL version/initialization evidence and native coalescing API/hook checks |

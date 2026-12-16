@@ -1,4 +1,8 @@
-"""Bind local optimizer declarations to the registered numerical calculations."""
+"""Bind comparisons to registered algorithms using their state and phase plans.
+
+Algorithms supply equations, initial state and implementation constraints.
+Extend this shared executor only for protocols common to complete updates.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace

@@ -98,6 +98,25 @@ consumes the caller's selected options. Actual state audits
 are explicit and do not synchronize values; see
 [replicated calculations](../../../docs/optimizers.md#replicated-optimizer-calculations).
 
+## Algorithm file format
+
+1. Describe the update, complete unit, state schema and precision constraints.
+   Keep numerical helpers and native kernel requirements with the algorithm.
+2. Define comparison inputs, the reference, an independent equation and
+   candidate constraints next to that math. Count work at the boundary being
+   measured. A direction uses the shared plan-based count. An application
+   that writes masters declares those additional reads and writes locally.
+3. Declare phases, capabilities and the [comparison records](#declare-a-comparison)
+   on the concrete optimizer. Keep execution alternatives together when they
+   compute the same result. The shared executor consumes the resolved plan.
+4. Check unsupported devices, fallbacks and state restoration. A benchmark
+   that requires a specific kernel must detect fallback without adding a
+   benchmark switch to the ordinary update.
+
+See [AdamW](adamw.py) for directions and full applications and [Muon](muon.py)
+for a split calculation. Standalone statistics follow the same ownership
+rules without requiring an optimizer class.
+
 ## Built-in comparisons
 
 The [CLI](../../../examples/benchmarking/README.md#run-the-built-in-comparisons)

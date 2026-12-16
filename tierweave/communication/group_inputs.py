@@ -1,4 +1,8 @@
-"""Bind operation-owned comparison equations to borrowed groups and registered implementations."""
+"""Bind operation plans to borrowed groups and registered implementations.
+
+Collectives define payload geometry, logical results and completion. Share
+only preparation, validation and buffer handling common to those plans here.
+"""
 from __future__ import annotations
 
 from dataclasses import replace

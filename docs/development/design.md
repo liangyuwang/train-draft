@@ -138,6 +138,27 @@ reused and update the affected setup and
 adapter code alongside the module when requirements change. See the
 [MoE and Attention examples](../component_backends.md#when-a-registration-needs-companion-changes).
 
+### Keep operation semantics local
+
+When adding an implementation of an existing operation, ask which contract
+would have to change for a shared caller to need an edit. Select behavior
+from declared capabilities and resolved plans. Inferring the algorithm from
+parameter names, a provider's spelling or the absence of a setting couples
+the caller to a particular implementation.
+
+Keep the equation, valid inputs, output placement, state and gradient rules
+with the operation. Its comparison also owns the independent check, workload
+geometry, admission constraints and logical work count. Share mechanisms such
+as binding, resetting operands, converting units and timing completed work.
+Use the [GPT family](../../tierweave/modeling/gpt/components/README.md#family-file-format),
+[optimizer](../../tierweave/training/optimizers/README.md#algorithm-file-format)
+and [collective](../../tierweave/communication/collectives/README.md#operation-file-format)
+guides when extending those packages.
+
+Review the ordinary call path separately. A measurement's fallback policy,
+diagnostics and resource probes must stay within the
+[explicit benchmark](optimization.md#benchmark-comparison-rules).
+
 ## Small implementations and useful abstractions
 
 Prefer an existing contract and its owning implementation before adding a new

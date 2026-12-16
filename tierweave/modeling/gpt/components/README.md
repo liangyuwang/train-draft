@@ -37,6 +37,9 @@ identifies the implementation. Both files in `ffn/` use the `mlp` slot.
    IDs even when they share a file, as GELU and SwiGLU do. For a built-in
    comparison, keep its independent equation, input factory, declaration
    and logical work counts here. Composed workloads reuse these counts.
+   Declare rank-local parameter slices, routing fixtures and encoded weight
+   mappings with the family. Shared preparation applies the mapping and
+   manages groups and resources. Native encoding belongs to the backend.
 3. Register each factory alongside its implementation. Document the forward
    arguments, outputs, state ownership and parameter keys in the directory guide.
 4. Update the file index, family exports and [package map](__init__.py).

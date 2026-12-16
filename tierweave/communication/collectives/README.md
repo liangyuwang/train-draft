@@ -18,6 +18,21 @@ the relevant file's opening index and registered conditions.
 | [moe_routing.py](moe_routing.py) | `bind_deep_ep`, paired expert dispatch/combine and their autograd adjoints |
 | [common.py](common.py) | Shared registration defaults, dtype declarations and reduction mapping |
 
+## Operation file format
+
+1. Describe the operation, participating ranks, payload layout, result
+   owners and completion boundary. Index the available implementations.
+2. Register each executable alongside its supported conditions. Keep native
+   library adaptation with its provider and borrow the caller's group.
+3. Use `@comparison` to declare defaults and a factory returning a
+   [Plan](../comparisons.py). Define input geometry, reference, independent
+   check, reset and completion requirements here. Include the adjoint for
+   differentiable calls. Count logical elements and choose any bus factor
+   here, using shared helpers for unit conversion.
+4. Test result ownership and unsupported configurations. Shared preparation
+   binds registered candidates, restores buffers and waits for completion.
+   Keep operation-specific slicing and rank selection in the family file.
+
 Reduce and all-reduce have different output placement and are separate
 operations. MoE dispatch and combine also have separate semantic identities
 within one routing protocol. Equivalent implementations are compared within an
