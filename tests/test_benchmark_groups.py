@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.benchmarking import run_benchmark
+from tierweave.benchmarking import BenchmarkNotApplicable, BenchmarkUnavailable, run_benchmark
 from tierweave.benchmarking.groups import group_case, logical_group_outputs
 
 
@@ -49,6 +49,13 @@ def _worker(rank, rendezvous):
                 return {"output": torch.tensor([value], device=device, dtype=getattr(torch, precision or "float32"))}
 
             return _trial(sample, start=lambda: started.append(name), close=lambda: closed.append(name))
+
+        # Only rank 1 rejects the borrowed backend. Neither rank may start the trial.
+        restricted = _case(prepare, backends=("nccl",) if rank == 1 else ("gloo", "nccl"))
+        excluded, = run_benchmark(restricted, ["other"], mode="performance", warmup=0, repeats=1).results
+        test.assertEqual(excluded.status, "not_applicable")
+        test.assertIn("rank 1", excluded.reason)
+        test.assertFalse(started)
 
         case = _case(prepare, performance_baseline="other")
         # Alternate the slowest rank across samples. A maximum of local medians
@@ -211,6 +218,37 @@ class GroupBenchmarkTests(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": None}):
             report = run_benchmark(_case(self.fail), ["other"])
         self.assertEqual([r.status for r in report.results], ["unavailable", "not_run"])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
+    def test_control_device_uses_the_borrowed_group_without_changing_cuda_placement(self):
+        import torch
+        from tierweave.benchmarking.backends.torch_distributed import TorchGroup, control_device
+
+        group = SimpleNamespace(bound_device_id=torch.device("cuda:0"))
+        with patch.object(torch, "cuda", SimpleNamespace(is_available=self.fail, current_device=self.fail)):
+            for request in ("cpu", "cuda:0"):
+                self.assertEqual(control_device(torch, "gloo", group, request), torch.device("cpu"))
+
+        cuda = SimpleNamespace(is_available=lambda: True, device_count=lambda: 3, current_device=lambda: 2,
+                               set_device=self.fail)
+        with patch.object(torch, "cuda", cuda):
+            explicit = TorchGroup(None, "cuda:1")
+            explicit.control = control_device(torch, "nccl", group, explicit.device)
+            self.assertEqual(explicit.control, torch.device("cuda:0"))
+            with self.assertRaises(BenchmarkNotApplicable):
+                explicit.measurement_target()
+            group.bound_device_id = None
+            explicit.control = control_device(torch, "nccl", group, explicit.device)
+            self.assertEqual(explicit.measurement_target(), torch.device("cuda:1"))
+            # The current device can carry the exclusion vote for an invalid request.
+            invalid = TorchGroup(None, "cuda:255")
+            invalid.control = control_device(torch, "nccl", group, invalid.device)
+            self.assertEqual(invalid.control, torch.device("cuda:2"))
+            with self.assertRaises(BenchmarkUnavailable):
+                invalid.measurement_target()
+            cuda.is_available = lambda: False
+            with self.assertRaises(RuntimeError):
+                control_device(torch, "nccl", group, invalid.device)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires PyTorch")
     def test_reference_checks_integer_payloads_without_float_rounding(self):

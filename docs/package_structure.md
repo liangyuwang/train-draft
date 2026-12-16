@@ -159,6 +159,7 @@ tierweave/
     torch_support.py       Compatibility imports for existing workloads
     backends/
       torch.py             Torch device binding, RNG, completion, event timing and allocator probes
+      torch_distributed.py Borrowed group placement, control packets and maximum durations
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
     discovery.py           Discover module, tensor and group comparisons from a caller-supplied registry

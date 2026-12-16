@@ -5,13 +5,14 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..core.parameter_sharding import collect_parameter_sharding
+from .backends.torch import TORCH_DEVICES
 
 
 def _tensor(value, key):
     import torch
 
     if (type(value) not in (torch.Tensor, torch.nn.Parameter) or value.layout != torch.strided
-            or value.device.type not in ("cpu", "cuda") or not value.is_floating_point()):
+            or value.device.type not in TORCH_DEVICES or not value.is_floating_point()):
         raise ValueError(f"{key} must be a plain strided floating CPU or CUDA tensor")
     return value.detach()
 

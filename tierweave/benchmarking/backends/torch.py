@@ -26,8 +26,12 @@ def target_device(torch: Any, device: str) -> Any:
     if not torch.cuda.is_available():
         raise BenchmarkUnavailable(f"CUDA device {device} is unavailable")
     # Check the requested index before torch.device can narrow oversized ordinals.
-    index = int(device.split(":")[1]) if ":" in device else torch.cuda.current_device()
-    if index >= torch.cuda.device_count():
+    count = torch.cuda.device_count()
+    ordinal = device.partition(":")[2]
+    if len(ordinal) > len(str(count)):
+        raise BenchmarkUnavailable(f"CUDA device {device[:64]} is out of range")
+    index = int(ordinal) if ordinal else torch.cuda.current_device()
+    if index >= count:
         raise BenchmarkUnavailable(f"CUDA device {device} is unavailable")
     target = torch.device("cuda", index)
     if target.index != index:

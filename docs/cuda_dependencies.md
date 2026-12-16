@@ -48,7 +48,13 @@ owns CUDA selection, index checks before narrowing, BF16 support, RNG isolation,
 completion, current-stream events and process-wide allocator peak counters.
 [Module](../tierweave/benchmarking/modules.py), [tensor](../tierweave/benchmarking/tensors.py)
 and [group](../tierweave/benchmarking/groups.py) cases bind completion at preparation.
-Group measurements currently require Gloo on CPU or NCCL on CUDA.
+The [group adapter](../tierweave/benchmarking/backends/torch_distributed.py)
+borrows a caller-initialized Gloo group on CPU or NCCL group on CUDA.
+NCCL agreement uses the group's bound device when present. For an unbound
+group, supply a valid local ordinal or set the current device on each rank.
+An invalid ordinal can use that current device to exchange an exclusion.
+It cannot redirect a measurement. Agreement requires a working control
+channel on every rank. The caller owns transport timeouts and recovery.
 [Event timing](../tierweave/benchmarking/measurement.py) and
 [resource observation](../tierweave/benchmarking/resources.py) are opt-in.
 Resetting allocator peaks requires exclusive access to those counters.

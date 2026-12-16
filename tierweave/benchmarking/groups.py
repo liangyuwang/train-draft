@@ -7,49 +7,18 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 
+from .backends.torch import TORCH_DEVICES, device_metadata, device_scope, target_device
+from .backends.torch_distributed import TorchGroup
 from .errors import BenchmarkNotApplicable, BenchmarkUnavailable
 from .runner import AccuracyCheck, BenchmarkCase, PreparedBenchmark, compare_tensors
-from .backends.torch import TORCH_DEVICES, device_metadata, device_scope, target_device
 
 
-class _Participants:
+class _Participants(TorchGroup):
     """All ranks enter the same preparation, reset and result votes outside timing."""
 
     def __init__(self, process_group, device, signatures):
-        self.process_group = process_group
-        self.device = device
+        super().__init__(process_group, device)
         self.signatures = signatures
-
-    def connect(self):
-        try:
-            import torch
-            import torch.distributed as dist
-        except ImportError as error:
-            raise BenchmarkUnavailable(str(error)) from error
-        if not dist.is_available() or not dist.is_initialized():
-            raise BenchmarkUnavailable("Initialize torch.distributed before measuring a group")
-        self.group = dist.group.WORLD if self.process_group is None else self.process_group
-        self.rank = dist.get_rank(self.group)
-        if self.rank < 0 or dist.get_world_size(self.group) < 2:
-            raise BenchmarkNotApplicable("Group measurements require at least two participating ranks")
-        self.ranks = dist.get_process_group_ranks(self.group)
-        self.backend = dist.get_backend(self.group)
-        if self.backend not in ("gloo", "nccl"):
-            raise BenchmarkNotApplicable("Group measurements support Gloo and NCCL")
-        # Control packets and measured payloads must use the same local
-        # accelerator, including when an explicit ordinal was requested.
-        target = self.device if self.device.startswith("cuda") else "cuda"
-        self.control = torch.device("cpu") if self.backend == "gloo" else target_device(torch, target)
-
-    def _gather(self, values):
-        import torch
-        import torch.distributed as dist
-
-        with torch.inference_mode(False):
-            source = torch.tensor(values, dtype=torch.uint8, device=self.control)
-            outputs = [torch.empty_like(source) for _ in self.ranks]
-            dist.all_gather(outputs, source, group=self.group)
-            return torch.stack(outputs).cpu().tolist()
 
     def agree(self, case, names, warmup, repeats, verify_timed):
         self.connect()
@@ -60,25 +29,25 @@ class _Participants:
         plan = (case.name, case.reference, selected, case.performance_baseline, conditions,
                 case.timing_scope, warmup, repeats, verify_timed)
         self.check_agreement(plan, "Benchmark settings or trial order")
-        if self.control.type != conditions["device"]:
-            raise BenchmarkNotApplicable("Group measurements require Gloo on CPU or NCCL on CUDA")
+        with self.local_step("Device selection", preparing=True):
+            self.measurement_target()
         return {"backend": self.backend, "ranks": self.ranks, "group_size": len(self.ranks),
                 "sample_duration": "maximum across group ranks"}
 
     def check_agreement(self, value, label):
         encoded = json.dumps(value, sort_keys=True, allow_nan=False).encode()
-        hashes = self._gather(list(sha256(encoded).digest()))
+        hashes = self.gather(list(sha256(encoded).digest()))
         if any(row != hashes[0] for row in hashes):
             raise ValueError(f"{label} disagree across ranks")
 
     def _records(self, record):
         # Exchange only bounded JSON diagnostics, never pickled objects or payload tensors.
         data = json.dumps(record, allow_nan=False, separators=(",", ":")).encode()
-        lengths = [int.from_bytes(row, "little") for row in self._gather(list(len(data).to_bytes(4, "little")))]
+        lengths = [int.from_bytes(row, "little") for row in self.gather(list(len(data).to_bytes(4, "little")))]
         width = max(lengths)
         if width > 65536:
             raise RuntimeError("Benchmark diagnostics exceed 64 KiB per rank")
-        packets = self._gather(list(data.ljust(width)))
+        packets = self.gather(list(data.ljust(width)))
         return [json.loads(bytes(row[:size])) for row, size in zip(packets, lengths, strict=True)]
 
     @contextmanager
@@ -94,7 +63,7 @@ class _Participants:
             code = 3
             if preparing and isinstance(error, (BenchmarkNotApplicable, BenchmarkUnavailable)):
                 code = 1 if isinstance(error, BenchmarkNotApplicable) else 2
-        votes = [row[0] for row in self._gather([code])]
+        votes = [row[0] for row in self.gather([code])]
         if any(votes):
             reason = self._records(str(error) if error is not None else "")
             details = ", ".join(f"rank {rank}: {msg}" for rank, msg, vote in zip(self.ranks, reason, votes) if vote)
@@ -105,28 +74,16 @@ class _Participants:
         return {"unit": "bytes", "by_rank": dict(zip(map(str, self.ranks), self._records(report), strict=True))}
 
     def maximum(self, seconds):
-        import torch
-        import torch.distributed as dist
-
-        with torch.inference_mode(False):
-            duration = torch.tensor(seconds, device=self.control, dtype=torch.float64)
-            dist.all_reduce(duration, op=dist.ReduceOp.MAX, group=self.group)
-            return duration.item()
+        return self.maxima((seconds,))[0]
 
     def summarize(self, result):
-        import torch
-        import torch.distributed as dist
-
         if result.status in ("not_applicable", "unavailable"):
             return result  # Preparation has already agreed this outcome.
         seconds = result.seconds
         if seconds:
-            with torch.inference_mode(False):
-                samples = torch.tensor(seconds + result.cuda_seconds, device=self.control, dtype=torch.float64)
-                dist.all_reduce(samples, op=dist.ReduceOp.MAX, group=self.group)
-                values = tuple(samples.tolist())
-                result = replace(result, cuda_seconds=values[len(seconds):])
-                seconds = values[:len(seconds)]
+            values = self.maxima(seconds + result.cuda_seconds)
+            result = replace(result, cuda_seconds=values[len(seconds):])
+            seconds = values[:len(seconds)]
         # Elect one output owner before transferring diagnostics. A complete
         # MoE can have hundreds of parameter checks per participant.
         owner = any(check.name != "completion" for check in result.checks)
@@ -232,8 +189,6 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
     def open_case(name):
         if distributed:
             participants.connect()
-            if backends and participants.backend not in backends:
-                raise BenchmarkNotApplicable(f"Supported process group backends: {backends}")
         try:
             import torch
         except ImportError as error:
@@ -243,11 +198,16 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
         precision = reference_dtype if high else None
         with ExitStack() as stack:
             with participants.local_step("Preparation", preparing=True):
+                if distributed and backends and participants.backend not in backends:
+                    raise BenchmarkNotApplicable(f"Supported process group backends: {backends}")
                 if name not in (anchor, baseline, *candidates):
                     raise ValueError(f"Unknown implementation {name!r} for {operation}")
                 if not high and device.split(":")[0] not in devices:
                     raise BenchmarkNotApplicable(f"Supported devices: {devices}")
-                target = target_device(torch, "cpu" if high else device)
+                if distributed and not high:
+                    target = participants.measurement_target()
+                else:
+                    target = target_device(torch, "cpu" if high else device)
                 sync = stack.enter_context(device_scope(torch, target))
                 stack.enter_context(torch.inference_mode(False))
                 stack.enter_context(torch.set_grad_enabled(not high))
